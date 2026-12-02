@@ -1,5 +1,18 @@
 # Factory AI 号池与全局号池启停
 
+## 对照 cpa-plugin-factory-droid v0.4.2 的协议兼容补强（2026-12-02，未提交 / 未部署）
+
+上游证据均为 2026-12-02 经生产 balancer 的最小真实请求（`max_tokens` 32–256）：
+
+- **Anthropic-Beta 过滤与拒绝重发**：`claude-code-20250219`、`oauth-2025-04-20` 是别家客户端身份标记，droid 不发，一律不转发；`prompt-caching-evict-2026-05-12`、`timing-2026-09-09`、`thinking-resumption-2026-07-17` 实测 400 ``Unexpected value(s) `…` for the `anthropic-beta` header``，直接剔除。其余调用方 beta 保序去重后保留。遇到新的同类 400，解析被拒的 beta，在**同一账号**去掉后重发一次（拒绝发生在推理前，不计健康、不冷却、不换号），并在网关内记住 6 小时，后续请求直接剔除；请求日志 `factoryBetaDropped` 记录被剔除的名字。若被拒的是网关自己需要的 beta（Fast 的 `fast-mode-2026-02-01`、`context_management` 需要的 beta），不重发、不学习，原样返回错误。
+- **context_management**：实测正文带 `context_management` 而无 beta 时 400 `Extra inputs are not permitted`，带 `context-management-2025-06-27` 时 200。网关因此在正文带该字段时自动补这个 beta，保留功能而不是删字段（参考插件选择删字段）。
+- **Claude thinking 规范化**（只改 `thinking` 与 `output_config`，仅在模型会拒绝时改）：
+  - `thinking.type=enabled` + `budget_tokens` 在 Claude 5.x 全系、Opus 4.7/4.8、Fable 5/5.1/5.2 及其 Fast 版实测 400（要求 adaptive + `output_config.effort`）。改为 `adaptive`，删 `budget_tokens`，按预算映射 effort（≤4096 low、≤12288 medium、≤24576 high、其余 max）；调用方已给 effort 时以调用方为准。Sonnet 4.6、Haiku 4.5 仍接受预算，不改。
+  - `thinking.type=disabled`：`claude-sonnet-5-5` 实测要求改发 `between_tools`；`claude-opus-5-5`（含 Fast）与 Fable 系列不能关闭，改为 `adaptive` + effort `low`（调用方已给 effort 则保留）；Sonnet 5、Opus 5、Haiku 5.5、Opus 4.8 接受 disabled，不改。
+  - 规范化后的形态逐一实测 200：sonnet-5-5 `between_tools`、opus-5-5 / opus-5-5-fast / fable-5 `adaptive+low`、opus-5 `adaptive+medium`。
+- **订阅字段**：`billing/limits` 额外解析 `hasActiveSubscription`、`overagePreference`、`canManageOverage`、`usesTokenRateLimitsBilling`，缺字段为未知而非 false；账号页显示「订阅有效 / 无有效订阅」「超额走 Droid Core / Extra usage」「可改 / 无权改超额偏好」「按 Token 限额计费」。明确无订阅且没有窗口的响应视为已知状态，不再报 `no valid Standard limits`。**不据此预先拦截**：还没有无订阅账号的真实推理样本，调度仍以真实拒绝为准（见下条规则）。
+- **新错误规则**（按 Factory 错误码匹配正文，不限状态码）：`factory-no-subscription`（`no_active_subscription`：账号冷却 30 分钟并立即刷新额度，下游 503）；`factory-reasoning-effort-policy`（`reasoning_effort_policy_rejected`：请求级，不扣健康、不换号，下游 400）。两条排在 `factory-policy` 之后。已保存配置中**未修改过的旧默认列表**（11-18 与 11-24 两版）在加载时自动升级；管理员改过的列表原样保留，需要时在规则页手动添加。
+- 另行发现（本轮未改）：`claude-opus-4-8-fast` 默认路由实测 400 `'claude-opus-4-8' does not support the speed parameter`，即该 Fast 条目当前不可用；`claude-sonnet-5-5`（bedrock_anthropic）对非流式请求返回 `text/event-stream`。
 ## DSH 的 Chat Completions 大请求适配（已部署 8a68015，真实 DSH 待验收）
 
 - 原生 `/v1/chat/completions` 将 Magpie 提示词处理、工具别名和系统开场合并到同一棵已解码的 JSON 树。没有改动，仍返回原始请求字节；需要改动时只重建一次，这之后依然照旧处理全局短语。`keep` / `fold` 行为不变，Chat → Gemini 仍走 Gemini 适配。
@@ -515,6 +528,7 @@ Responses续传只认已确认、未过期、同Key/Base/代理来源的原账�
 - `content_policy_rejected`执行层强制停止，不扣Key健康分、不换号/出口、不改组织/内容；即使自定义switch-account规则也不能覆盖。
 - 401短暂账号冷却；402停止且不付款；403停止、不直接判封号；429默认停止，完整遵守秒数或日期Retry-After；明确HTTP5xx可在安全条件和尝试预算内重试。
 - 已发送结果不确定、流已输出、有状态续传不重放；截断流记失败，不伪造DONE。Responses需真正终止事件。
+- `no_active_subscription` 冷却账号30分钟并刷新额度；`reasoning_effort_policy_rejected` 是请求级错误，不扣健康、不换号；Anthropic-Beta 被拒的400在同账号去掉该 beta 重发一次（见文首）。
 - 400 `Invalid model ID in request body` 按**账号×模型**套餐差异处理（见上一节）：只冷却该对并换号，不扣健康分、不透露成调用方的错；本池唯一允许模型级冷却覆盖 stop 的情形，账号级 stop 不变。
 - 请求/错误摘要、关联失败详情沿既有设施；Factory详情默认关且独立，每体最多64KiB并受共享更小预算约束，Key/Cookie/会话标识脱敏。保留天数/总量是全局共享，只读展示，保存Factory不改变别池。
 

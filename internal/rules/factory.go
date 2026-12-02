@@ -3,6 +3,19 @@ package rules
 func DefaultFactoryErrorRules() []ErrorRule {
 	return []ErrorRule{
 		{ID: "factory-policy", Scope: ScopeAccount, Action: ActionIgnore, DownstreamStatus: 403, When: Match{Statuses: []int{403}, BodyContains: []string{"content_policy_rejected"}}, Note: "使用策略拒绝立即停止；不改写内容、组织、客户端或换号绕过（执行层强制安全门）"},
+		// Factory's own error codes (also handled by the reference plugin,
+		// cpa-plugin-factory-droid v0.4.2). Their HTTP status is not pinned:
+		// the code is the signal. no_active_subscription is the account's
+		// org without a subscription, so the account cools and the quota is
+		// re-read; reasoning_effort_policy_rejected is the org refusing the
+		// requested reasoning effort, which is the request's setting.
+		{ID: "factory-no-subscription", Scope: ScopeAccount, Action: ActionCooldown, DownstreamStatus: 503, RefreshQuota: true,
+			When:  Match{BodyContains: []string{"no_active_subscription"}},
+			Reset: &Reset{Fallback: "30m"},
+			Note:  "该账号所属组织无有效订阅：冷却本号30分钟并立即刷新额度；不自动订阅、不开启Extra usage"},
+		{ID: "factory-reasoning-effort-policy", Scope: ScopeModel, Action: ActionIgnore, DownstreamStatus: 400,
+			When: Match{BodyContains: []string{"reasoning_effort_policy_rejected"}},
+			Note: "组织策略不允许所请求的推理强度：请求级错误，不扣健康、不换号；请降低 reasoning effort"},
 		{ID: "factory-auth", Scope: ScopeAccount, Action: ActionCooldown, DownstreamStatus: 502, When: Match{Statuses: []int{401}}, Reset: &Reset{Fallback: "60s"}, Note: "本Key鉴权失败，短暂冷却；不推断余额或永久封禁"},
 		{ID: "factory-funding", Scope: ScopeAccount, Action: ActionCooldown, DownstreamStatus: 503, When: Match{Statuses: []int{402}}, Reset: &Reset{Fallback: "10m"}, Note: "计费拒绝，停止本请求换号；不自动付款或修改Extra usage"},
 		// Factory validates the body model against the ORG TIER's catalogue, not

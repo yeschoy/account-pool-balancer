@@ -94,3 +94,31 @@ func TestFactoryRefreshPermissionHistoryAndPersistence(t *testing.T) {
 		t.Fatal("manual retry missing")
 	}
 }
+
+// The subscription fields billing/limits carried on 2026-12-02 beside the
+// windows; an org with no subscription and no windows is a known state.
+func TestFactoryLimitsSubscriptionFields(t *testing.T) {
+	q, e := parseFactoryLimits([]byte(`{"usesTokenRateLimitsBilling":true,"hasActiveSubscription":true,"overagePreference":"droidCore","canManageOverage":false,"limits":{"standard":{"fiveHour":{"usedPercent":12.5,"windowEnd":"2026-12-02T10:00:00Z","secondsRemaining":3600}}}}`))
+	if e != nil || q.HasActiveSubscription == nil || !*q.HasActiveSubscription || q.UsesTokenRateLimitsBilling == nil || !*q.UsesTokenRateLimitsBilling || q.CanManageOverage == nil || *q.CanManageOverage || q.OveragePreference != "droidCore" || len(q.Windows) != 1 {
+		t.Fatalf("subscription fields lost: %+v %v", q, e)
+	}
+	c := (&FactoryState{HasActiveSubscription: q.HasActiveSubscription}).clone()
+	*c.HasActiveSubscription = false
+	if !*q.HasActiveSubscription {
+		t.Fatal("clone shares the subscription flag")
+	}
+	q, e = parseFactoryLimits([]byte(`{"hasActiveSubscription":false,"overagePreference":"extraUsage","limits":null}`))
+	if e != nil || q.HasActiveSubscription == nil || *q.HasActiveSubscription || len(q.Windows) != 0 {
+		t.Fatalf("inactive org without windows: %+v %v", q, e)
+	}
+	// Absent fields stay unknown rather than false.
+	q, e = parseFactoryLimits([]byte(`{"limits":{"standard":{"weekly":{"usedPercent":1,"windowEnd":null}}}}`))
+	if e != nil || q.HasActiveSubscription != nil || q.CanManageOverage != nil || q.UsesTokenRateLimitsBilling != nil || q.OveragePreference != "" {
+		t.Fatalf("absent fields invented: %+v %v", q, e)
+	}
+	for _, b := range []string{`{"hasActiveSubscription":true}`, `{"hasActiveSubscription":false,"extraUsageBalanceCents":-1}`} {
+		if _, e := parseFactoryLimits([]byte(b)); e == nil {
+			t.Fatal("invalid accepted", b)
+		}
+	}
+}

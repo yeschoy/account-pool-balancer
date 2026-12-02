@@ -863,12 +863,25 @@ function factoryUsageCellHTML(a) {
     : '<div class="acc-sub">24h 0 次</div>';
   return (totalCost || (ou.r ? '' : '<div>—</div>')) + totalSub + u24Sub;
 }
+// billing/limits' subscription fields; an absent field is unknown, never false.
+function factorySubscriptionHTML(f, fresh) {
+  const was = fresh ? '' : '上次';
+  const overage = { droidCore: 'Droid Core', extraUsage: 'Extra usage' };
+  const parts = [];
+  if (f.overagePreference) parts.push(`超额走 ${esc(overage[f.overagePreference] || f.overagePreference)}`);
+  if (f.canManageOverage != null) parts.push(f.canManageOverage ? '可改超额偏好' : '无权改超额偏好');
+  if (f.usesTokenRateLimitsBilling) parts.push('按 Token 限额计费');
+  const sub = f.hasActiveSubscription === false
+    ? `<span class="badge bad" title="Factory 报告该组织没有有效订阅，推理会被 no_active_subscription 拒绝">${was}无有效订阅</span>`
+    : f.hasActiveSubscription === true ? `<span class="badge ok">${was}订阅有效</span>` : '';
+  return sub || parts.length ? `<div class="acc-sub">${sub}${sub && parts.length ? ' ' : ''}${parts.join(' · ')}</div>` : '';
+}
 function factoryQuotaHTML(a) {
   const f = a.factory || a.quota?.factory;
   if (!f) return '<span class="muted">身份 / 额度未知</span><div class="acc-sub">请刷新；未知不是0</div>';
   const fresh = a.quotaFresh;
   const windows = (f.windows || []).map((w) => `<div class="acc-sub">${esc(w.pool)} ${esc(w.name)}：${fresh ? '' : '上次'}${w.active ? `已用 ${esc(w.usedPercent)}% · ${new Date(w.resetsAt) <= new Date() ? '窗口已到期，等待刷新' : '重置 ' + esc(fmtTime(w.resetsAt, true))}` : '未激活窗口（不是可用额度）'}</div>`).join('');
-  return `<span class="badge ${fresh ? 'ok' : 'warn'}">${fresh ? '额度新鲜' : '额度未知 / 历史'}</span><div class="acc-sub">身份 ${esc(fmtTime(f.identityAt, true))} · 区域 ${esc(f.region || '默认')}</div>${windows}${f.extraUsageBalanceCents != null ? `<div class="acc-sub">${fresh ? '' : '上次'}Extra余额 ${esc(usd(String(f.extraUsageBalanceCents / 100)))}（仅展示，不改付费偏好）</div>` : ''}${f.quotaError ? `<div class="acc-sub">${esc(f.quotaError)}</div>` : ''}<div class="acc-sub">共享百分比不按Key累加；目录非授权证明</div>`;
+  return `<span class="badge ${fresh ? 'ok' : 'warn'}">${fresh ? '额度新鲜' : '额度未知 / 历史'}</span>${factorySubscriptionHTML(f, fresh)}<div class="acc-sub">身份 ${esc(fmtTime(f.identityAt, true))} · 区域 ${esc(f.region || '默认')}</div>${windows}${f.extraUsageBalanceCents != null ? `<div class="acc-sub">${fresh ? '' : '上次'}Extra余额 ${esc(usd(String(f.extraUsageBalanceCents / 100)))}（仅展示，不改付费偏好）</div>` : ''}${f.quotaError ? `<div class="acc-sub">${esc(f.quotaError)}</div>` : ''}<div class="acc-sub">共享百分比不按Key累加；目录非授权证明</div>`;
 }
 function deployQuotaHTML(a) {
   const d = a.deploy || {};

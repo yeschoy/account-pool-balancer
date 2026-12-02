@@ -103,6 +103,7 @@ type Server struct {
 	factoryTokenMu   sync.Mutex
 	factoryTokenLock map[string]*sync.Mutex
 	factoryEgressSeq atomic.Uint64
+	factoryBetas     factoryBetaMemory
 	// openAuth only rate-limits failed import-key authentications.
 	openAuth *adminAuth
 	// staging holds open-endpoint imports that collide with an account.

@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -523,7 +524,10 @@ func (c *Config) normalizeFactory() error {
 			return fmt.Errorf("factory: embeddings models require openai")
 		}
 	}
-	if c.FactoryErrorRules == nil {
+	// Only the exact list an older release shipped is upgraded; any
+	// administrator edit (order, notes, disabled, removed or added rules) is
+	// kept as it is.
+	if c.FactoryErrorRules == nil || isShippedFactoryErrorList(c.FactoryErrorRules) {
 		c.FactoryErrorRules = rules.DefaultFactoryErrorRules()
 	}
 	if c.FactoryRetryRules == nil {
@@ -538,6 +542,35 @@ func (c *Config) normalizeFactory() error {
 		return fmt.Errorf("factory: %w", err)
 	}
 	return rules.ValidateRetryRules(c.FactoryRetryRules)
+}
+
+// shippedFactoryErrorLists are the default lists earlier releases shipped,
+// written out rather than derived from the current defaults so a new default
+// never makes an old list look customized or upgrade itself.
+func shippedFactoryErrorLists() [][]rules.ErrorRule {
+	policy := rules.ErrorRule{ID: "factory-policy", Scope: rules.ScopeAccount, Action: rules.ActionIgnore, DownstreamStatus: 403, When: rules.Match{Statuses: []int{403}, BodyContains: []string{"content_policy_rejected"}}, Note: "使用策略拒绝立即停止；不改写内容、组织、客户端或换号绕过（执行层强制安全门）"}
+	auth := rules.ErrorRule{ID: "factory-auth", Scope: rules.ScopeAccount, Action: rules.ActionCooldown, DownstreamStatus: 502, When: rules.Match{Statuses: []int{401}}, Reset: &rules.Reset{Fallback: "60s"}, Note: "本Key鉴权失败，短暂冷却；不推断余额或永久封禁"}
+	funding := rules.ErrorRule{ID: "factory-funding", Scope: rules.ScopeAccount, Action: rules.ActionCooldown, DownstreamStatus: 503, When: rules.Match{Statuses: []int{402}}, Reset: &rules.Reset{Fallback: "10m"}, Note: "计费拒绝，停止本请求换号；不自动付款或修改Extra usage"}
+	modelID := rules.ErrorRule{ID: "factory-model-id-rejected", Scope: rules.ScopeModel, Action: rules.ActionCooldown, DownstreamStatus: 503,
+		When:  rules.Match{Statuses: []int{400}, BodyContains: []string{"invalid model id in request body"}},
+		Reset: &rules.Reset{Fallback: "24h", Max: "7d"},
+		Note:  "该账号所属组织套餐不包含此模型 ID（实测 pro_plus 组织调 gemini-4-* 一律 400，team 组织可用）：只冷却本号×模型并换号，账号其它模型照常使用，不扣健康分、不判封禁"}
+	forbidden := rules.ErrorRule{ID: "factory-forbidden", Scope: rules.ScopeModel, Action: rules.ActionIgnore, DownstreamStatus: 403, When: rules.Match{Statuses: []int{403}}, Note: "权限/组织/模型限制停止换号，不推断封禁"}
+	rateLimit := rules.ErrorRule{ID: "factory-rate-limit", Scope: rules.ScopeAccount, Action: rules.ActionCooldown, DownstreamStatus: 429, When: rules.Match{Statuses: []int{429}}, Reset: &rules.Reset{Header: "Retry-After", Format: "retry-after", Fallback: "60s"}, Note: "完整遵守Retry-After；多Key可能共享组织限额，默认不轮换"}
+	upstream := rules.ErrorRule{ID: "factory-upstream", Scope: rules.ScopeModel, Action: rules.ActionCooldown, When: rules.Match{Statuses: []int{500, 502, 503, 504}}, Reset: &rules.Reset{Header: "Retry-After", Format: "retry-after", Fallback: "5s"}, Note: "明确HTTP暂时故障，未输出且无状态请求可按尝试预算重试"}
+	return [][]rules.ErrorRule{
+		{policy, auth, funding, forbidden, rateLimit, upstream},
+		{policy, auth, funding, modelID, forbidden, rateLimit, upstream},
+	}
+}
+
+func isShippedFactoryErrorList(rs []rules.ErrorRule) bool {
+	for _, shipped := range shippedFactoryErrorLists() {
+		if reflect.DeepEqual(rs, shipped) {
+			return true
+		}
+	}
+	return false
 }
 
 // NativeGateway identifies byte-preserving native pools sharing replay and

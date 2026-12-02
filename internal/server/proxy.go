@@ -126,6 +126,9 @@ type requestLog struct {
 	CrossAccountFrom string             `json:"crossAccountFrom,omitempty"`
 	Attempts         []attemptLog       `json:"attempts"`
 	Workflow         []workflowDecision `json:"workflow,omitempty"`
+	// FactoryBetaDropped names the Anthropic-Beta flags Factory refused, after
+	// which the request was resent once without them.
+	FactoryBetaDropped []string `json:"factoryBetaDropped,omitempty"`
 
 	ClientRequestHeaders          map[string][]string `json:"clientRequestHeaders,omitempty"`
 	ClientSessionHeaderStatus     map[string]string   `json:"clientSessionHeaderStatus,omitempty"`
@@ -1941,22 +1944,6 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 		m, _ := cfg.Factory.Model(rec.Model)
 		s.factoryHeaders(cfg, req.Header, acct, m, rec.factoryPlan)
 		if ocTo == opencode.Messages {
-			if rec.factoryPlan != nil && rec.factoryPlan.beta {
-				betas := strings.Split(req.Header.Get("Anthropic-Beta"), ",")
-				found := false
-				for _, beta := range betas {
-					if strings.TrimSpace(beta) == factoryFastBeta {
-						found = true
-					}
-				}
-				if !found {
-					value := strings.TrimSpace(req.Header.Get("Anthropic-Beta"))
-					if value != "" {
-						value += ","
-					}
-					req.Header.Set("Anthropic-Beta", value+factoryFastBeta)
-				}
-			}
 			// droid's Anthropic client pins this version; a downstream
 			// caller's other value is not what Factory saw from droid.
 			req.Header.Set("Anthropic-Version", "2023-06-01")
@@ -2076,21 +2063,24 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	}
 	defer resp.Body.Close()
 	markSent()
-	if acct.Provider == config.ProviderFactory && resp.Header.Get("Content-Encoding") != "" {
+	if acct.Provider == config.ProviderFactory {
 		// The transport sends droid's Accept-Encoding and Go does not decode
 		// automatically, so every Factory body is decoded here before any
 		// parser (JSON, SSE, Gemini aggregation) sees it.
-		decoded, derr := decodeFactoryBody(resp.Body, resp.Header.Get("Content-Encoding"))
+		derr := decodeFactoryResponse(resp)
+		if derr == nil && ocTo == opencode.Messages && resp.StatusCode == http.StatusBadRequest {
+			if retried := s.factoryRetryRejectedBetas(client, req, body, resp, rec); retried != nil {
+				defer retried.Body.Close()
+				resp = retried
+				derr = decodeFactoryResponse(resp)
+			}
+		}
 		if derr != nil {
 			res.kind, res.status, res.terminal, res.category = outFailed, http.StatusBadGateway, "upstream_encoding", "upstream"
 			res.contentType = "application/json"
 			res.body = []byte(`{"error":{"type":"api_error","code":"upstream_encoding","message":"Factory response used an unsupported content-encoding"}}`)
 			return res
 		}
-		resp.Body = decoded
-		resp.Header.Del("Content-Encoding")
-		resp.Header.Del("Content-Length")
-		resp.ContentLength = -1
 	}
 	res.upstreamStatus = resp.StatusCode
 	res.header = resp.Header

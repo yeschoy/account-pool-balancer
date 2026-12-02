@@ -40,6 +40,12 @@ type FactoryState struct {
 	ExtraBalanceCents *float64        `json:"extraUsageBalanceCents,omitempty"`
 	ExtraAllowed      *bool           `json:"extraUsageAllowed,omitempty"`
 	QuotaDenied       bool            `json:"quotaDenied,omitempty"`
+	// The subscription fields billing/limits reports beside the windows. Nil
+	// means the response did not carry the field, not false.
+	HasActiveSubscription      *bool  `json:"hasActiveSubscription,omitempty"`
+	UsesTokenRateLimitsBilling *bool  `json:"usesTokenRateLimitsBilling,omitempty"`
+	CanManageOverage           *bool  `json:"canManageOverage,omitempty"`
+	OveragePreference          string `json:"overagePreference,omitempty"`
 }
 
 // FactoryView returns the already immutable state; the API never mutates it.
@@ -60,11 +66,19 @@ func (f *FactoryState) clone() *FactoryState {
 		v := *f.ExtraBalanceCents
 		c.ExtraBalanceCents = &v
 	}
-	if f.ExtraAllowed != nil {
-		v := *f.ExtraAllowed
-		c.ExtraAllowed = &v
-	}
+	c.ExtraAllowed = cloneBool(f.ExtraAllowed)
+	c.HasActiveSubscription = cloneBool(f.HasActiveSubscription)
+	c.UsesTokenRateLimitsBilling = cloneBool(f.UsesTokenRateLimitsBilling)
+	c.CanManageOverage = cloneBool(f.CanManageOverage)
 	return &c
+}
+
+func cloneBool(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	v := *b
+	return &v
 }
 func (f *FactoryState) Fresh(now time.Time, stale time.Duration) bool {
 	return f != nil && f.QuotaState == "ok" && !f.QuotaAt.IsZero() && now.Sub(f.QuotaAt) < stale
@@ -202,15 +216,32 @@ func parseFactoryLimits(b []byte) (*FactoryState, error) {
 			Standard *windows `json:"standard"`
 			Core     *windows `json:"core"`
 		} `json:"limits"`
-		Extra   *float64 `json:"extraUsageBalanceCents"`
-		Allowed *bool    `json:"extraUsageAllowed"`
+		Extra        *float64 `json:"extraUsageBalanceCents"`
+		Allowed      *bool    `json:"extraUsageAllowed"`
+		Subscription *bool    `json:"hasActiveSubscription"`
+		TokenBilling *bool    `json:"usesTokenRateLimitsBilling"`
+		CanManage    *bool    `json:"canManageOverage"`
+		Overage      string   `json:"overagePreference"`
 	}
-	if json.Unmarshal(b, &doc) != nil || doc.Limits == nil || doc.Limits.Standard == nil {
+	if json.Unmarshal(b, &doc) != nil {
 		return nil, errors.New("Factory response has no valid Standard limits")
 	}
-	out := &FactoryState{Windows: []FactoryWindow{}, ExtraBalanceCents: doc.Extra, ExtraAllowed: doc.Allowed}
+	out := &FactoryState{Windows: []FactoryWindow{}, ExtraBalanceCents: doc.Extra, ExtraAllowed: doc.Allowed,
+		HasActiveSubscription: doc.Subscription, UsesTokenRateLimitsBilling: doc.TokenBilling, CanManageOverage: doc.CanManage, OveragePreference: doc.Overage}
+	if len(out.OveragePreference) > 64 {
+		out.OveragePreference = out.OveragePreference[:64]
+	}
 	if doc.Extra != nil && (math.IsNaN(*doc.Extra) || math.IsInf(*doc.Extra, 0) || *doc.Extra < 0) {
 		return nil, errors.New("Factory invalid Extra usage balance")
+	}
+	noSubscription := doc.Subscription != nil && !*doc.Subscription
+	if doc.Limits == nil || doc.Limits.Standard == nil {
+		// An organization without a subscription has no windows to report;
+		// that is a known state, not an unreadable response.
+		if noSubscription {
+			return out, nil
+		}
+		return nil, errors.New("Factory response has no valid Standard limits")
 	}
 	for _, p := range []struct {
 		name string
@@ -236,7 +267,7 @@ func parseFactoryLimits(b []byte) (*FactoryState, error) {
 			out.Windows = append(out.Windows, FactoryWindow{Pool: p.name, Name: v.name, UsedPercent: *v.w.Used, ResetsAt: end, Active: !end.IsZero()})
 		}
 	}
-	if len(out.Windows) == 0 {
+	if len(out.Windows) == 0 && !noSubscription {
 		return nil, errors.New("Factory reported no usage windows")
 	}
 	return out, nil
@@ -312,6 +343,7 @@ func (p *Poller) fetchFactory(ctx context.Context, cfg *config.Config, a config.
 				f.Windows = nil
 				f.ExtraBalanceCents = nil
 				f.ExtraAllowed = nil
+				f.HasActiveSubscription, f.UsesTokenRateLimitsBilling, f.CanManageOverage, f.OveragePreference = nil, nil, nil, ""
 				f.QuotaAt = time.Time{}
 				f.QuotaState = "unknown"
 				f.QuotaError = ""
@@ -349,6 +381,8 @@ func (p *Poller) fetchFactory(ctx context.Context, cfg *config.Config, a config.
 			q, err = parseFactoryLimits(b)
 			if err == nil {
 				f.Windows, f.ExtraBalanceCents, f.ExtraAllowed = q.Windows, q.ExtraBalanceCents, q.ExtraAllowed
+				f.HasActiveSubscription, f.UsesTokenRateLimitsBilling = q.HasActiveSubscription, q.UsesTokenRateLimitsBilling
+				f.CanManageOverage, f.OveragePreference = q.CanManageOverage, q.OveragePreference
 				f.QuotaAt = now
 				f.QuotaState = "ok"
 				f.QuotaError = ""

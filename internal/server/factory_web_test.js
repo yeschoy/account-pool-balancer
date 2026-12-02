@@ -20,7 +20,11 @@ assert.match(usageCell,/\$1\.25/);assert.match(usageCell,/累计 5 次/);assert.
 let rendered=context.factoryQuotaHTML({factory:{quotaError:'<img onerror=x>',windows:[],quotaState:'unsupported-credential'}});
 assert.match(rendered,/额度未知/);assert.match(rendered,/&lt;img/);assert.doesNotMatch(rendered,/<img|\$0\.00/);
 rendered=context.factoryQuotaHTML({quotaFresh:true,factory:{windows:[{pool:'standard',name:'5h',usedPercent:0,active:true,resetsAt:'2099-01-01T00:00:00Z'}],extraUsageBalanceCents:0}});
-assert.match(rendered,/已用 0%/);assert.match(rendered,/\$0\.00/);
+assert.match(rendered,/已用 0%/);assert.match(rendered,/\$0\.00/);assert.doesNotMatch(rendered,/订阅|超额/);
+rendered=context.factoryQuotaHTML({quotaFresh:true,factory:{windows:[],hasActiveSubscription:true,overagePreference:'droidCore',canManageOverage:false,usesTokenRateLimitsBilling:true}});
+assert.match(rendered,/订阅有效/);assert.match(rendered,/超额走 Droid Core/);assert.match(rendered,/无权改超额偏好/);assert.match(rendered,/按 Token 限额计费/);
+rendered=context.factoryQuotaHTML({quotaFresh:false,factory:{windows:[],hasActiveSubscription:false,overagePreference:'<b>x'}});
+assert.match(rendered,/上次无有效订阅/);assert.match(rendered,/&lt;b&gt;x/);assert.doesNotMatch(rendered,/<b>x/);
 vm.runInContext(source.slice(source.indexOf('const STRATEGY_HINTS'),source.indexOf('// ---- error / retry rules')),context);
 const fields=vm.runInContext('routingFields().map(f=>f[0])',context);
 for(const name of ['strategy','sticky','onBindingBusy','sessionHeaders','explicitTtlSec','directMaxConns','proxyMaxConns'])assert.ok(fields.includes(name));

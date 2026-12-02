@@ -18,7 +18,13 @@ type factoryRequestPlan struct {
 	body     []byte
 	model    string
 	beta     bool
-	tools    factory.ToolNames
+	// contextManagement marks a Messages body carrying context_management,
+	// which Factory accepts only beside its beta flag.
+	contextManagement bool
+	// thinkingAdapted marks a thinking setting rewritten into the form an
+	// adaptive-only Claude model accepts.
+	thinkingAdapted bool
+	tools           factory.ToolNames
 	// session and messageID are droid's conversation and message identifiers
 	// for this request. droid sends both on every model call; they derive from
 	// the gateway's own conversation fingerprint, never from the caller.
@@ -172,6 +178,8 @@ func prepareFactoryPlan(cfg *config.Config, path string, body []byte, trusted bo
 		}
 	}
 	if to == opencode.Messages {
+		_, plan.contextManagement = m["context_management"]
+		plan.body, plan.thinkingAdapted = factory.NormalizeClaudeThinking(plan.model, plan.body)
 		var err error
 		plan.body, plan.tools, err = factory.WrapTools(plan.body)
 		if err != nil {

@@ -146,9 +146,10 @@ func (s *Server) factoryHeaders(cfg *config.Config, h http.Header, acct config.A
 	// from droid's identity alone, so an added proxy cannot be undone by a
 	// header that names another egress or client.
 	// Anthropic-Beta is functional feature negotiation, not an address or
-	// transport fingerprint; keep the caller's beta list (droid's fast-mode
-	// beta is added later) and drop every other downstream value.
-	anthropicBeta := h.Get("Anthropic-Beta")
+	// transport fingerprint; keep the caller's flags except another client's
+	// identity flags and the ones Factory refuses, and drop every other
+	// downstream value.
+	anthropicBeta := factory.FilterAnthropicBetas(h.Values("Anthropic-Beta"), s.factoryBetas.rejected)
 	for name := range h {
 		h.Del(name)
 	}
@@ -211,6 +212,16 @@ func (s *Server) factoryHeaders(cfg *config.Config, h http.Header, acct config.A
 		// and the same protocol version as the capture.
 		factory.ApplyAPIEndpointHeaders(h)
 		h.Set("Anthropic-Version", "2023-06-01")
+		if wireProtocol(m.Protocol, plan) == "messages" && plan != nil {
+			// droid's fast-mode flag, and the flag a context_management body
+			// needs on Factory's Anthropic route.
+			if plan.beta {
+				anthropicBeta = factory.AnthropicBetaAppend(anthropicBeta, factoryFastBeta)
+			}
+			if plan.contextManagement {
+				anthropicBeta = factory.AnthropicBetaAppend(anthropicBeta, factory.ContextManagementBeta)
+			}
+		}
 		if anthropicBeta != "" {
 			h.Set("Anthropic-Beta", anthropicBeta)
 		}
@@ -431,9 +442,6 @@ func (s *Server) testFactory(ctx context.Context, cfg *config.Config, a config.A
 	s.factoryHeaders(cfg, req.Header, a, m, plan)
 	if m.Protocol == "messages" {
 		req.Header.Set("Anthropic-Version", "2023-06-01")
-		if plan.beta {
-			req.Header.Set("Anthropic-Beta", factoryFastBeta)
-		}
 	}
 	start := time.Now()
 	resp, e := s.factoryHTTPClient(cfg, a.ProxyURL).Do(req)
