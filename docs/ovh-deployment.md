@@ -38,6 +38,16 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Factory 协议兼容补强：beta 过滤、thinking 规范化、订阅状态（2026-12-02 05:12 UTC，37622e2）
+
+- 内容见 `docs/factory-pool.md` 首节（对照 cpa-plugin-factory-droid v0.4.2）。只提交 Factory 相关 17 个文件；工作区其它未提交改动（Mistral、searchgateway、websearch 等）不在本提交内。提交前在干净 worktree 跑 `go vet ./...` 与 `go test ./...` 全通过。
+- 预检：原运行 `release-26c2048-20261127T204218Z`（rev `26c2048`）healthy、0 重启、有 Healthcheck、磁盘余 237G。当前容器的 Compose 文件为 `docker-compose.yml` + 项目目录下的 `deploy-image.override.yml`（不是 `docker-compose.override.yml`）。
+- **05:11:45.806–05:11:53.402 UTC** 从 `git archive 37622e2`（997 文件）构建 `account-pool-balancer:release-37622e2-20261202T051144Z`（`sha256:acc50d7f…`，OCI revision `37622e2`）。旧镜像保留为 `rollback-20261202T051144Z`（= `26c2048`）。新旧 Compose 有效配置对比只有 image 一行不同。
+- **05:12:29.1** 停旧实例，**05:12:32.0** 一致备份完成（`data.tgz` 91,655,743 字节，SHA256 前16位 `3904784ee411bb30`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`），存 `/home/ubuntu/backups/account-pool-balancer/20261202T051144Z-factory-beta-37622e2/`（0700）。约 **05:12:32.4** 新实例启动，**05:12:32.7** 宿主机首次健康（停机约 3.6 秒），**05:13:02.8** Docker healthy（0 重启、非 OOM、1000:1000、8GiB）。健康等待不计停机。
+- 验收：`ai-internal` 别名保留 `account-pool-balancer`、`opendesign-balancer`；`new-api` 容器到两个别名 `/healthz` 均 `{"ok":true}`；公网 `https://ods.yeschoy.io/healthz` 200，公网 `/assets/app.js?v=b22011041d` 与发布源码 SHA256 前16位同为 `c09d1753c9ada118`（含 `factorySubscriptionHTML`）。
+- 真实请求（经本池 Factory 下游 Key，`/v1/messages`，`max_tokens` ≤2048）全部 200：`claude-sonnet-5` 带虚构 beta `totally-bogus-beta-2099-01-01` → 200，日志 `factoryBetaDropped=["totally-bogus-beta-2099-01-01"]`（`req_fef013cc…`）；同请求再发 → 200 且无 `factoryBetaDropped`，说明网关记忆生效、未再次被拒重发（`req_286c5685…`）；`claude-opus-5` + `thinking.enabled/budget 1024` → 200（`req_c50156d7…`）；`claude-opus-5-5` + `thinking.disabled` → 200；`claude-sonnet-5` + `context_management` → 200。
+- **规则迁移未生效（按设计保留）**：线上 `factoryErrorRules` 仍为 7 条。原因是线上 `factory-model-id-rejected` 的 `bodyContains` 写的是 `Invalid model ID in request body`（大写），而 `79ec43c` 发布的默认值是小写，线上列表因此不等于任何已发布默认，被当作管理员改过的列表原样保留。`factory-no-subscription` 与 `factory-reasoning-effort-policy` 在线上**尚未启用**，需要在规则页手动添加，或经同意后改配置。
+- 回退：把项目目录 `deploy-image.override.yml` 的 image 改回 `account-pool-balancer:rollback-20261202T051144Z`，`docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后的写入。旧版不认识订阅字段与新规则 ID，会忽略。
 ## 历史推理字段对所有模型兼容（2026-11-27 20:42 UTC，26c2048）
 
 - 依据 issue `yetone/magpie#7216` 第二节：切到 Mistral 后带 `reasoning_content` 的旧会话被 `422 extra_forbidden`。真实上游复核（Vibe Key）：`reasoning_content` / `reasoning` / `thinking` 三者各自 422，位置 `body.messages[0].assistant.<字段>`，与 `call_source` 无关；**原生 thinking 块**在 `mistral-small-latest`、`zai-glm-5-3` 上均 200。

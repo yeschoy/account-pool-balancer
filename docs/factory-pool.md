@@ -1,6 +1,6 @@
 # Factory AI 号池与全局号池启停
 
-## 对照 cpa-plugin-factory-droid v0.4.2 的协议兼容补强（2026-12-02，未提交 / 未部署）
+## 对照 cpa-plugin-factory-droid v0.4.2 的协议兼容补强（2026-12-02，已部署 37622e2，线上真实请求已验收；两条新规则线上未启用）
 
 上游证据均为 2026-12-02 经生产 balancer 的最小真实请求（`max_tokens` 32–256）：
 
@@ -11,7 +11,7 @@
   - `thinking.type=disabled`：`claude-sonnet-5-5` 实测要求改发 `between_tools`；`claude-opus-5-5`（含 Fast）与 Fable 系列不能关闭，改为 `adaptive` + effort `low`（调用方已给 effort 则保留）；Sonnet 5、Opus 5、Haiku 5.5、Opus 4.8 接受 disabled，不改。
   - 规范化后的形态逐一实测 200：sonnet-5-5 `between_tools`、opus-5-5 / opus-5-5-fast / fable-5 `adaptive+low`、opus-5 `adaptive+medium`。
 - **订阅字段**：`billing/limits` 额外解析 `hasActiveSubscription`、`overagePreference`、`canManageOverage`、`usesTokenRateLimitsBilling`，缺字段为未知而非 false；账号页显示「订阅有效 / 无有效订阅」「超额走 Droid Core / Extra usage」「可改 / 无权改超额偏好」「按 Token 限额计费」。明确无订阅且没有窗口的响应视为已知状态，不再报 `no valid Standard limits`。**不据此预先拦截**：还没有无订阅账号的真实推理样本，调度仍以真实拒绝为准（见下条规则）。
-- **新错误规则**（按 Factory 错误码匹配正文，不限状态码）：`factory-no-subscription`（`no_active_subscription`：账号冷却 30 分钟并立即刷新额度，下游 503）；`factory-reasoning-effort-policy`（`reasoning_effort_policy_rejected`：请求级，不扣健康、不换号，下游 400）。两条排在 `factory-policy` 之后。已保存配置中**未修改过的旧默认列表**（11-18 与 11-24 两版）在加载时自动升级；管理员改过的列表原样保留，需要时在规则页手动添加。
+- **新错误规则**（按 Factory 错误码匹配正文，不限状态码）：`factory-no-subscription`（`no_active_subscription`：账号冷却 30 分钟并立即刷新额度，下游 503）；`factory-reasoning-effort-policy`（`reasoning_effort_policy_rejected`：请求级，不扣健康、不换号，下游 400）。两条排在 `factory-policy` 之后。已保存配置中**未修改过的旧默认列表**（11-18 与 11-24 两版）在加载时自动升级；管理员改过的列表原样保留，需要时在规则页手动添加。生产列表的 `factory-model-id-rejected` 关键词是大写 `Invalid model ID…`（与发布默认的小写不同），因此未自动升级，两条新规则在生产上尚未启用。
 - 另行发现（本轮未改）：`claude-opus-4-8-fast` 默认路由实测 400 `'claude-opus-4-8' does not support the speed parameter`，即该 Fast 条目当前不可用；`claude-sonnet-5-5`（bedrock_anthropic）对非流式请求返回 `text/event-stream`。
 ## DSH 的 Chat Completions 大请求适配（已部署 8a68015，真实 DSH 待验收）
 
