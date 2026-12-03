@@ -246,6 +246,13 @@ func prepareMistralRequest(body []byte, path, cacheKey string) ([]byte, string, 
 			return nil, "", err
 		}
 	}
+	for i := range o.fields {
+		if key := o.fields[i].key; key == "messages" && path == "/v1/chat/completions" || key == "input" && path == "/v1/responses" {
+			if still, changed := mistralStillImages(o.fields[i].value); changed {
+				o.fields[i].value, o.fields[i].changed = still, true
+			}
+		}
+	}
 	if path == "/v1/chat/completions" {
 		for i := range o.fields {
 			if o.fields[i].key != "messages" {
