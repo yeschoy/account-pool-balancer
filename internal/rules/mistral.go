@@ -8,6 +8,12 @@ func DefaultMistralErrorRules() []ErrorRule {
 			When: Match{Statuses: []int{503}, BodyCodes: []string{"3800"}}, Note: "上游模型服务暂不可用，不扣账号健康；停止无收益换号，由客户端稍后重试"},
 		{ID: "mistral-tier-not-allowed", Scope: ScopeModel, Action: ActionCooldown, DownstreamStatus: 503,
 			When: Match{Statuses: []int{403}, BodyCodes: []string{"1910"}}, Reset: &Reset{Fallback: "24h"}, Note: "套餐不包含此模型：仅该账号×模型冷却24小时后复查，不隔离整号、不扣全局健康；资格变更后可手动恢复"},
+		// Measured 2026-12-03: Vibe (CHAT) keys list zai-glm-5-4 in /v1/models
+		// but every Chat call answers 403 api_key_scope_not_allowed (1912),
+		// while Studio keys serve it. The refusal names the key scope, so the
+		// server also cools the model on the other keys read as the same type.
+		{ID: "mistral-key-scope-not-allowed", Scope: ScopeModel, Action: ActionCooldown, DownstreamStatus: 503,
+			When: Match{Statuses: []int{403}, BodyCodes: []string{"1912"}}, Reset: &Reset{Fallback: "24h"}, Note: "此类Key（如Vibe）无权调用该模型（403/1912）：该Key及同类型Key×该模型冷却24小时后复查并换号，不隔离整号、不扣全局健康"},
 		{ID: "mistral-backend-out-of-capacity", Scope: ScopeModel, Action: ActionIgnore,
 			When: Match{Statuses: []int{429}, BodyCodes: []string{"3505"}}, Note: "上游后端容量不足，不是账号RPM或余额不足；不扣健康、不换号，保留429及Retry-After，由客户端退避"},
 		// Mistral answers a spent api_budget with 402 and the code 2303, and

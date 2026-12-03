@@ -147,6 +147,7 @@ Only nil or exact, unmodified factory arrays from before/after the existing3800 
 | Upstream | Default result |
 |---|---|
 | 403 + code1910 string/number | affected account×model24h; other models usable; bounded failover, final503 |
+| 403 + code1912 (`api_key_scope_not_allowed`) | key scope refusal (measured 2026-12-03: Vibe/CHAT keys list zai-glm-5-4 but are refused; Studio serves it). Default `mistral-key-scope-not-allowed`: model24h on the refusing key **and every key read as the same KeyType** (unread type spreads nothing), no health sample, failover, final503 `key_scope_not_allowed`; error log `peersCooled` |
 | 429 + code3505 string/number | one attempt, zero health penalty;429 and original Retry-After |
 | code only in message/nested object/substring or wrong HTTP status | existing rules; no guessed classification |
 | 429 + code1300 | existing account cooldown and bounded failover |

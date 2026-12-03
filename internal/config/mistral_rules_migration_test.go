@@ -102,3 +102,36 @@ func TestMistralApiBudgetRuleDoesNotLeakToOtherPools(t *testing.T) {
 		}
 	}
 }
+
+// The list shipped with the api_budget rule in its final place, unmodified,
+// gains the 1912 key-scope rule; the same list with any edit keeps its rules.
+func TestMistralKeyScopeRuleUpgradesOnlyUnmodifiedList(t *testing.T) {
+	var previous []rules.ErrorRule
+	for _, r := range rules.DefaultMistralErrorRules() {
+		if r.ID != "mistral-key-scope-not-allowed" {
+			previous = append(previous, r)
+		}
+	}
+	if len(previous) != len(rules.DefaultMistralErrorRules())-1 {
+		t.Fatal("default list does not carry the key-scope rule")
+	}
+	c := Default()
+	c.MistralErrorRules = append([]rules.ErrorRule(nil), previous...)
+	if err := c.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(c.MistralErrorRules, rules.DefaultMistralErrorRules()) {
+		t.Fatal("unmodified previous default did not gain the key-scope rule")
+	}
+	custom := append([]rules.ErrorRule(nil), previous...)
+	custom[0].Note = "operator notes"
+	c = Default()
+	c.MistralErrorRules = custom
+	before := c.Clone()
+	if err := c.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(c.MistralErrorRules, before.MistralErrorRules) {
+		t.Fatal("overwrote customized error rules")
+	}
+}

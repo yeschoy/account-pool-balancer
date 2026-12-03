@@ -196,10 +196,11 @@ func (c *Config) normalizeMistral() error {
 		}
 	}
 	errors, retries := rules.DefaultMistralErrorRules(), rules.DefaultMistralRetryRules()
-	// Four factory error lists have shipped: the original one (no 3800
+	// Five factory error lists have shipped: the original one (no 3800
 	// service rule), the tier/capacity one (3800 first), the one that also
-	// cools a spent api_budget to its reset (2303), and now the same list with
-	// that rule in its final place. Only an exact, unmodified older list is
+	// cools a spent api_budget to its reset (2303), the same list with that
+	// rule in its final place, and now the one with the 1912 key-scope rule.
+	// Only an exact, unmodified older list is
 	// replaced; any administrator edit (notes/order/items/disabled/empty
 	// included) is kept as it is.
 	if c.MistralErrorRules == nil || !reflect.DeepEqual(c.MistralErrorRules, errors) && isShippedMistralErrorList(c.MistralErrorRules) {
@@ -263,7 +264,8 @@ func shippedMistralErrorLists() [][]rules.ErrorRule {
 			Reset: &rules.Reset{Fallback: "10m", Max: "24h", BudgetReset: true},
 			Note:  "api_budget 用尽（402/2303）：冷却到该工作区 api_budget 的重置时间后自动恢复，不隔离账号、不扣全局健康；未读到重置时间时按最长 24 小时冷却并标注为估计值"},
 	}, tierFirst...)
-	return [][]rules.ErrorRule{{service, original[0], original[1], original[2], original[3]}, original, tierFirst, budgetFirst}
+	budgetInPlace := append([]rules.ErrorRule{service, tier, capacity, budgetFirst[0]}, original...)
+	return [][]rules.ErrorRule{{service, original[0], original[1], original[2], original[3]}, original, tierFirst, budgetFirst, budgetInPlace}
 }
 
 func isShippedMistralErrorList(rs []rules.ErrorRule) bool {

@@ -352,6 +352,36 @@ func (s *Server) mistralKeyIsVibe(ctx context.Context, acct config.Account) bool
 	return snap != nil && snap.Mistral != nil && snap.Mistral.KeyType == "CHAT"
 }
 
+const mistralKeyScopeRule = "mistral-key-scope-not-allowed"
+
+// coolMistralKeyScopePeers extends a 403/1912 model cooldown to every other
+// Mistral key read as the same type. The refusal names the key scope
+// ("APIKeyScope.vibe"), not the workspace, so each Vibe key would otherwise
+// cost one failed client request before the pool learned to skip it. A key
+// whose type was never read is not assumed to share the scope.
+func (s *Server) coolMistralKeyScopePeers(cfg *config.Config, acct config.Account, model string, until time.Time, status int, ruleID string) int {
+	kind := s.mistralKeyType(acct.ID)
+	if kind == "" || model == "" {
+		return 0
+	}
+	n := 0
+	for _, a := range cfg.Accounts {
+		if a.ID == acct.ID || a.Provider != acct.Provider || s.mistralKeyType(a.ID) != kind {
+			continue
+		}
+		s.pool.Cooldown(a.ID, model, until, status, ruleID, ruleID)
+		n++
+	}
+	return n
+}
+
+func (s *Server) mistralKeyType(id string) string {
+	if snap := s.quota.View(id); snap != nil && snap.Mistral != nil {
+		return snap.Mistral.KeyType
+	}
+	return ""
+}
+
 // mistralKeyTypeReadTimeout bounds the one-off read that decides the plan-key
 // scope. A slow or unreachable egress must not hold the request that triggered
 // it: the pool retries the read on the next request instead.

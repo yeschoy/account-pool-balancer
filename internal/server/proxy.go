@@ -181,6 +181,7 @@ type errorLog struct {
 	ResponseBytes         int                 `json:"responseBytes"`
 	ResponseBodyTruncated bool                `json:"responseBodyTruncated,omitempty"`
 	MistralValidation     []mistralValidation `json:"mistralValidation,omitempty"`
+	PeersCooled           int                 `json:"peersCooled,omitempty"`
 }
 
 // cacheRate is the cached share of the prompt. Messages usage reports input
@@ -1442,7 +1443,7 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 				ev.switchAccount = true
 				res.accountScoped = rule.Scope == rules.ScopeAccount
 			case rules.ActionCooldown:
-				if acct.Provider == config.ProviderMistral && rule.ID == "mistral-tier-not-allowed" && rule.Scope == rules.ScopeModel {
+				if acct.Provider == config.ProviderMistral && (rule.ID == "mistral-tier-not-allowed" || rule.ID == mistralKeyScopeRule) && rule.Scope == rules.ScopeModel {
 					// A model's subscription qualification says nothing about
 					// this key's health or eligibility for other models.
 					sample, el.HealthAction = false, "none"
@@ -1517,6 +1518,9 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 				switch target {
 				case "model":
 					s.pool.Cooldown(acct.ID, model, now.Add(d), st, rule.ID, rule.ID)
+					if acct.Provider == config.ProviderMistral && rule.ID == mistralKeyScopeRule {
+						el.PeersCooled = s.coolMistralKeyScopePeers(cfg, acct, model, now.Add(d), st, rule.ID)
+					}
 				case "class":
 					s.pool.ClassCooldown(acct.ID, class, now.Add(d), st, rule.ID, rule.ID)
 				default:
