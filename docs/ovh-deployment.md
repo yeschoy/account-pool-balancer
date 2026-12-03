@@ -38,6 +38,16 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral 动图 GIF 改发首帧 PNG（2026-12-03 10:52 UTC，5382770）
+
+- 背景：上游对任何多帧 GIF 返回 400 `Image is an animated GIF`（谎报 `image/png` 也一样），单帧 GIF/PNG 均 200（OVH 直连实测）。GIF 进入历史后同一会话每轮失败，11-30 起生产 157 次，全为 `deepseek-v4-1-flash-1017` Chat。`5382770` 在 Chat `messages` / Responses `input` 的图片块中把多帧 GIF data URL 换成首帧 PNG，静态图、外链、损坏或超 4096×4096 的 GIF 原样发出；契约见 `docs/mistral.md`「动图 GIF 自动改发首帧」。新增 4 个测试（去掉接入即失败）与 2 个基准；干净 worktree 内 `go vet ./...`、`go build ./cmd/odb`、`go test ./...`（32 包）全通过。只提交这 4 个文件，主工作区其他未提交改动不在内。
+- 预检：原运行 `release-37622e2-20261202T051144Z`（rev `37622e2`）healthy、0 重启、Healthcheck 存在、磁盘余 237G；Compose 为 `docker-compose.yml` + `deploy-image.override.yml`，新旧有效配置对比只有 image 一行不同。
+- 本地 `git archive 5382770`（999 文件）→ scp（SHA256 校验）→ `/home/ubuntu/project/account-pool-balancer-releases/20261203T105048Z-5382770/`。**10:51:56.8–10:52:04.7** 构建 `account-pool-balancer:release-5382770-20261203T105048Z`（`sha256:9738df54…`，OCI revision `5382770`）。旧镜像保留为 `rollback-20261203T105048Z`（= `37622e2`）。
+- **10:52:36.8** 停旧实例，**10:52:39.6** 一致备份完成（`data.tgz` 92,337,312 字节，SHA256 前16位 `7b425ec1a940205c`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`），存 `/home/ubuntu/backups/account-pool-balancer/20261203T105048Z-mistral-gif-5382770/`（0700）。**10:52:39.9** 新实例启动，**10:52:40.2** 宿主机首次健康（停机约 3.4 秒），**10:53:29** Docker healthy（0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在）。
+- 验收：`ai-internal` 别名保留 `account-pool-balancer`、`opendesign-balancer`；`new-api` 容器到两个别名 `/healthz` 均 `{"ok":true}`；公网 `https://ods.yeschoy.io/healthz` 200；`config.json` revision 7162、329 账号、21 下游 Key、48 个启用 Mistral 号、`chatMetadata=chat-key` 保留；启动后无 panic/fatal。
+- 真实请求（经 Balancer，临时 Mistral 下游 Key `tmp-gif-verify`，用后已删除并确认 clientKeys 回到 21）：本轮动图 GIF → 200（max_tokens=64 时可见 content 为空，属思考截断，不是报错）；历史中带动图 GIF 再追问 → 200 `Red`；谎报 `image/png` 的动图（带 `detail`）→ 200 `Red`。切换后 48 次自然流量全部 200、错误日志为空。
+- 回退：把项目目录 `deploy-image.override.yml` 的 image 改回 `account-pool-balancer:rollback-20261203T105048Z`，`docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后写入。回退后动图 GIF 重新 400。
+- 未做：外链（https）动图 GIF 仍由上游下载并拒绝，号池不代抓；「Total number of images exceeds 20」（同期 553 次）是另一个上游限制，本次未处理。
 ## Factory 协议兼容补强：beta 过滤、thinking 规范化、订阅状态（2026-12-02 05:12 UTC，37622e2）
 
 - 内容见 `docs/factory-pool.md` 首节（对照 cpa-plugin-factory-droid v0.4.2）。只提交 Factory 相关 17 个文件；工作区其它未提交改动（Mistral、searchgateway、websearch 等）不在本提交内。提交前在干净 worktree 跑 `go vet ./...` 与 `go test ./...` 全通过。
