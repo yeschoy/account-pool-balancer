@@ -38,6 +38,17 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral 403/1912 Key 作用域拒绝改为冷却换号（2026-12-03 14:56 UTC，235ff19）
+
+- 背景：12-03 06:56 起 `zai-glm-5-4` 共 154 次 502 `upstream account authentication failed`。上游原文 `403 api_key_scope_not_allowed / code 1912`（"not available for API key with scope APIKeyScope.vibe"）：Vibe(CHAT) Key 的 `/v1/models` 列出该模型但调用必拒，Studio Key 同期 200。没有规则匹配 1912，于是走默认分支：不换号、不冷却，每次重选同一 Vibe Key，`writeFailure` 再把 403 统一改写成 502「认证失败」。
+- `235ff19`：新增默认规则 `mistral-key-scope-not-allowed`（403+bodyCode 1912，model 作用域冷却 24h，downstream 503，不扣健康，覆盖通用 403 retry-stop 换号）；同时把该模型冷却扩到**所有已读出同一 KeyType 的 Mistral Key**（未读类型不扩散），错误日志新增 `peersCooled`。上一版未改动的默认列表自动升级，管理员改过的列表原样保留。新增 3 个服务端测试（去掉扩散即复现生产症状）、规则/迁移测试；干净 worktree 内 `go vet ./...`、`go test ./...`（32 包）通过。
+- 线上规则：`mistralErrorRules` 是管理员改过的列表（含自定义 `403`/`402`/`429`/`400-image`），不会自动迁移。经用户要求修复并上线，在停机窗口、备份之后只在 `mistral-tier-not-allowed` 之后插入这一条（11→12），解析比对确认其余内容完全不变。
+- 构建：`git archive 235ff19`（1000 文件）→ scp（SHA256 校验）→ `/home/ubuntu/project/account-pool-balancer-releases/20261203T142724Z-235ff19/`；**14:28:22.0–14:28:29.8** 构建 `account-pool-balancer:release-235ff19-20261203T142724Z`（`sha256:5db753ce…`，OCI revision `235ff19`）。旧镜像保留为 `rollback-20261203T142724Z`（= `5382770`）。新旧 Compose 有效配置只差 image 一行。
+- 切换：**14:56:26.2** 停旧实例，**14:56:29.2** 一致备份完成（`data.tgz` 92,600,558 字节，SHA256 前16位 `22ba8dab895c7095`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`），存 `/home/ubuntu/backups/account-pool-balancer/20261203T142724Z-mistral-keyscope-235ff19/`（0700）；插入规则后 **14:56:29.5** 新实例启动，**14:56:29.8** 宿主机首次健康（停机约 3.6 秒），14:57:00 前 Docker healthy（0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在）。构建与切换之间约 28 分钟为等待操作确认，不计停机。
+- 验收：`ai-internal` 别名保留 `account-pool-balancer`、`opendesign-balancer`；`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；revision 7164、329 账号、21 下游 Key、48 个启用 Mistral 号、`chatMetadata=chat-key` 保留；启动日志无 panic/fatal/corrupt。
+- 真实验证：自然流量 15:00:18 一条 `zai-glm-5-4` 先落 `zxg-08-vibe-key` → 403 命中新规则（`healthAction=none`、`switched=true`、`peersCooled=75`）→ 换 `zxg-08-studio-key` 200；之后再无请求落到 Vibe Key。临时 Mistral 下游 Key `tmp-keyscope-verify` 发 6 次 `zai-glm-5-4` 全部 200（均 Studio、1 次尝试），用后删除并确认 clientKeys 回到 21。切换后至核验时 502 为 0。
+- 回退：把项目目录 `deploy-image.override.yml` 的 image 改回 `account-pool-balancer:rollback-20261203T142724Z`，`docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；旧版不认识 `peersCooled`，新规则仍可按普通 model 冷却生效（无同类型扩散）。不自动用旧 data 覆盖上线后写入。
+- 未处理：Studio Key 上 `zai-glm-5-4` 的 422（切换前后各约 10 次）是请求格式被上游拒绝，与本问题无关；Vibe Key 冷却 24h 后会各自再被试一次，届时再由规则冷却。
 ## Mistral 动图 GIF 改发首帧 PNG（2026-12-03 10:52 UTC，5382770）
 
 - 背景：上游对任何多帧 GIF 返回 400 `Image is an animated GIF`（谎报 `image/png` 也一样），单帧 GIF/PNG 均 200（OVH 直连实测）。GIF 进入历史后同一会话每轮失败，11-30 起生产 157 次，全为 `deepseek-v4-1-flash-1017` Chat。`5382770` 在 Chat `messages` / Responses `input` 的图片块中把多帧 GIF data URL 换成首帧 PNG，静态图、外链、损坏或超 4096×4096 的 GIF 原样发出；契约见 `docs/mistral.md`「动图 GIF 自动改发首帧」。新增 4 个测试（去掉接入即失败）与 2 个基准；干净 worktree 内 `go vet ./...`、`go build ./cmd/odb`、`go test ./...`（32 包）全通过。只提交这 4 个文件，主工作区其他未提交改动不在内。
