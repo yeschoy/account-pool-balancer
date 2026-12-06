@@ -61,6 +61,23 @@ func mistralHasAnimatedGIFError(body []byte) bool {
 	return false
 }
 
+// mistralRuleText lets error/retry rules see the code of a Responses failure.
+// Rules read only a top-level code: Chat answers {"code":"1912",...} but
+// Responses answers {"error":{"code":"1912",...}}, which otherwise matches no
+// rule and surfaces a model-scope 403 as an account authentication failure.
+// Only an envelope whose sole member is an error object is unwrapped.
+func mistralRuleText(body string) string {
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal([]byte(body), &envelope) != nil || len(envelope) != 1 {
+		return body
+	}
+	inner := bytes.TrimSpace(envelope["error"])
+	if len(inner) == 0 || inner[0] != '{' {
+		return body
+	}
+	return string(inner)
+}
+
 func mistralPublicRequestMessage(err error) string {
 	msg := strings.TrimPrefix(err.Error(), "Mistral ")
 	if hasMistralErrorBrand([]byte(msg)) {

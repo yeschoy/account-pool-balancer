@@ -1416,11 +1416,15 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 		if acct.Provider == config.ProviderPerch {
 			errRules = rules.PerchErrorRules(errRules)
 		}
-		retry := rules.MatchRetry(retRules, st, matchText, res.header)
+		ruleMatch, ruleText := matchText, redacted
+		if acct.Provider == config.ProviderMistral {
+			ruleMatch, ruleText = mistralRuleText(matchText), mistralRuleText(redacted)
+		}
+		retry := rules.MatchRetry(retRules, st, ruleMatch, res.header)
 		if retry != nil {
 			el.RetryRuleID, el.RetryDecision = retry.ID, retry.Decision
 		}
-		rule := rules.MatchError(errRules, st, redacted, res.header)
+		rule := rules.MatchError(errRules, st, ruleText, res.header)
 		if c, r := membershipLimits(matchText); c > 0 || r > 0 {
 			s.pool.Learn(acct.ID, c, r)
 		}

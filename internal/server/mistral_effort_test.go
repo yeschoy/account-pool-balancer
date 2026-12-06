@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-var mistralReasoningTestModels = []string{"deepseek-v4-1-flash-1017", "zai-glm-5-3", "zai-glm-5-3-flash"}
+var mistralReasoningTestModels = []string{"deepseek-v4-1-flash-1017", "zai-glm-5-3", "zai-glm-5-3-flash", "zai-glm-5-4"}
 
 func TestMistralThreeModelChatEffort(t *testing.T) {
 	for _, model := range mistralReasoningTestModels {

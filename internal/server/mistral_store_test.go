@@ -36,7 +36,7 @@ func TestMistralDeepSeekStatelessStoreCompatibility(t *testing.T) {
 
 // Channel 182: both hosted GLM models reject even store:false on native Chat.
 func TestMistralGLMStatelessStoreActualHTTP(t *testing.T) {
-	for _, model := range []string{"zai-glm-5-3", "zai-glm-5-3-flash"} {
+	for _, model := range []string{"zai-glm-5-3", "zai-glm-5-3-flash", "zai-glm-5-4"} {
 		for _, tc := range []struct {
 			name, store string
 			stream      bool
@@ -86,7 +86,7 @@ func TestMistralGLMStatelessStoreActualHTTP(t *testing.T) {
 }
 
 func TestMistralStoreTrueAndAmbiguousRejectedLocally(t *testing.T) {
-	for _, model := range []string{"deepseek-v4-1-flash-1017", "zai-glm-5-3", "zai-glm-5-3-flash"} {
+	for _, model := range []string{"deepseek-v4-1-flash-1017", "zai-glm-5-3", "zai-glm-5-3-flash", "zai-glm-5-4"} {
 		t.Run(model, func(t *testing.T) {
 			e := newMistralEnv(t)
 			for _, fields := range []string{`"store":true`, `"store":"false"`, `"store":0`, `"store":false,"st\u006fre":null`} {

@@ -61,7 +61,7 @@ Mistral 预算按工作区计费，但每次预算读取要 3 个上游请求（
 - 按用户2026-11-09最新要求，三种模型的 Chat / Responses 均支持 `low` / `high` / `max`；**未传默认 high，显式 max 保留**，替代旧版DeepSeek max→high策略。null、空值、其他档位（none/medium/xhigh/minimal）或非法档位值类型沿用归一high策略。Chat使用 `reasoning_effort`，Responses使用原生 `reasoning.effort`；兼容两种写法，归一后同值合并、冲突拒绝。Responses的原生reasoning其他字段及完整input历史不丢弃，支持性仍由上游验证；不套用Chat专属思考开关清理。高档位可能增加思考用量和耗时，不自动增大输出预算。其他模型、FIM、input_tokens、其他池不套用该规则。
 - 同一精确 DeepSeek Chat 的 user 图片块中，先清除 NewAPI 泄漏的空内部 `MimeType:""/null`（已实测被上游以 `extra_forbidden` 拒绝），再将仅含 `url` 的 `image_url:{"url":"..."}` 对象转成原生字符串 `image_url:"..."`，支持 data URL，保留图片和原有文本/顺序；带 detail 等额外选项的对象保留这些选项，不丢弃语义，非空 MimeType 不擅自删除。其他模型/协议/号池不套用此转换。
 - **2026-11-11 13:05 UTC已随00ba86a部署OVH**：精确 DeepSeek Chat 的 assistant 文本块仅清除无内容的 `annotations:[]/null`（数组内空白和转义字段名同样处理）。真实422明确拒绝空注解；真实非空引用/注解、未知类型仍保留交上游校验，不靠丢弃语义换成功。重复字段本地400；完整思考/正文/工具/图片/缓存键保持，其他角色、模型及协议不套用。安全错误坐标可显示固定字段名 `annotations`，不记录引用内容。
-- 除上述明确的缓存补齐、思考格式及精确模型参数兼容外，原生字段/工具/模型ID/实际客户端UA保持不变；没有转换的正文保留原字节。精确 DeepSeek Flash 1017、GLM 5.3 和 GLM 5.3 Flash 的 Chat 仅省略不支持的根 `store:false/null`，`store:true`、错误类型和重复字段本地拒绝；不修改缓存键或 `metadata.store`，其他模型/协议不套用该规则。未知字段不静默丢弃，不支持时明确报错。
+- 除上述明确的缓存补齐、思考格式及精确模型参数兼容外，原生字段/工具/模型ID/实际客户端UA保持不变；没有转换的正文保留原字节。精确 DeepSeek Flash 1017、GLM 5.3、GLM 5.3 Flash 和 GLM 5.4 的 Chat 仅省略不支持的根 `store:false/null`，`store:true`、错误类型和重复字段本地拒绝；不修改缓存键或 `metadata.store`，其他模型/协议不套用该规则。未知字段不静默丢弃，不支持时明确报错。
 - 401 隔离失效 Key；402 冷却——其中精确 `402` + 顶层 code `2303`（`billing_api_budget_exhausted`）命中默认规则 `mistral-api-budget-exhausted`，**冷却到该工作区 `api_budget.reset_at` 后自动恢复**，不 hard-quarantine、不扣全局健康、不累加翻倍；上游这份错误不带时间，快照里没有可用重置时间时按最长 24 小时兜底，账号状态行会注明「未读取到重置时间，按最长兜底冷却（估计值）」。其他 402 仍按原规则 10 分钟起逐次翻倍、最长 6 小时。429 尊重完整 `Retry-After`；其他临时 5xx 短冷却。明确的503+顶层code3800视为模型服务不可用，不扣账号健康、不重复换号，并保留上游Retry-After；旧的完整出厂规则自动升级，任何自定义规则/顺序/备注/空列表保留。确定性请求/权限错误不遍历账号。固定代理失败不回退直连；已发送且结果未知或流已输出的请求不重放；凭证请求不跟随重定向。
 
 ## DeepSeek 用户历史的 1h 缓存提示 422（2026-11-24，已部署）
@@ -207,6 +207,7 @@ Responses SSE识别`event:`和根`data.type`中的终态，首帧即`response.co
 | DeepSeek V4.1 Flash 1017 | `deepseek-v4-1-flash-1017` | low / high / max，缺省high |
 | GLM 5.3 | `zai-glm-5-3` | low / high / max，缺省high |
 | GLM 5.3 Flash | `zai-glm-5-3-flash` | low / high / max，缺省high |
+| GLM 5.4 | `zai-glm-5-4` | low / high / max，缺省high（2026-12-05生产400确认不支持none；仅Studio Key可调用，Vibe Key返回403/1912） |
 | Mistral Large 4 | `mistral-large-4-0` | 原生透传，不套用上述默认/归一策略；官方档位low / medium / high |
 
 NewAPI里的`deepseek-v4.1-flash-1017`、`glm-5.3`等客户端别名应由渠道映射到实际上游ID；本轮不新增模型别名配置，不将Modal的`glm-5-3`短名冒充Mistral原生ID。DeepSeek专属的store/图片/seed等适配不因公共思考控制或developer角色兼容而扩散到GLM/Large；developer角色兼容的精确范围和本地/部署状态见上文。

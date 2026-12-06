@@ -121,3 +121,63 @@ func TestMistralKeyScopeUnreadTypeCoolsOnlyTheRefusingKey(t *testing.T) {
 		t.Fatal("a key of unread type spread its cooldown to peers")
 	}
 }
+
+// The production 403 body of 2026-12-05 for a Vibe key calling zai-glm-5-4
+// over Responses: the same refusal, with the code nested under "error".
+const mistralResponsesKeyScopeBody = `{"error":{"code":"1912","message":"Model scoped-model is not available for API key with scope APIKeyScope.vibe","param":null,"type":"api_key_scope_not_allowed"}}`
+
+const mistralResponsesOK = `{"id":"reply","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":3,"output_tokens":1}}`
+
+func TestMistralResponsesKeyScopeDenialFailsOver(t *testing.T) {
+	e := newMistralKeyScopeEnv(t)
+	e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") != "Bearer mstrl_mock_secret_2" {
+			w.WriteHeader(403)
+			fmt.Fprint(w, mistralResponsesKeyScopeBody)
+			return
+		}
+		fmt.Fprint(w, mistralResponsesOK)
+	})
+	body := `{"model":"scoped-model","input":"hi"}`
+	if st, b := e.post(t, "/v1/responses", body, nil); st != 200 || e.count() != 2 || e.call(1).key != "Bearer mstrl_mock_secret_2" {
+		t.Fatalf("nested key-scope denial did not fail over to the Studio key: status=%d calls=%d reply=%s", st, e.count(), b)
+	}
+	views := e.s.pool.Views(e.s.cfg.Get())
+	for _, id := range []string{"m1", "m3"} {
+		if ms := views[id].State.Models["scoped-model"]; ms == nil || ms.RuleID != mistralKeyScopeRule {
+			t.Fatalf("%s: missing model cooldown: %+v", id, views[id].State)
+		}
+	}
+	if st, b := e.post(t, "/v1/responses", body, nil); st != 200 || e.count() != 3 || e.call(2).key != "Bearer mstrl_mock_secret_2" {
+		t.Fatalf("cooled Vibe keys were tried again: status=%d calls=%d reply=%s", st, e.count(), b)
+	}
+}
+
+func TestMistralResponsesKeyScopeExhaustedIsNotAuthFailure(t *testing.T) {
+	e := newMistralKeyScopeEnv(t)
+	e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(403)
+		fmt.Fprint(w, mistralResponsesKeyScopeBody)
+	})
+	st, b := e.post(t, "/v1/responses", `{"model":"m","input":"hi"}`, nil)
+	if st != 503 || !strings.Contains(b, `"code":"key_scope_not_allowed"`) || strings.Contains(b, "authentication") {
+		t.Fatalf("nested key-scope refusal surfaced as an auth failure: status=%d calls=%d reply=%s", st, e.count(), b)
+	}
+}
+
+func TestMistralRuleTextUnwrapsOnlyTheErrorEnvelope(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{mistralResponsesKeyScopeBody, `{"code":"1912","message":"Model scoped-model is not available for API key with scope APIKeyScope.vibe","param":null,"type":"api_key_scope_not_allowed"}`},
+		{mistralKeyScopeBody, mistralKeyScopeBody},
+		{`{"error":{"code":"1912"},"code":"1"}`, `{"error":{"code":"1912"},"code":"1"}`},
+		{`{"error":"1912"}`, `{"error":"1912"}`},
+		{`{"error":{"code":"19`, `{"error":{"code":"19`},
+		{`not json`, `not json`},
+	} {
+		if got := mistralRuleText(tc.in); got != tc.want {
+			t.Fatalf("mistralRuleText(%s) = %s, want %s", tc.in, got, tc.want)
+		}
+	}
+}

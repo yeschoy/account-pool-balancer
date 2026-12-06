@@ -550,7 +550,7 @@ func adaptMistralDeepSeekParameters(o *mistralWireObject) error {
 
 func mistralReasoningModel(model string) bool {
 	switch model {
-	case "deepseek-v4-1-flash-1017", "zai-glm-5-3", "zai-glm-5-3-flash":
+	case "deepseek-v4-1-flash-1017", "zai-glm-5-3", "zai-glm-5-3-flash", "zai-glm-5-4":
 		return true
 	default:
 		return false
