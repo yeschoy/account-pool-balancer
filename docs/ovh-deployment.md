@@ -38,6 +38,15 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral Responses 错误信封匹配规则 + GLM 5.4 兼容（2026-12-07 03:15 UTC，6619ae8）
+
+- 背景：`235ff19` 上线后 12-05 仍有 58 次 `zai-glm-5-4` 502 `upstream account authentication failed`，全部是 Vibe Key（m6/m4/zxg-01-vibe/zxg-08-vibe）走 `/v1/responses`。Responses 的错误体是 `{"error":{"code":"1912",...}}`，规则只读顶层 code，1912 规则不命中 → retry-stop、不冷却、会话绑定继续落在同一 Vibe Key，`writeFailure` 把 403 改写成 502。Chat 的顶层 `code` 一直正常命中。另有 GLM 5.4 Chat 422（`body.thinking` 18 次、`body.store` 8 次）和 400/3051（`reasoning_effort 'none'`）3 次。
+- `6619ae8`：Mistral 专用 `mistralRuleText` 只在错误体唯一成员是 `error` 对象时，把内层交给错误/重试规则匹配（通用匹配器仍只读顶层）；`zai-glm-5-4` 加入精确推理模型族（store/thinking/effort 适配，缺省或 none→high）。新增 3 个测试（去掉修复即复现 `status=502 ... upstream_account_auth_failed`），`go vet ./...`、`go build ./...`、`go test ./...`（32 包）通过。线上规则列表未改动（已含 1912 规则）。
+- 构建：`git archive 6619ae8`（1000 文件，scp 后 SHA256 校验）→ `/home/ubuntu/project/account-pool-balancer-releases/20261207T011313Z-6619ae8/`；**01:14:04.0–01:14:11.7** 构建 `account-pool-balancer:release-6619ae8-20261207T011313Z`（`sha256:d1e0e3c6…`，OCI revision `6619ae8`）。旧镜像保留为 `rollback-20261207T011313Z`（= `235ff19`）。新旧 Compose 有效配置只差 image 一行。构建与切换之间约 2 小时为等待操作确认，不计停机。
+- 切换：**03:15:51.2** 停旧实例，**03:15:54.1** 一致备份完成（`data.tgz` 92,188,084 字节，SHA256 前16位 `6539d868b8275eab`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`），存 `/home/ubuntu/backups/account-pool-balancer/20261207T011313Z-mistral-glm54-6619ae8/`（0700）；**03:15:54.5** 新实例启动，**03:15:54.7** 宿主机首次健康（停机约 3.4 秒），**03:16:26** Docker healthy（0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在）。
+- 验收：`ai-internal` 别名保留 `account-pool-balancer`、`opendesign-balancer`；`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；revision 7166、329 账号、21 下游 Key、48 个启用 Mistral 号、12 条 Mistral 错误规则保留；启动日志无 panic/fatal/corrupt。
+- 未完成：切换后至记录时尚无 Mistral 自然流量，未主动发 `zai-glm-5-4` 推理，Responses 1912 换号尚未以生产样本复测。
+- 回退：把项目目录 `deploy-image.override.yml` 的 image 改回 `account-pool-balancer:rollback-20261207T011313Z`，`docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后写入。
 ## Mistral 403/1912 Key 作用域拒绝改为冷却换号（2026-12-03 14:56 UTC，235ff19）
 
 - 背景：12-03 06:56 起 `zai-glm-5-4` 共 154 次 502 `upstream account authentication failed`。上游原文 `403 api_key_scope_not_allowed / code 1912`（"not available for API key with scope APIKeyScope.vibe"）：Vibe(CHAT) Key 的 `/v1/models` 列出该模型但调用必拒，Studio Key 同期 200。没有规则匹配 1912，于是走默认分支：不换号、不冷却，每次重选同一 Vibe Key，`writeFailure` 再把 403 统一改写成 502「认证失败」。
