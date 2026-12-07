@@ -361,7 +361,7 @@ func (s *Server) importOne(ik config.ImportKey, it importItem, now time.Time) im
 		if provider == config.ProviderDeploy {
 			return fail("Deploy runtimeKey must be the opaque secret (8..512 ASCII characters without whitespace), not access_key")
 		}
-		if provider == config.ProviderMistral {
+		if config.IsMistralFamily(provider) {
 			return fail("Mistral runtimeKey must be an 8..512 character ASCII API token without whitespace")
 		}
 		if config.IsOpenCode(provider) {

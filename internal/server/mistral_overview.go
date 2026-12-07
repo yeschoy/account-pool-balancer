@@ -93,6 +93,11 @@ type mistralCurrencyTotal struct {
 const mistralUnknownRule = "只汇总本服务读取成功且未过期的预算；同一组织多个 Key 共享同一份 api_budget，已按工作区去重。读取失败、过期或重置时间已过的 Key 计为未知，不按 0 计入，也不按 Key 重复累加。合计与排序只用 api_budget：号池调用 /v1/chat/completions 的用量按 Mistral 规定只扣 api_budget，vibe_budget 仅限官方产品，不参与合计。"
 
 func mistralOverviewFor(views []accountView, now time.Time, planKeyForVibe bool) *mistralOverview {
+	return mistralOverviewForPool(views, config.ProviderMistral, now, planKeyForVibe)
+}
+
+// mistralOverviewForPool sums one Mistral-family pool's accounts only.
+func mistralOverviewForPool(views []accountView, provider string, now time.Time, planKeyForVibe bool) *mistralOverview {
 	out := &mistralOverview{Workspaces: []mistralWorkspaceView{}, Groups: []mistralCurrencyTotal{}, UnknownRule: mistralUnknownRule}
 	type acc struct {
 		view  accountView
@@ -106,7 +111,7 @@ func mistralOverviewFor(views []accountView, now time.Time, planKeyForVibe bool)
 	// true of the whole workspace, and the read keeps a fixed sort order so
 	// repeated requests do not disagree.
 	for _, v := range views {
-		if providerOf(v.Provider) != config.ProviderMistral {
+		if providerOf(v.Provider) != provider {
 			continue
 		}
 		out.Accounts++

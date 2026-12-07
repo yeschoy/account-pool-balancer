@@ -23,7 +23,7 @@ func (p *Pool) mistralHitLocked(cfg *config.Config, req Request, now time.Time) 
 		return nil, nil, false
 	}
 	a, ok := cfg.Account(b.accountID)
-	if !ok || a.Provider != config.ProviderMistral || a.Group != req.Group || !p.validMistralBinding(cfg, b, req.ClientKeyID) || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
+	if !ok || !config.IsMistralFamily(a.Provider) || a.Group != req.Group || !p.validMistralBinding(cfg, b, req.ClientKeyID) || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
 		return nil, nil, false
 	}
 	if admitted, by, retry := p.admitLocked(a, now); admitted {

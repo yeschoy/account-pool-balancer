@@ -333,7 +333,7 @@ func applyMistralPlanKey(body []byte, path string, t config.MistralChatMetadata,
 // the workspace's own whoami — the only field that separates the two, as both
 // key kinds are the same length and shape.
 func (s *Server) mistralKeyIsVibe(ctx context.Context, acct config.Account) bool {
-	if acct.Provider != "" && acct.Provider != config.ProviderMistral {
+	if acct.Provider != "" && !config.IsMistralFamily(acct.Provider) {
 		return false
 	}
 	if snap := s.quota.View(acct.ID); snap != nil && snap.Mistral != nil && snap.Mistral.KeyType != "" {

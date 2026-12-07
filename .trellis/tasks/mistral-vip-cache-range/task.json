@@ -1,0 +1,6 @@
+{
+  "name": "mistral-vip-cache-range",
+  "status": "in_progress",
+  "description": "Mistral VIP 独立号池 + 会话缓存率区间 + 真实缓存改善",
+  "validation": "implement.md"
+}

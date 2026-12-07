@@ -21,6 +21,7 @@ plan×region host resolution, protocol allowlist, unknown-Credits projection or
 its independent error/retry rules.
 Read [Mistral quota and settings](mistral-quota.md) before changing Mistral budget reads, refresh/status projections, polling, routing or settings isolation.
 Read [Mistral capacity and resource admission](mistral-capacity.md) for independent session LRU, immutable indexes, hot-owner checks, byte/wait/deadline/Transport protections and sparse stats/log budgets. `docs/mistral-capacity.md` preserves pre-change research and separately reports implemented/local-tested changes; no deployment or real300M TPM certification is implied. Do not equate mock usage, larger binding limits or HTTP2 connection counts with verified production TPM.
+Read [Mistral VIP pool and session cache range](mistral-vip.md) before changing the VIP pool's family boundary, `ForProvider` block swap, session cap/drop deprioritization or the reported cache range (decision order, invariants, ledger, logs). Reported cached_tokens never go below real and every internal number stays real.
 Read [Mistral adaptation](mistral.md) before changing Mistral cache hints,
 assistant reasoning normalization or user-authorized admin Key/proxy display.
 Read [Mistral server-only layout replay](mistral-layout.md) before changing its bounded text/thinking layout metadata, exact-match restoration, checkpoint/expiry/ambiguity or response-capture integration. Logical-order recovery does not mean original JSON/network bytes or permanent cache hits.

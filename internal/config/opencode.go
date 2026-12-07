@@ -229,6 +229,29 @@ func (c *Config) ForProvider(provider string) *Config {
 			out.Quota = *c.Mistral.Quota
 		}
 		return &out
+	case ProviderMistralVIP:
+		// Until saved, the VIP pool keeps sessions on their account longer and
+		// waits for a busy bound account before overflowing, because a moved
+		// session loses its upstream prompt cache.
+		//
+		// The VIP block also takes the Mistral block's place, so the shared
+		// adapters' cfg.Mistral reads see the VIP settings. A VIP-scoped
+		// config therefore must never be used for an original-pool account.
+		out := *c
+		out.Mistral = c.MistralVIP
+		if c.MistralVIP.Routing != nil {
+			out.Routing = *c.MistralVIP.Routing
+		} else {
+			out.Routing.Sticky = true
+			out.Routing.OnBindingBusy = "wait-overflow"
+			out.Routing.ConcurrencyWaitMs = 30000
+			out.Routing.ExplicitTTLSec = 3600
+			out.Routing.FallbackTTLSec = 1800
+		}
+		if c.MistralVIP.Quota != nil {
+			out.Quota = *c.MistralVIP.Quota
+		}
+		return &out
 	case ProviderModelStudio:
 		// Model Studio has its own routing and quota blocks. Until the
 		// administrator saves them this pool inherits the global values,

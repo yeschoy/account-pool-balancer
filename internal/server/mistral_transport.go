@@ -23,7 +23,8 @@ func (s *Server) mistralHTTPClient(cfg *config.Config, proxy string) *http.Clien
 }
 func (s *Server) pruneMistralTransports(old, next *config.Config) {
 	a, b := mistralRouting(old), mistralRouting(next)
-	if a.DirectMaxConns == b.DirectMaxConns && a.ProxyMaxConns == b.ProxyMaxConns {
+	va, vb := mistralRouting(old.ForProvider(config.ProviderMistralVIP)), mistralRouting(next.ForProvider(config.ProviderMistralVIP))
+	if a.DirectMaxConns == b.DirectMaxConns && a.ProxyMaxConns == b.ProxyMaxConns && va.DirectMaxConns == vb.DirectMaxConns && va.ProxyMaxConns == vb.ProxyMaxConns {
 		return
 	}
 	s.tmu.Lock()

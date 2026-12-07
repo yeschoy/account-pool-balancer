@@ -10,7 +10,7 @@ import (
 // not necessarily X-Request-Id. Keep the native header map unchanged: details
 // must still distinguish provider headers from this downstream projection.
 func upstreamRequestID(upstream http.Header, provider string) string {
-	if provider != config.ProviderMistral {
+	if !config.IsMistralFamily(provider) {
 		return upstream.Get("X-Request-Id")
 	}
 	for _, name := range []string{"X-Request-Id", "Mistral-Correlation-Id", "X-Kong-Request-Id"} {

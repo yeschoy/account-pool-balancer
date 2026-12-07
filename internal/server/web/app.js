@@ -10,13 +10,13 @@ let settingsCache = null;
 let currentPage = 'overview';
 let refreshTimer = null;
 // the pool tab on top: every list, overview and log shows one pool only
-const POOLS = ['opendesign', 'river', 'ollama', 'modal', 'mistral', 'tokenharbor', 'modelstudio', 'deploy', 'factory', 'perch', 'opencode-zen', 'opencode-go', 'x50', 'telnyx', 'altapi'];
+const POOLS = ['opendesign', 'river', 'ollama', 'modal', 'mistral', 'mistral-vip', 'tokenharbor', 'modelstudio', 'deploy', 'factory', 'perch', 'opencode-zen', 'opencode-go', 'x50', 'telnyx', 'altapi'];
 let pool = POOLS.includes(localStorage.getItem('odb-pool')) ? localStorage.getItem('odb-pool') : 'opendesign';
 let poolStates = {};
 const poolEnabled = (provider) => poolStates[provider] !== false;
-const POOL_LABEL = { opendesign: 'OpenDesign', river: 'River', ollama: 'Ollama', modal: 'Modal', mistral: 'Mistral', tokenharbor: 'Token Harbor', modelstudio: '百炼 Model Studio', deploy: 'Deploy', factory: 'Factory AI', perch: 'Perch', 'opencode-zen': 'OpenCode Zen', 'opencode-go': 'OpenCode Go', x50: '50X AI', telnyx: 'Telnyx', altapi: 'ALTapi' };
+const POOL_LABEL = { opendesign: 'OpenDesign', river: 'River', ollama: 'Ollama', modal: 'Modal', mistral: 'Mistral', 'mistral-vip': 'Mistral VIP', tokenharbor: 'Token Harbor', modelstudio: '百炼 Model Studio', deploy: 'Deploy', factory: 'Factory AI', perch: 'Perch', 'opencode-zen': 'OpenCode Zen', 'opencode-go': 'OpenCode Go', x50: '50X AI', telnyx: 'Telnyx', altapi: 'ALTapi' };
 // the default group of each pool, and what its keys look like
-const POOL_GROUP = { opendesign: 'default', river: 'river', ollama: 'ollama', modal: 'modal', mistral: 'mistral', tokenharbor: 'tokenharbor', modelstudio: 'modelstudio', deploy: 'deploy', factory: 'factory', perch: 'perch', 'opencode-zen': 'opencode-zen', 'opencode-go': 'opencode-go', x50: 'x50', telnyx: 'telnyx', altapi: 'altapi' };
+const POOL_GROUP = { opendesign: 'default', river: 'river', ollama: 'ollama', modal: 'modal', mistral: 'mistral', 'mistral-vip': 'mistral-vip', tokenharbor: 'tokenharbor', modelstudio: 'modelstudio', deploy: 'deploy', factory: 'factory', perch: 'perch', 'opencode-zen': 'opencode-zen', 'opencode-go': 'opencode-go', x50: 'x50', telnyx: 'telnyx', altapi: 'altapi' };
 const defaultGroup = () => POOL_GROUP[pool] || 'default';
 const isOllama = () => pool === 'ollama';
 const isOpenDesign = () => pool === 'opendesign';
@@ -24,7 +24,11 @@ const isOpenDesign = () => pool === 'opendesign';
 // Token Harbor also has a verifiable thk_ prefix.
 const isOpenCode = () => pool === 'opencode-zen' || pool === 'opencode-go';
 const isTokenHarbor = () => pool === 'tokenharbor';
-const isMistral = () => pool === 'mistral';
+// The VIP pool shares every Mistral page except registration.
+const isMistral = () => pool === 'mistral' || pool === 'mistral-vip';
+const isMistralVIP = () => pool === 'mistral-vip';
+const isMistralRegPool = () => pool === 'mistral';
+const isMistralProvider = (p) => p === 'mistral' || p === 'mistral-vip';
 const isModelStudio = () => pool === 'modelstudio';
 const isDeploy = () => pool === 'deploy';
 const isFactory = () => pool === 'factory';
@@ -37,7 +41,7 @@ const isALTapi = () => pool === 'altapi';
 const managedKeyPool = () => isOpenCode() || isTokenHarbor() || isMistral() || isModelStudio() || isDeploy() || isFactory() || isX50() || isALTapi();
 const keyNeedsProvider = () => isOllama() || managedKeyPool();
 const RT_HINT = { opendesign: 'sk-amr-…', river: 'rv_…', ollama: 'ollama.com/settings/keys 签发的 key 原样粘贴',
-  factory: 'fk-…（Factory API Key，原样粘贴）', x50: 'sk-50x-…（50X API Key）', deploy: 'Deploy Secret Key（原样粘贴，不是 access_key）', mistral: 'Mistral API Key（原样粘贴，支持 mstrl_…）', tokenharbor: 'thk_live_…（Token Harbor API Key）', modelstudio: 'sk-sp-…（Token Plan）或 sk-…（按量付费），完整粘贴', modal: 'wk-<id>.ws-<secret>（Proxy Token 的完整形态，两段都要）', 'opencode-zen': 'OpenCode Zen API Key（原样粘贴）', 'opencode-go': 'OpenCode Go API Key（原样粘贴）' };
+  factory: 'fk-…（Factory API Key，原样粘贴）', x50: 'sk-50x-…（50X API Key）', deploy: 'Deploy Secret Key（原样粘贴，不是 access_key）', mistral: 'Mistral API Key（原样粘贴，支持 mstrl_…）', 'mistral-vip': 'Mistral API Key（VIP 池专用，原样粘贴）', tokenharbor: 'thk_live_…（Token Harbor API Key）', modelstudio: 'sk-sp-…（Token Plan）或 sk-…（按量付费），完整粘贴', modal: 'wk-<id>.ws-<secret>（Proxy Token 的完整形态，两段都要）', 'opencode-zen': 'OpenCode Zen API Key（原样粘贴）', 'opencode-go': 'OpenCode Go API Key（原样粘贴）' };
 const withPool = (path) => path + (path.includes('?') ? '&' : '?') + 'provider=' + pool;
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -310,7 +314,7 @@ const pages = { pools: loadPools, overview: loadOverview, accounts: loadAccounts
   };
 function go(page) {
   if (!pages[page]) page = 'overview';
-  if (MR_PAGES.includes(page) && !isMistral()) page = pool === 'perch' ? 'perch' : 'overview';
+  if (MR_PAGES.includes(page) && !isMistralRegPool()) page = pool === 'perch' ? 'perch' : 'overview';
   if (DR_PAGES.includes(page) && !isDeploy()) page = pool === 'perch' ? 'perch' : 'overview';
   if (DR_PAGES.includes(page) && window.POOL_DEPLOY) window.POOL_DEPLOY.init();
   if (X50_PAGES.includes(page) && !isX50()) page = pool === 'perch' ? 'perch' : 'overview';
@@ -358,7 +362,7 @@ function renderPoolTabs() {
     // own = 只属于某个池的专属页（需要按池隐藏）；通用管理页永远可见，
     // 所以这里用 ALTAPI_ONLY_PAGES 而不是 ALTAPI_PAGES。
     const own = PERCH_PAGES.includes(page) || TH_PAGES.includes(page) || MR_PAGES.includes(page) || DR_PAGES.includes(page) || X50_PAGES.includes(page) || TELNYX_PAGES.includes(page) || ALTAPI_ONLY_PAGES.includes(page);
-    const mine = (isPerch && PERCH_PAGES.includes(page)) || (isTH && TH_PAGES.includes(page)) || (isMistral() && MR_PAGES.includes(page)) || (isDeploy() && DR_PAGES.includes(page)) || (isX50() && X50_PAGES.includes(page)) || (isTelnyx() && TELNYX_PAGES.includes(page)) || (isALTapi() && ALTAPI_PAGES.includes(page));
+    const mine = (isPerch && PERCH_PAGES.includes(page)) || (isTH && TH_PAGES.includes(page)) || (isMistralRegPool() && MR_PAGES.includes(page)) || (isDeploy() && DR_PAGES.includes(page)) || (isX50() && X50_PAGES.includes(page)) || (isTelnyx() && TELNYX_PAGES.includes(page)) || (isALTapi() && ALTAPI_PAGES.includes(page));
     a.classList.toggle('hidden', own ? !mine : false);
     a.removeAttribute('hidden');
   });
@@ -371,7 +375,7 @@ function renderPoolTabs() {
     el.removeAttribute('hidden');
   });
   $$('#nav [data-pool-nav="mistral"]').forEach((el) => {
-    el.classList.toggle('hidden', !isMistral());
+    el.classList.toggle('hidden', !isMistralRegPool());
     el.removeAttribute('hidden');
   });
   $$('#nav [data-pool-nav="deploy"]').forEach((el) => {
@@ -401,14 +405,15 @@ function renderPoolTabs() {
   // 退回注册机只对 ALTapi 有意义（它的账号是注册机产的，能反查源候选）
   $('#oc-batch [data-oc-batch="alt-return"]').classList.toggle('hidden', !isALTapi());
   // the last two columns of the account table mean different things per pool
-  const heads = { windows: { opendesign: 'Design Plan 窗口', river: '额度', ollama: '额度（/api/balance）', modal: '可用 Endpoint', mistral: '套餐额度（Studio / Vibe）', tokenharbor: '周限 / 月限余额', modelstudio: '套餐与额度', factory: 'Factory 身份 / 额度', x50: '余额 / 目录', deploy: '额度与模型发现', 'opencode-zen': '额度（未知）', 'opencode-go': 'Go 订阅窗口' },
-    wallet: { opendesign: '钱包 / 套餐模型额度', river: '24h 用量', ollama: '已购额度 / 24h 用量', modal: '24h 用量', mistral: '24h 用量', tokenharbor: '24h 用量', modelstudio: '24h 用量', factory: '使用额度 / 24h 用量', x50: '24h 用量', deploy: '24h 用量', 'opencode-zen': '24h 用量', 'opencode-go': '24h 用量' } };
+  const heads = { windows: { opendesign: 'Design Plan 窗口', river: '额度', ollama: '额度（/api/balance）', modal: '可用 Endpoint', mistral: '套餐额度（Studio / Vibe）', 'mistral-vip': '套餐额度（Studio / Vibe）', tokenharbor: '周限 / 月限余额', modelstudio: '套餐与额度', factory: 'Factory 身份 / 额度', x50: '余额 / 目录', deploy: '额度与模型发现', 'opencode-zen': '额度（未知）', 'opencode-go': 'Go 订阅窗口' },
+    wallet: { opendesign: '钱包 / 套餐模型额度', river: '24h 用量', ollama: '已购额度 / 24h 用量', modal: '24h 用量', mistral: '24h 用量', 'mistral-vip': '24h 用量', tokenharbor: '24h 用量', modelstudio: '24h 用量', factory: '使用额度 / 24h 用量', x50: '24h 用量', deploy: '24h 用量', 'opencode-zen': '24h 用量', 'opencode-go': '24h 用量' } };
   $$('#acc-table th[data-head]').forEach((th) => { th.textContent = heads[th.dataset.head][pool] || ''; });
   $('#acc-empty').textContent = {
     x50: '添加 sk-50x-… 或从50X注册机批量入池；管理会话Token用于真实余额刷新，注册/推理代理独立。',
     factory: '添加或批量导入 fk-… Key；原生 Chat / Responses / Messages 按模型路由，目录仅为配置参考，不证明授权；策略拒绝不换号绕过。',
     deploy: '添加或批量导入 Deploy Secret Key（不是 access_key）；独立分组，仅原生 Chat Completions，目录成功不代表 Key 已激活或推理授权。',
     mistral: '还没有 Mistral 账号。点「批量导入」粘贴 API Key，每行一个；或「手动添加」。',
+    'mistral-vip': '还没有 Mistral VIP 账号。点「批量导入」粘贴 API Key；VIP 池与原 Mistral 池的账号、分组、下游密钥和设置完全隔离。',
     modelstudio: '还没有百炼 Model Studio 账号。点「批量导入」粘贴 API Key（sk-sp-… 为 Token Plan，sk-… 为按量付费），每行一个；或「手动添加」。',
     river: '还没有 River 账号。点「批量导入」粘贴 rv_ 开头的 key，每行一个。',
     ollama: '还没有 Ollama 账号。点「批量导入」一行一个 key（ollama.com/settings/keys 签发，本池的 key 不要求前缀），或「手动添加」。',
@@ -520,6 +525,7 @@ async function loadOverview() {
     ...(pool === 'ollama' && o.ollamaAccounts ? [['Ollama 额度合计', '$' + o.ollamaCredits.toFixed(2), `${o.ollamaAccounts} 个账号（含赠送额度 + 已购额度，同一团队的 key 会重复计）`]] : []),
     ...(pool === 'modal' && o.modalAccounts ? [['可用 Endpoint', num(o.modalEndpoints), `${o.modalAccounts} 个账号的 token 能访问的 Endpoint 数（同一 Endpoint 会被多个账号各计一次）`]] : []),
     ...(isMistral() ? mistralOverviewCards(o) : []),
+    ...(isMistralVIP() ? cacheRangeCards(o.cacheRange) : []),
     ['24h 请求', num(st.r), `成功率 ${okRate === null ? '—' : pct(okRate)} · 近 1h ${num(o.stats.lastHour.r)}`],
     ['24h ' + (pool === 'opencode-go' ? '价格表估算' : '费用'), costSum(st), pool === 'opencode-go' ? '不是 Go 订阅账单或额外扣费金额' : isTokenHarbor() ? '按手动价格估算；未配价/含缓存写入的不计，不是上游账单' : '按模型价格估算，未配价格的不计'],
     ['24h ' + (pool === 'opencode-go' ? '缓存 Token 读取占比' : '缓存命中率'), hitRate(st) === null ? '—' : pct(hitRate(st)), `已测缓存 ${num(st.ck || 0)} / 提示 ${num(st.cp || 0)} token · 样本 ${num(st.ckr || 0)} 次` + (pool === 'opencode-go' ? `；24h 写入 ${st.cwkr ? num(st.cw || 0) : '未知'}` : isTokenHarbor() ? `；24h 写入 ${num(st.kw || 0)}` : '')],
@@ -567,6 +573,7 @@ async function loadOverview() {
   applyWidths($('#ov-windows'));
   $('#ov-status').innerHTML = Object.entries(o.status).map(([k, v]) => `<span class="badge ${statusClass(k)}">${esc(statusLabel(k))} ${v}</span>`).join('') || '<span class="muted">无账号</span>';
   renderFactoryAccountUsage(o);
+  renderCacheRange(o);
   $('#ov-updated').textContent = '更新于 ' + fmtTime(o.stats.generated);
 }
 
@@ -895,7 +902,7 @@ function windowsHTML(a) {
   if (a.provider === 'deploy') return deployQuotaHTML(a);
   if (a.provider === 'opendesign') return openDesignQuotaHTML(a);
   if (a.provider === 'modelstudio') return modelStudioQuotaHTML(a);
-  if (a.provider === 'mistral') return mistralQuotaHTML(a);
+  if (isMistralProvider(a.provider)) return mistralQuotaHTML(a);
   if (a.provider === 'tokenharbor') return tokenHarborQuotaHTML(a);
   if (a.provider === 'opencode-zen' || a.provider === 'opencode-go') return openCodeQuotaHTML(a);
   if (a.provider === 'ollama') return ollamaQuotaHTML(a);
@@ -995,13 +1002,13 @@ function accountRow(a) {
   const usage24 = `<div class="acc-sub">24h ${num(ou.r || 0)} 次 · ${num((ou.i || 0) + (ou.o || 0))} tokens</div>`;
   const wallet = a.provider === 'factory'
     ? factoryUsageCellHTML(a)
-    : (modal || openCode || a.provider === 'tokenharbor' || a.provider === 'mistral' || a.provider === 'deploy' || a.provider === 'x50')
+    : (modal || openCode || a.provider === 'tokenharbor' || isMistralProvider(a.provider) || a.provider === 'deploy' || a.provider === 'x50')
       ? (ou.r ? num(ou.r) + usage24 : '—')
       : ollama
         ? (q && q.ollama && q.ollama.purchasedUsd !== undefined && q.ollama.purchasedUsd !== ''
           ? usd(q.ollama.purchasedUsd) + usage24 : '—')
         : (q && q.walletUsd !== undefined && q.walletUsd !== '' ? usd(q.walletUsd) + (q.walletSource === 'preflight' ? '<div class="acc-sub">来源 preflight</div>' : '') : '—');
-  const pkg = !ollama && !modal && !openCode && a.provider !== 'mistral' && q && q.summary ? `<div class="acc-sub" title="套餐模型额度：Design Plan 窗口用尽后、以及调用套餐模型（Claude Sonnet、GPT-6 Sol、Gemini 等）时扣这里，按计费周期重置不结转">套餐模型 ${credits(q.summary.subscriptionCredits)}</div><div class="acc-sub">充值 ${credits(q.summary.rechargeCredits)}</div>` : '';
+  const pkg = !ollama && !modal && !openCode && !isMistralProvider(a.provider) && q && q.summary ? `<div class="acc-sub" title="套餐模型额度：Design Plan 窗口用尽后、以及调用套餐模型（Claude Sonnet、GPT-6 Sol、Gemini 等）时扣这里，按计费周期重置不结转">套餐模型 ${credits(q.summary.subscriptionCredits)}</div><div class="acc-sub">充值 ${credits(q.summary.rechargeCredits)}</div>` : '';
   const cov = !ollama && !modal && !openCode && q && q.coverage ? Object.entries(q.coverage) : [];
   const cat = q && q.catalog ? Object.entries(q.catalog) : [];
   const catOn = cat.filter(([, en]) => en).map(([m]) => m).sort();
@@ -1218,7 +1225,7 @@ async function accountAction(a, act) {
       case 'proxy-test': { const r = await api('POST', `/api/accounts/${a.id}/test-proxy`); toast(r.ok ? ('出口可达 · ' + (GO_EGRESS_LABEL[r.egress?.status] || 'IP 未校验') + '（不代表推理授权）') : r.error); break; }
       case 'refresh': {
         const result = await api('POST', `/api/accounts/${a.id}/refresh-quota`);
-        if (a.provider === 'opendesign' || a.provider === 'mistral' || a.provider === 'factory' || a.provider === 'deploy') toast(result.message || '检测完成，请查看分项结果', result.ok ? undefined : 'error');
+        if (a.provider === 'mistral-vip' || a.provider === 'opendesign' || a.provider === 'mistral' || a.provider === 'factory' || a.provider === 'deploy') toast(result.message || '检测完成，请查看分项结果', result.ok ? undefined : 'error');
         else toast(a.provider === 'tokenharbor' ? '套餐、覆盖模型与周用量已刷新' : '额度已刷新');
         break;
       }
@@ -1348,8 +1355,8 @@ async function testAccount(a) {
     $('#test-out').textContent = JSON.stringify(r, null, 2);
   };
   await modal({ title: '测试 ' + a.name, wide: true,
-    body: `<p class="muted small">「免费检查」只读取${a.provider === 'factory' ? 'whoami身份与billing额度（若有权限；目录为配置参考，不证明推理授权）' : (a.provider === 'opencode-zen' || a.provider === 'opencode-go') ? '账号模型列表、协议能力和 Go 额度（若支持）' : a.provider === 'deploy' ? '模型目录（不校验 Key 激活状态，不代表推理授权；余额未知）' : a.provider === 'mistral' ? '模型列表（套餐额度请点刷新额度）' : a.provider === 'tokenharbor' ? '模型列表（余额未知）' : a.provider === 'ollama' ? '模型列表和 /api/balance 余额' : a.provider === 'modal' ? '该 token 能访问的 Endpoint 列表' : '模型列表和工作区'}，不消耗额度。「真实请求」会发一条 max_tokens=${a.provider === 'factory' ? '32–64（按原生协议）' : (a.provider === 'deploy' || a.provider === 'x50') ? '256（包含 reasoning；上限，不是必然用量）' : '1'} 的推理，消耗少量 ${a.provider === 'modal' ? 'token（按量计费）' : 'credits'}。</p>
-      <div class="row"><input id="test-model" placeholder="真实请求模型，默认 ${esc(a.provider === 'ollama' ? 'gpt-oss:20b' : a.provider === 'river' ? 'deepseek-ai/DeepSeek-V4.1-Flash' : a.provider === 'x50' ? 'deepseek-ai/DeepSeek-V4.1-Flash-1017' : a.provider === 'deploy' ? 'deepseek-ai/deepseek-v4.1-flash-1017' : a.provider === 'mistral' ? 'deepseek-v4-1-flash-1017' : (a.provider === 'modal' || a.provider === 'tokenharbor' || a.provider === 'opencode-zen' || a.provider === 'opencode-go') ? '该账号模型列表中的首个模型（按原生协议）' : 'deepseek-v4.1-flash-1017')}" size="34"></div>
+    body: `<p class="muted small">「免费检查」只读取${a.provider === 'factory' ? 'whoami身份与billing额度（若有权限；目录为配置参考，不证明推理授权）' : (a.provider === 'opencode-zen' || a.provider === 'opencode-go') ? '账号模型列表、协议能力和 Go 额度（若支持）' : a.provider === 'deploy' ? '模型目录（不校验 Key 激活状态，不代表推理授权；余额未知）' : isMistralProvider(a.provider) ? '模型列表（套餐额度请点刷新额度）' : a.provider === 'tokenharbor' ? '模型列表（余额未知）' : a.provider === 'ollama' ? '模型列表和 /api/balance 余额' : a.provider === 'modal' ? '该 token 能访问的 Endpoint 列表' : '模型列表和工作区'}，不消耗额度。「真实请求」会发一条 max_tokens=${a.provider === 'factory' ? '32–64（按原生协议）' : (a.provider === 'deploy' || a.provider === 'x50') ? '256（包含 reasoning；上限，不是必然用量）' : '1'} 的推理，消耗少量 ${a.provider === 'modal' ? 'token（按量计费）' : 'credits'}。</p>
+      <div class="row"><input id="test-model" placeholder="真实请求模型，默认 ${esc(a.provider === 'ollama' ? 'gpt-oss:20b' : a.provider === 'river' ? 'deepseek-ai/DeepSeek-V4.1-Flash' : a.provider === 'x50' ? 'deepseek-ai/DeepSeek-V4.1-Flash-1017' : a.provider === 'deploy' ? 'deepseek-ai/deepseek-v4.1-flash-1017' : isMistralProvider(a.provider) ? 'deepseek-v4-1-flash-1017' : (a.provider === 'modal' || a.provider === 'tokenharbor' || a.provider === 'opencode-zen' || a.provider === 'opencode-go') ? '该账号模型列表中的首个模型（按原生协议）' : 'deepseek-v4.1-flash-1017')}" size="34"></div>
       ${a.provider === 'deploy' ? `<div class="row muted small">每个账号目录可能只放行部分模型：先点「免费检查」读到模型列表，再点「用目录里的模型」填入。<button type="button" class="btn small ghost" id="test-model-fill">用目录里的模型</button></div>` : ''}
       <pre id="test-out" class="mt">点击下方按钮开始</pre>`,
     onOpen: () => {
@@ -1881,6 +1888,21 @@ async function loadSettings() {
   // rendering it keeps "save" from silently switching the template off.
   $('#mistral-chat-metadata-source').value = mcm.callSource || 'vibe_code';
   $('#mistral-chat-metadata-client').value = mcm.clientName || '';
+  const vip = pool === 'mistral-vip';
+  $('#mistral-settings-title').textContent = vip ? 'Mistral VIP 独立设置' : 'Mistral 独立设置';
+  $('#mistral-vip-settings').classList.toggle('hidden', !vip);
+  if (vip) {
+    const cr = { enabled: false, windowMin: 30, minRequests: 5, realRounds: 2, lowPercent: 80, highPercent: 85, includeFallback: false, ...(s.mistral?.cacheRange || {}) };
+    $('#mvip-cr-enabled').checked = !!cr.enabled;
+    $('#mvip-cr-window').value = cr.windowMin;
+    $('#mvip-cr-min').value = cr.minRequests;
+    $('#mvip-cr-real').value = cr.realRounds;
+    $('#mvip-cr-low').value = cr.lowPercent;
+    $('#mvip-cr-high').value = cr.highPercent;
+    $('#mvip-cr-fallback').checked = !!cr.includeFallback;
+    $('#mvip-max-sessions').value = s.mistral?.maxSessionsPerAccount ?? 0;
+    $('#mvip-deprioritize').checked = s.mistral?.deprioritizeDropping !== false;
+  }
   renderForm($('#form-mistral-performance'), MISTRAL_PERFORMANCE_FIELDS, s.mistral?.performance ?? settingsCache.defaults.mistralPerformance, 'mp');
   $('#tokenharbor-settings').classList.toggle('hidden', !isTokenHarbor());
   $('#th-base').value = s.tokenHarbor?.baseUrl || 'https://tokenharbor.ai/v1';
@@ -1962,6 +1984,15 @@ $('#btn-save-settings').addEventListener('click', async () => {
     body.mistral = { baseUrl: $('#mistral-base').value.trim(), modelSyncSec: Number($('#mistral-sync').value), workspaceQuotaTtlSec: Number($('#mistral-workspace-ttl').value || 0), detailLog: $('#mistral-detail-log').checked,
       bindingCapacity: Number($('#mistral-binding-capacity').value), performance: readForm(MISTRAL_PERFORMANCE_FIELDS, 'mp', s.mistral?.performance ?? settingsCache.defaults.mistralPerformance),
       chatMetadata: { mode: planMode, callSource: planMode === 'off' ? '' : (callSource || 'vibe_code'), clientName: planMode === 'off' ? '' : clientName } };
+    if (pool === 'mistral-vip') {
+      const n = (id) => Number($(id).value);
+      const cacheRange = { enabled: $('#mvip-cr-enabled').checked, windowMin: n('#mvip-cr-window'), minRequests: n('#mvip-cr-min'), realRounds: n('#mvip-cr-real'), lowPercent: n('#mvip-cr-low'), highPercent: n('#mvip-cr-high'), includeFallback: $('#mvip-cr-fallback').checked };
+      if (!(cacheRange.lowPercent > 0 && cacheRange.lowPercent <= cacheRange.highPercent && cacheRange.highPercent < 100)) { toast('缓存率区间需满足 0 < 下限 ≤ 上限 < 100'); return; }
+      if (!Number.isInteger(cacheRange.windowMin) || cacheRange.windowMin < 1 || cacheRange.windowMin > 1440) { toast('统计窗口须为 1–1440 分钟'); return; }
+      const maxSessions = n('#mvip-max-sessions');
+      if (!Number.isInteger(maxSessions) || maxSessions < 0) { toast('每账号会话上限须为非负整数（0 不限）'); return; }
+      Object.assign(body.mistral, { cacheRange, maxSessionsPerAccount: maxSessions, deprioritizeDropping: $('#mvip-deprioritize').checked });
+    }
   }
   if (isTokenHarbor()) body.tokenHarbor = { baseUrl: $('#th-base').value.trim(), modelSyncSec: Number($('#th-sync').value), accountSyncSec: Number($('#th-account-sync').value), detailLog: $('#th-detail-log').checked };
   if (isOpenCode()) {
@@ -2014,6 +2045,31 @@ function cacheRateCell(r) {
   }
   if (v === null || v === undefined) return '<span class="acc-sub">—</span>';
   return `<span class="badge ${v >= 0.8 ? 'ok' : v >= 0.3 ? '' : 'warn'}">${(v * 100).toFixed(1)}%</span>`;
+}
+// The VIP pool's per-session cache range: what clients saw against the real
+// upstream numbers, which stay authoritative everywhere else.
+function cacheRangeCards(c) {
+  if (!c) return [];
+  const s = c.settings || {};
+  return [
+    ['VIP 客户端缓存率', pct(c.reportedRate), `${s.enabled ? '区间 ' + s.lowPercent + '%–' + s.highPercent + '%' : '区间未开启'} · 近 ${num(c.windowMin)} 分钟 ${num(c.requests)} 次 · 补贴 ${num(c.applied)} 次`],
+    ['VIP 真实缓存率', pct(c.realRate), `真实缓存 ${num(c.realCached)} / 提示 ${num(c.promptTokens)} token；日志、统计、额度与费用按真实值`],
+    ['VIP 补贴缓存 Token', num(c.subsidyTokens), c.subsidyCost ? `按本池价格表，客户端少计约 ${c.currency || ''} ${Number(c.subsidyCost).toFixed(4)}` : '无补贴或未配价格'],
+    ['VIP 会话', `${num(c.sessionsInRange)} / ${num(c.sessions)}`, `区间内 / 窗口内活跃 · 低于下限 ${num(c.sessionsBelow)} · 降级账号 ${num((c.deprioritizedAccounts || []).length)}`],
+  ];
+}
+function renderCacheRange(o) {
+  const c = isMistralVIP() ? o.cacheRange : null;
+  $('#ov-cache-range-panel').classList.toggle('hidden', !c);
+  if (!c) return;
+  const name = (id) => (accountsCache.find((a) => a.id === id) || {}).name || id;
+  $('#ov-cache-range-sub').textContent = `近 ${c.windowMin} 分钟 · 最近 ${c.recentSessions.length} 个会话；会话列为会话标识摘要前 12 位，不是原文`;
+  $('#ov-cache-range tbody').innerHTML = c.recentSessions.map((s) => {
+    const rep = s.reportedRate, low = (c.settings?.lowPercent || 0) / 100;
+    return `<tr><td><code>${esc(s.id)}</code></td><td>${esc(s.model || '—')}<div class="acc-sub">${esc(s.accountName || name(s.account) || '—')}</div></td><td class="num">${num(s.requests)} / ${num(s.rounds)}</td><td class="num">${pct(s.realRate)}</td><td class="num"><span class="badge ${rep == null ? '' : rep >= low ? 'ok' : 'warn'}">${pct(rep)}</span></td><td class="num">${num(s.subsidyTokens)}</td><td class="num">${esc(fmtTime(s.lastAt, true))}</td></tr>`;
+  }).join('') || '<tr><td colspan="7" class="empty">窗口内暂无会话</td></tr>';
+  const drops = c.deprioritizedAccounts || [];
+  $('#ov-cache-range-drops').textContent = drops.length ? '近期多次在绑定会话上掉缓存、新会话暂时排后的账号：' + drops.map((id, i) => c.deprioritizedNames?.[i] || name(id)).join('、') : '近期没有因掉缓存被降级的账号。';
 }
 const CUR = { CNY: '¥', USD: '$' };
 // A Mistral budget is a percentage-derived estimate in the workspace's own
@@ -2126,7 +2182,7 @@ function showClientRequestHeaders(r) {
 }
 function requestFirstCell(r) {
   const first = typeof r.ttftMs === 'number' && Number.isFinite(r.ttftMs) ? num(r.ttftMs) + 'ms' : '—';
-  if (r.provider !== 'mistral' || !r.stream) return first;
+  if (!isMistralProvider(r.provider) || !r.stream) return first;
   const t = r.attempts?.at(-1)?.mistralTiming;
   const measured = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : Infinity;
   const text = measured(t?.firstTextUs), tool = measured(t?.firstToolUs);
@@ -2134,16 +2190,24 @@ function requestFirstCell(r) {
   const output = !Number.isFinite(us) ? '输出 —' : `${text <= tool ? '正文' : '工具'} ${num(Math.round(us / 1000))}ms`;
   return `${first}<div class="acc-sub" title="Balancer 首次成功刷新含非空白正文或工具调用的帧，取较早者；不含思考或客户端网络。详见首字分段。">${output}</div>`;
 }
+const CACHE_RANGE_REASON = { subsidized: '已补到区间', 'in-range': '已在区间内', 'above-range': '高于上限，如实', warmup: '前几轮如实', 'min-requests': '样本不足，如实', 'fallback-identity': '推断会话，如实', 'rewrite-failed': '改写失败，如实', disabled: '未开启', 'no-prompt': '无提示数' };
+// Only the VIP range writes these fields; every other number in the row is real.
+function cacheRangeLogCell(r) {
+  if (!r.cacheRange) return '';
+  const c = r.cacheRange;
+  const shown = r.reportedCachedTokens != null ? `客户端缓存 ${num(r.reportedCachedTokens)}（+${num(c.subsidy)}）` : '客户端缓存 = 真实';
+  return `<div class="acc-sub" title="VIP 会话缓存率区间：只改返回给客户端的 cached_tokens；输入/输出/费用/统计均为真实值">${esc(shown)} · ${esc(CACHE_RANGE_REASON[c.reason] || c.reason)}</div>`;
+}
 function requestRow(r) {
   const tok = [r.inputTokens, r.outputTokens, r.cachedTokens].map((v) => v === null || v === undefined ? '—' : num(v)).join(' / ');
   return `<tr data-rid="${esc(r.requestId)}"><td class="num">${esc(fmtTime(r.ts))}</td><td><span class="acc-sub">${esc(r.protocol || r.inboundProtocol || '—')}</span>${r.clientFamily ? `<div class="acc-sub">${esc(r.clientFamily)}</div>` : ''}</td><td>${esc(r.model)}${r.stream ? ' <span class="badge">流</span>' : ''}${r.mistralPlanKey ? ' <span class="badge">计划键</span>' : ''}</td>
     <td>${keyCell(r)}</td>
     <td>${esc(r.accountName || '—')}${r.switched ? ' <span class="badge warn">换号</span>' : ''}${r.overflow ? ' <span class="badge warn">溢出</span>' : ''}</td>
     <td>${statusBadge(r.status, r.result)}${r.upstreamStatus && r.upstreamStatus !== r.status ? `<div class="acc-sub">上游 ${esc(r.upstreamStatus)}</div>` : ''}${r.errorCategory ? `<div class="acc-sub">${esc(r.errorCategory)}${r.blockedBy ? '/' + esc(r.blockedBy) : ''}</div>` : ''}</td>
-    <td><span class="acc-sub">${esc(BIND[r.bindingResult] || r.bindingResult)}</span><div class="acc-sub">${esc(r.affinityKeyType)}</div>${r.provider === 'mistral' ? `<div class="acc-sub">来源 ${esc(r.sessionSource || '—')}</div>` : ''}${r.cacheAffinityResult ? `<div class="acc-sub">缓存亲和 ${esc(GO_CACHE_LABEL[r.cacheAffinityResult] || r.cacheAffinityResult)} · ${esc(r.cacheHintSource)}</div>` : ''}</td>
+    <td><span class="acc-sub">${esc(BIND[r.bindingResult] || r.bindingResult)}</span><div class="acc-sub">${esc(r.affinityKeyType)}</div>${isMistralProvider(r.provider) ? `<div class="acc-sub">来源 ${esc(r.sessionSource || '—')}</div>` : ''}${r.cacheAffinityResult ? `<div class="acc-sub">缓存亲和 ${esc(GO_CACHE_LABEL[r.cacheAffinityResult] || r.cacheAffinityResult)} · ${esc(r.cacheHintSource)}</div>` : ''}</td>
     <td class="num">${requestFirstCell(r)}</td><td class="num">${num(r.durationMs)}ms<div>${upstreamTPSCell(r)}</div><div class="acc-sub">${costCell(r)}</div></td>
-    <td class="num">${tok}<div>${cacheRateCell(r)}</div>${r.cacheCreationTokens != null ? `<div class="acc-sub">缓存写入 ${num(r.cacheCreationTokens)}</div>` : ''}${r.egressStatus ? `<div class="acc-sub">${esc(r.proxy)}${r.egressIp ? ' / ' + esc(r.egressIp) : ''} · ${esc(GO_EGRESS_LABEL[r.egressStatus] || r.egressStatus)}</div>` : ''}</td><td class="num">${r.attempts ? r.attempts.length : 0}</td>
-    <td class="act">${r.provider === 'mistral' && (r.mistralTiming || (r.attempts || []).some(a => a.mistralTiming)) ? `<button type="button" class="btn small ghost rq-timing" data-rid="${esc(r.requestId)}">首字分段</button>` : ''}${r.provider === 'mistral' && r.cacheAudit ? `<button type="button" class="btn small ghost rq-audit" data-rid="${esc(r.requestId)}">缓存诊断</button>` : ''}${r.provider === 'mistral' ? `<button type="button" class="btn small ghost rq-headers" data-rid="${esc(r.requestId)}">客户端头</button>` : ''}<button type="button" class="btn small ghost rq-del" data-rid="${esc(r.requestId)}" title="删除这条日志">删除</button></td></tr>`;
+    <td class="num">${tok}<div>${cacheRateCell(r)}</div>${cacheRangeLogCell(r)}${r.cacheCreationTokens != null ? `<div class="acc-sub">缓存写入 ${num(r.cacheCreationTokens)}</div>` : ''}${r.egressStatus ? `<div class="acc-sub">${esc(r.proxy)}${r.egressIp ? ' / ' + esc(r.egressIp) : ''} · ${esc(GO_EGRESS_LABEL[r.egressStatus] || r.egressStatus)}</div>` : ''}</td><td class="num">${r.attempts ? r.attempts.length : 0}</td>
+    <td class="act">${isMistralProvider(r.provider) && (r.mistralTiming || (r.attempts || []).some(a => a.mistralTiming)) ? `<button type="button" class="btn small ghost rq-timing" data-rid="${esc(r.requestId)}">首字分段</button>` : ''}${isMistralProvider(r.provider) && r.cacheAudit ? `<button type="button" class="btn small ghost rq-audit" data-rid="${esc(r.requestId)}">缓存诊断</button>` : ''}${isMistralProvider(r.provider) ? `<button type="button" class="btn small ghost rq-headers" data-rid="${esc(r.requestId)}">客户端头</button>` : ''}<button type="button" class="btn small ghost rq-del" data-rid="${esc(r.requestId)}" title="删除这条日志">删除</button></td></tr>`;
 }
 function detailRow(d) {
   const sz = (n, cut) => num(n) + ' B' + (cut ? ' <span class="badge warn">截断</span>' : '');
@@ -2163,7 +2227,7 @@ function showDetail(d) {
       body += a.response ? block('上游原生响应（适配前）', a.response) : '<p class="acc-sub">没有收到上游HTTP响应，不伪造响应头/体。</p>';
     }
     if (!d.upstreamAttempts?.length) body += '<p class="acc-sub">本次未发起上游HTTP请求。</p>';
-  } else if (d.provider === 'mistral') body += '<p class="acc-sub">旧记录未采集上游原生交换，不从客户端内容推造。</p>';
+  } else if (isMistralProvider(d.provider)) body += '<p class="acc-sub">旧记录未采集上游原生交换，不从客户端内容推造。</p>';
   body += block(legacyFailure ? '上游错误响应（旧格式）' : '返回客户端的响应（适配后）', { headers:d.responseHeaders, body:d.responseBody, bodyBytes:d.responseBodyBytes, bodyTruncated:d.responseBodyTruncated });
   modal({ title: `${legacyFailure ? '失败尝试 #' + d.attemptIndex + ' · ' : ''}${d.method} ${d.path} → ${d.status}${d.clientKeyName || d.clientKeyId ? '（密钥 ' + (d.clientKeyName || d.clientKeyId) + '）' : ''}`, wide:true, body });
 }
@@ -2172,10 +2236,10 @@ function errorRow(e) {
     <td>${statusBadge(e.status)}${e.upstreamStatus && e.upstreamStatus !== e.status ? `<div class="acc-sub">上游 ${esc(e.upstreamStatus)}</div>` : ''}</td>
     <td>${esc(e.category)}<div class="acc-sub">${esc(e.terminal)}${e.origin ? ' · ' + esc(e.origin) : ''}</div>${e.egress ? `<div class="acc-sub">${esc(e.egress)}${e.egressIp ? ' / ' + esc(e.egressIp) : ''}</div>` : ''}</td>
     <td>${e.ruleId ? `${esc(e.ruleId)}<div class="acc-sub">${esc(e.ruleAction)}${e.switched ? ' · 换号' : ''}</div>` : `<span class="muted">${esc(e.matchedBy)}</span>`}${e.retryRuleId ? `<div class="acc-sub">停止重试：${esc(e.retryRuleId)}</div>` : ''}</td>
-    <td class="small">${esc(String(e.reason).slice(0, 160))}${e.provider === 'tokenharbor' || e.provider === 'mistral' ? `<div><button type="button" class="btn small er-detail" data-rid="${esc(e.requestId)}" data-attempt="${esc(e.attemptIndex ?? 0)}">详细请求</button></div>` : ''}</td></tr>`;
+    <td class="small">${esc(String(e.reason).slice(0, 160))}${e.provider === 'tokenharbor' || isMistralProvider(e.provider) ? `<div><button type="button" class="btn small er-detail" data-rid="${esc(e.requestId)}" data-attempt="${esc(e.attemptIndex ?? 0)}">详细请求</button></div>` : ''}</td></tr>`;
 }
 async function openErrorDetails(requestId, attemptIndex) {
-  const d = await api('GET', withPool('/api/logs/details?requestId=' + encodeURIComponent(requestId) + (pool === 'mistral' ? '' : '&attemptIndex=' + encodeURIComponent(attemptIndex))));
+  const d = await api('GET', withPool('/api/logs/details?requestId=' + encodeURIComponent(requestId) + (isMistral() ? '' : '&attemptIndex=' + encodeURIComponent(attemptIndex))));
   if (d.items?.length) showDetail(d.items.find(x => x.context === 'failed_attempt') || d.items[0]);
   else toast('没有该次尝试的详细记录：旧版未采集、记录已过期或尚未生成。');
 }
@@ -2191,7 +2255,7 @@ async function deleteRequestLog(requestId) {
 async function loadLogs(kind, reset) {
   $('#rq-client').classList.toggle('hidden', pool !== 'opencode-go');
   $('#er-origin').classList.toggle('hidden', pool !== 'opencode-go');
-  $('#rq-first-label').textContent = pool === 'mistral' ? '首事件 / 首输出' : pool === 'opencode-go' ? '首事件' : '首字';
+  $('#rq-first-label').textContent = isMistralVIP() || pool === 'mistral' ? '首事件 / 首输出' : pool === 'opencode-go' ? '首事件' : '首字';
   $('#rq-cost-label').textContent = pool === 'opencode-go' ? '耗时 / 计价估算' : '耗时 / 费用';
   if (!accountsCache.length) { try { accountsCache = (await api('GET', withPool('/api/accounts'))).accounts; } catch { /* ignore */ } }
   const p = LOG_PREFIX[kind];
@@ -2275,11 +2339,11 @@ function mistralKeySummary(keys) {
 }
 
 async function loadMistralRegistrations() {
-  if (!isMistral() || currentPage !== 'mregister') return;
+  if (!isMistralRegPool() || currentPage !== 'mregister') return;
   await loadMistralStatus();
   await loadMistralSettings();
   await loadMistralCandidates();
-  if (!isMistral() || currentPage !== 'mregister') return;
+  if (!isMistralRegPool() || currentPage !== 'mregister') return;
   stopMistralPolling();
   mistralPollTimer = setInterval(() => {
     loadMistralCandidates().catch(() => {});

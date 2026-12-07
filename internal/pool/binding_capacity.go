@@ -30,10 +30,26 @@ func (h *bindingExpiry) Pop() any {
 func removeBindingExpiry(h *bindingExpiry, b *binding) { heap.Remove(h, b.expiryIndex) }
 
 func (p *Pool) budgetLocked(b *binding) *list.List {
-	if b.mistralPool && p.mistralCapacity > 0 {
+	switch {
+	case b.vipPool && p.vipCapacity > 0:
+		return p.vipLRU
+	case b.mistralPool && !b.vipPool && p.mistralCapacity > 0:
 		return p.mistralLRU
 	}
 	return p.sharedLRU
+}
+
+// budgetFullLocked reports whether a new binding of this kind has no room.
+func (p *Pool) budgetFullLocked(vip bool) bool {
+	b := binding{mistralPool: true, vipPool: vip}
+	switch l := p.budgetLocked(&b); l {
+	case p.vipLRU:
+		return l.Len() >= p.vipCapacity
+	case p.mistralLRU:
+		return l.Len() >= p.mistralCapacity
+	default:
+		return l.Len() >= maxBindings
+	}
 }
 
 func (p *Pool) addBindingLocked(b *binding, back bool) {
@@ -69,9 +85,12 @@ func (p *Pool) expireBindingsLocked(now time.Time, limit int) {
 // in-flight request's old Config snapshot. Migration preserves recency and does
 // not cancel leases or change strict owner semantics.
 func (p *Pool) ConfigureBindings(cfg *config.Config) {
-	capacity := 0
+	capacity, vip := 0, 0
 	if cfg.Mistral.BindingCapacity != nil {
 		capacity = *cfg.Mistral.BindingCapacity
+	}
+	if cfg.MistralVIP.BindingCapacity != nil {
+		vip = *cfg.MistralVIP.BindingCapacity
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -79,7 +98,7 @@ func (p *Pool) ConfigureBindings(cfg *config.Config) {
 		return
 	}
 	p.bindingConfig = cfg
-	if capacity == p.mistralCapacity {
+	if capacity == p.mistralCapacity && vip == p.vipCapacity {
 		return
 	}
 	// Returning to the legacy budget may discard Mistral preferences, never
@@ -89,9 +108,15 @@ func (p *Pool) ConfigureBindings(cfg *config.Config) {
 			p.deleteBindingLocked(p.mistralLRU.Back().Value.(*binding).key)
 		}
 	}
-	p.mistralCapacity = capacity
+	if p.vipCapacity > 0 && vip == 0 {
+		for p.sharedLRU.Len()+p.vipLRU.Len() > maxBindings && p.vipLRU.Len() > 0 {
+			p.deleteBindingLocked(p.vipLRU.Back().Value.(*binding).key)
+		}
+	}
+	p.mistralCapacity, p.vipCapacity = capacity, vip
 	p.sharedLRU.Init()
 	p.mistralLRU.Init()
+	p.vipLRU.Init()
 	for el := p.lru.Front(); el != nil; el = el.Next() {
 		b := el.Value.(*binding)
 		b.budgetElement = p.budgetLocked(b).PushBack(b)
@@ -107,6 +132,9 @@ func (p *Pool) BindingCapacityFor(provider string) (int, bool) {
 	defer p.mu.Unlock()
 	if provider == config.ProviderMistral && p.mistralCapacity > 0 {
 		return p.mistralCapacity, true
+	}
+	if provider == config.ProviderMistralVIP && p.vipCapacity > 0 {
+		return p.vipCapacity, true
 	}
 	return maxBindings, false
 }

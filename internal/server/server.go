@@ -55,6 +55,9 @@ type Server struct {
 	secret         []byte
 	mistralAudit   *mistralCacheAudit // opt-in, per-key/TTL/budget bounded; no routing effect
 	mistralLayouts *mistralLayouts    // bounded type/length/digest replay metadata, no text
+	// mistralCacheRange is the VIP pool's per-session reported cache range
+	// and real-cache drop tracker; memory-only.
+	mistralCacheRange *mistralCacheRange
 	// mistralTypeRead serializes the on-demand one-off key-type read that the
 	// plan-key mode needs for an account whose quota was never read.
 	mistralTypeRead flightSet
@@ -221,7 +224,7 @@ func New(dataDir string, opt Options) (*Server, error) {
 	if soft := debug.SetMemoryLimit(-1); soft > 0 && soft/3 < bufferLimit {
 		bufferLimit = max(1<<20, soft/3)
 	}
-	s := &Server{dataDir: dataDir, cfg: store, stats: stats.New(), started: time.Now(), thBufferLimit: bufferLimit, mistralAudit: audit}
+	s := &Server{dataDir: dataDir, cfg: store, stats: stats.New(), started: time.Now(), thBufferLimit: bufferLimit, mistralAudit: audit, mistralCacheRange: newMistralCacheRange()}
 	s.requestContext, s.cancelRequests = context.WithCancel(context.Background())
 	s.thStopping = make(chan struct{})
 	s.quota = quota.NewPoller(store.Get, s.httpClient)
@@ -342,7 +345,7 @@ func (s *Server) onConfigChange(old, next *config.Config) {
 	s.pruneMistralTransports(old, next)
 	s.pruneNativeChatTransports(old, next)
 	s.rebindPerch(next)
-	if old.Upstream.OllamaBase != next.Upstream.OllamaBase || !reflect.DeepEqual(old.OpenCode, next.OpenCode) || old.TokenHarbor.BaseURL != next.TokenHarbor.BaseURL || old.Factory.BaseURL != next.Factory.BaseURL || old.Factory.EffectiveInferenceBase() != next.Factory.EffectiveInferenceBase() || !reflect.DeepEqual(old.Factory.Models, next.Factory.Models) || old.Deploy.BaseURL != next.Deploy.BaseURL || old.X50.BaseURL != next.X50.BaseURL || old.Mistral.BaseURL != next.Mistral.BaseURL || old.ModelStudio.Region != next.ModelStudio.Region || !reflect.DeepEqual(old.ModelStudio.PlanOverrides, next.ModelStudio.PlanOverrides) || !reflect.DeepEqual(old.Accounts, next.Accounts) {
+	if old.Upstream.OllamaBase != next.Upstream.OllamaBase || !reflect.DeepEqual(old.OpenCode, next.OpenCode) || old.TokenHarbor.BaseURL != next.TokenHarbor.BaseURL || old.Factory.BaseURL != next.Factory.BaseURL || old.Factory.EffectiveInferenceBase() != next.Factory.EffectiveInferenceBase() || !reflect.DeepEqual(old.Factory.Models, next.Factory.Models) || old.Deploy.BaseURL != next.Deploy.BaseURL || old.X50.BaseURL != next.X50.BaseURL || old.Mistral.BaseURL != next.Mistral.BaseURL || old.MistralVIP.BaseURL != next.MistralVIP.BaseURL || old.ModelStudio.Region != next.ModelStudio.Region || !reflect.DeepEqual(old.ModelStudio.PlanOverrides, next.ModelStudio.PlanOverrides) || !reflect.DeepEqual(old.Accounts, next.Accounts) {
 		s.resetModels()
 	}
 	if old.Routing.DirectMaxConns != next.Routing.DirectMaxConns || old.Routing.ProxyMaxConns != next.Routing.ProxyMaxConns {
@@ -356,7 +359,7 @@ func (s *Server) onConfigChange(old, next *config.Config) {
 	}
 	for _, a := range old.Accounts {
 		n, ok := next.Account(a.ID)
-		if (a.Provider == config.ProviderTokenHarbor || a.Provider == config.ProviderMistral || a.Provider == config.ProviderOllama || config.NativeGateway(a.Provider)) && ok && quota.ResponseBindingSource(old, a) != quota.ResponseBindingSource(next, n) {
+		if (a.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(a.Provider) || a.Provider == config.ProviderOllama || config.NativeGateway(a.Provider)) && ok && quota.ResponseBindingSource(old, a) != quota.ResponseBindingSource(next, n) {
 			s.quota.Forget(a.ID)
 			s.pool.Invalidate(a.ID, false)
 		}
@@ -428,8 +431,8 @@ func (s *Server) onConfigChange(old, next *config.Config) {
 				s.quota.RefreshSession(a.ID)
 			}
 		}
-		if a.Provider == config.ProviderMistral && next.ForProvider(a.Provider).Quota.Enabled {
-			if o, ok := old.Account(a.ID); !ok || quota.ResponseBindingSource(old, o) != quota.ResponseBindingSource(next, a) || old.ForProvider(a.Provider).Quota != next.ForProvider(a.Provider).Quota || old.Mistral.ModelInterval() != next.Mistral.ModelInterval() {
+		if config.IsMistralFamily(a.Provider) && next.ForProvider(a.Provider).Quota.Enabled {
+			if o, ok := old.Account(a.ID); !ok || quota.ResponseBindingSource(old, o) != quota.ResponseBindingSource(next, a) || old.ForProvider(a.Provider).Quota != next.ForProvider(a.Provider).Quota || old.MistralFor(a.Provider).ModelInterval() != next.MistralFor(a.Provider).ModelInterval() {
 				s.quota.RefreshSession(a.ID)
 			}
 		}

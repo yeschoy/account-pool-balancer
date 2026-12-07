@@ -42,7 +42,7 @@ type upstreamDetailCapture struct {
 }
 
 func newMistralUpstreamDetail(cfg *config.Config, req *http.Request, rec *requestLog, body []byte, attemptNo int, identities []string) *upstreamDetailCapture {
-	if rec.Provider != config.ProviderMistral {
+	if !config.IsMistralFamily(rec.Provider) {
 		return nil
 	}
 	enabled := cfg.Logs.Detail

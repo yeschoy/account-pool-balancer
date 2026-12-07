@@ -27,7 +27,7 @@ import (
 //     reuse a recent sibling read too, but never one older than this key's own
 //     last attempt; the key that actually reads refreshes it for the others.
 func (p *Poller) mistralBudgetFor(ctx context.Context, cfg *config.Config, a config.Account, source string) (*MistralState, error) {
-	ttl := cfg.Mistral.WorkspaceQuotaTTL()
+	ttl := cfg.MistralFor(a.Provider).WorkspaceQuotaTTL()
 	ws := p.mistralWorkspace(a.ID, cfg, source)
 
 	// Serialise per workspace. A key that does not know its workspace yet
@@ -136,7 +136,7 @@ func (p *Poller) mistralWorkspace(id string, cfg *config.Config, source string) 
 	var found string
 	for ws, r := range p.wsQuota {
 		owner, ok := cfg.Account(r.owner)
-		if !ok || owner.Provider != config.ProviderMistral || caller.Provider != config.ProviderMistral ||
+		if !ok || !config.IsMistralFamily(caller.Provider) || owner.Provider != caller.Provider ||
 			owner.ProxyURL != caller.ProxyURL || cfg.RuntimeBase(owner) != cfg.RuntimeBase(caller) {
 			continue
 		}
@@ -206,7 +206,11 @@ func (p *Poller) workspaceFreshFor(id string, cfg *config.Config, source string,
 		return false
 	}
 	r, ok := p.wsQuota[ws]
-	if !ok || r.state == nil || now.Sub(r.at) >= cfg.Mistral.WorkspaceQuotaTTL() {
+	ttl := cfg.Mistral.WorkspaceQuotaTTL()
+	if a, ok := cfg.Account(id); ok {
+		ttl = cfg.MistralFor(a.Provider).WorkspaceQuotaTTL()
+	}
+	if !ok || r.state == nil || now.Sub(r.at) >= ttl {
 		return false
 	}
 	// The record's source belongs to whichever key performed the read, so it

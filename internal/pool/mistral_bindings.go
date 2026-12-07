@@ -21,11 +21,16 @@ type PersistedMistralBinding struct {
 }
 
 func mistralBindingSource(cfg *config.Config, a config.Account, clientKeyID string) string {
-	sticky := cfg.Routing.Sticky
-	if cfg.Mistral.Routing != nil {
-		sticky = cfg.Mistral.Routing.Sticky
+	if !config.IsMistralFamily(a.Provider) || !a.Enabled || cfg.GroupPool(a.Group) != a.Provider {
+		return ""
 	}
-	if a.Provider != config.ProviderMistral || !a.Enabled || !sticky || cfg.GroupPool(a.Group) != config.ProviderMistral {
+	sticky := cfg.Routing.Sticky
+	if r := cfg.MistralFor(a.Provider).Routing; r != nil {
+		sticky = r.Sticky
+	} else if a.Provider == config.ProviderMistralVIP {
+		sticky = true // the VIP pool's unsaved routing is sticky
+	}
+	if !sticky {
 		return ""
 	}
 	if key, ok := cfg.ClientKey(clientKeyID); ok && key.Enabled && key.Group == a.Group {
@@ -47,25 +52,23 @@ func (p *Pool) ImportMistralBindings(saved []PersistedMistralBinding, cfg *confi
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
-	routing := cfg.ForProvider(config.ProviderMistral)
+	routing := map[string]*config.Config{config.ProviderMistral: cfg.ForProvider(config.ProviderMistral), config.ProviderMistralVIP: cfg.ForProvider(config.ProviderMistralVIP)}
 	for _, v := range saved {
-		if p.mistralCapacity > 0 && p.mistralLRU.Len() >= p.mistralCapacity || p.mistralCapacity == 0 && p.sharedLRU.Len() >= maxBindings {
-			break
-		}
 		if len(v.Key) != 64 || !now.Before(v.ExpiresAt) || p.bindings[v.Key] != nil {
 			continue
 		}
 		if _, err := hex.DecodeString(v.Key); err != nil {
 			continue
 		}
+		a, _ := cfg.Account(v.AccountID)
 		b := &binding{key: v.Key, accountID: v.AccountID, clientKeyID: v.ClientKeyID, source: v.Source,
-			mistral: true, mistralPool: true, explicit: v.Explicit, confirmed: true, expiresAt: v.ExpiresAt}
-		if !p.validMistralBinding(cfg, b, v.ClientKeyID) {
+			mistral: true, mistralPool: true, vipPool: a.Provider == config.ProviderMistralVIP, explicit: v.Explicit, confirmed: true, expiresAt: v.ExpiresAt}
+		if p.budgetFullLocked(b.vipPool) || !p.validMistralBinding(cfg, b, v.ClientKeyID) {
 			continue
 		}
 		// A shorter TTL configured while stopped may shorten, never renew,
 		// the saved deadline. Explicit/fallback type is retained independently.
-		limit := now.Add(ttl(routing, b.explicit))
+		limit := now.Add(ttl(routing[a.Provider], b.explicit))
 		if b.expiresAt.After(limit) {
 			b.expiresAt = limit
 		}

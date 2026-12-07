@@ -179,7 +179,7 @@ func (s *Server) buildDetail(in detailInput) {
 		d.ResponseHeaders = maskHeaders(cfg, goPrivateHeaders(in.respHeader))
 		capturedBody = goPrivateBody(in.reqBody)
 	}
-	if provider == config.ProviderTokenHarbor || provider == config.ProviderMistral || config.NativeGateway(provider) {
+	if provider == config.ProviderTokenHarbor || config.IsMistralFamily(provider) || config.NativeGateway(provider) {
 		d.RequestHeaders = maskHeaders(cfg, thPrivateHeaders(in.reqHeader))
 		redactSession()
 		d.ResponseHeaders = maskHeaders(cfg, thPrivateHeaders(in.respHeader))
@@ -193,7 +193,7 @@ func (s *Server) buildDetail(in detailInput) {
 	respBody := in.respBody
 	if provider == config.ProviderOpenCodeGo {
 		respBody = goPrivateBody(respBody)
-	} else if provider == config.ProviderTokenHarbor || provider == config.ProviderMistral || config.NativeGateway(provider) {
+	} else if provider == config.ProviderTokenHarbor || config.IsMistralFamily(provider) || config.NativeGateway(provider) {
 		respBody = thPrivateBody(respBody, in.identities)
 	}
 	d.ResponseBody, _ = maskBody(cfg, respBody, len(respBody))

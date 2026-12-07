@@ -106,13 +106,18 @@ type requestLog struct {
 	InputTokens         *int64              `json:"inputTokens"`
 	OutputTokens        *int64              `json:"outputTokens"`
 	CachedTokens        *int64              `json:"cachedTokens"`
-	CacheCreationTokens *int64              `json:"cacheCreationTokens,omitempty"`
-	ReasoningTokens     *int64              `json:"reasoningTokens,omitempty"`
-	CacheHit            *bool               `json:"cacheHit"`
-	CacheRate           *float64            `json:"cacheRate"`      // cached share of the prompt, 0..1
-	Cost                *float64            `json:"cost,omitempty"` // in Currency, from the price table
-	Currency            string              `json:"currency,omitempty"`
-	UpstreamRequestID   string              `json:"upstreamRequestId,omitempty"` // provider trace of the upstream response that was delivered
+	// ReportedCachedTokens is what the client was sent when the VIP cache
+	// range changed it; CachedTokens stays the real upstream value.
+	ReportedCachedTokens *int64         `json:"reportedCachedTokens,omitempty"`
+	CacheRange           *cacheRangeLog `json:"cacheRange,omitempty"`
+	cacheRange           *cacheRangeRequest
+	CacheCreationTokens  *int64   `json:"cacheCreationTokens,omitempty"`
+	ReasoningTokens      *int64   `json:"reasoningTokens,omitempty"`
+	CacheHit             *bool    `json:"cacheHit"`
+	CacheRate            *float64 `json:"cacheRate"`      // cached share of the prompt, 0..1
+	Cost                 *float64 `json:"cost,omitempty"` // in Currency, from the price table
+	Currency             string   `json:"currency,omitempty"`
+	UpstreamRequestID    string   `json:"upstreamRequestId,omitempty"` // provider trace of the upstream response that was delivered
 	// Conversations is how many distinct accounts this request tried while a
 	// conversation fingerprint was present. It stays 1 while every attempt
 	// remained on one account, and only exceeds 1 when a failover handed one
@@ -377,7 +382,7 @@ func poolPathOK(provider, path string) bool {
 	switch provider {
 	case config.ProviderOpenCodeZen, config.ProviderOpenCodeGo:
 		return opencode.FromPath(path) != "" || path == "/v1/models"
-	case config.ProviderMistral:
+	case config.ProviderMistral, config.ProviderMistralVIP:
 		return path == "/v1/chat/completions" || path == "/v1/responses" || path == "/v1/responses/input_tokens" || path == "/v1/fim/completions" || path == "/v1/embeddings"
 	case config.ProviderTokenHarbor:
 		return path == "/v1/chat/completions" || path == "/v1/responses" || path == "/v1/messages"
@@ -562,7 +567,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			rec.TTFTMs = res.ttft
 			rec.StreamEvents, rec.StreamMaxLagUs = res.streamEvents, res.streamMaxLagUs
-			if rec.Provider == config.ProviderMistral {
+			if config.IsMistralFamily(rec.Provider) {
 				applyUpstreamTiming(rec, res)
 			}
 			if res.upstreamStatus != 0 {
@@ -600,6 +605,23 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		if c, cur, ok := poolPricing.Cost(rec.Model, rec.TS, rec.InputTokens, rec.CachedTokens, rec.OutputTokens, anthropic); ok && !unpricedWrites {
 			cost, rec.Cost, rec.Currency = c, &c, cur
 		}
+		if q := rec.cacheRange; q != nil && q.decided && q.log != nil && q.settings.Enabled {
+			lg := q.log
+			if lg.Subsidy > 0 {
+				reported := lg.ReportedCached
+				rec.ReportedCachedTokens = &reported
+				if c, cur, ok := poolPricing.Cost(rec.Model, rec.TS, rec.InputTokens, &reported, rec.OutputTokens, anthropic); ok && rec.Cost != nil {
+					diff := *rec.Cost - c
+					lg.SubsidyCost, lg.Currency = &diff, cur
+				}
+			}
+			rec.CacheRange = lg
+			var prompt int64
+			if rec.InputTokens != nil {
+				prompt = *rec.InputTokens
+			}
+			s.mistralCacheRange.record(lg, prompt, ended)
+		}
 		if (rec.Provider == config.ProviderOpenCodeGo || rec.Provider == config.ProviderTokenHarbor || config.NativeGateway(rec.Provider)) && result == "failed" && len(rec.Attempts) == 0 && (rec.Provider != config.ProviderX50 || cfg.X50.ErrorsEnabled()) {
 			s.logs.Append("errors", rec.TS, errorLog{TS: rec.TS, RequestID: rid, Provider: rec.Provider, ClientKeyID: rec.ClientKeyID, ClientKeyName: rec.ClientKeyName, AccountID: rec.AccountID, AccountName: rec.AccountName, Model: rec.Model, Status: status, Category: rec.ErrorCategory, Terminal: "local_block", Origin: "local", Egress: rec.Proxy, Reason: rec.Provider + " gateway blocked " + rec.ErrorCategory, MatchedBy: "gateway", HealthAction: "none", RetryDecision: "stop"})
 		}
@@ -617,7 +639,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			d := &detailLog{TS: rec.TS, RequestID: rid, Protocol: rec.Protocol, Method: r.Method, Path: r.URL.Path, Model: rec.Model,
 				ClientKeyID: rec.ClientKeyID, ClientKeyName: rec.ClientKeyName, Provider: rec.Provider, AccountID: rec.AccountID, Status: status, Result: result, RequestBodyBytes: len(reqBody),
 				ResponseBodyBytes: cw.n}
-			if rec.Provider == config.ProviderMistral {
+			if config.IsMistralFamily(rec.Provider) {
 				d.WireVersion, d.UpstreamAttempts = 1, rec.upstreamDetails
 				detailIdentities = append(detailIdentities, rec.upstreamIdentities...)
 			}
@@ -627,7 +649,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 				respBody: respBody, respCut: respCut, identities: append([]string(nil), detailIdentities...)}
 			// Token Harbor and Mistral read the body into a pooled, budgeted
 			// buffer released when the handler returns: build those now.
-			if rec.Provider == config.ProviderTokenHarbor || rec.Provider == config.ProviderMistral {
+			if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) {
 				s.buildDetail(in)
 			} else {
 				s.deferDetail(int64(cap(reqBody)+cap(respBody)), func() { s.buildDetail(in) })
@@ -660,10 +682,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	rootCfg := cfg
 	cfg = rootCfg.ForProvider(rec.Provider)
 	rec.Selector = cfg.Routing.Strategy
-	if rec.Provider == config.ProviderMistral {
+	if config.IsMistralFamily(rec.Provider) {
 		rec.ClientRequestHeaders, rec.ClientSessionHeaderStatus, rec.ClientRequestHeadersTruncated = mistralClientRequestHeaders(cfg, r.Header)
 	}
-	if rec.Provider == config.ProviderTokenHarbor || rec.Provider == config.ProviderMistral || config.NativeGateway(rec.Provider) {
+	if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
 		if rec.Provider == config.ProviderFactory {
 			detailEnabled = cfg.Factory.DetailLog
 		} else if rec.Provider == config.ProviderX50 {
@@ -707,7 +729,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		// River serves only OpenAI Chat Completions and Responses
 		rec.ErrorCategory = "request"
 		msg := "this pool (" + rec.Provider + ") does not serve " + r.URL.Path
-		if rec.Provider == config.ProviderMistral {
+		if config.IsMistralFamily(rec.Provider) {
 			msg = "This API endpoint is not supported."
 		}
 		writeLocalError(w, proto, http.StatusNotFound, "invalid_request_error", "unsupported_endpoint", msg, 0)
@@ -718,7 +740,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	var err error
 	releaseBody := func() {}
 	var inputBuffer *mistralBuffer
-	if rec.Provider == config.ProviderMistral {
+	if config.IsMistralFamily(rec.Provider) {
 		at := time.Now()
 		body, inputBuffer, err = s.readMistralBody(w, r, cfg)
 		mistralPrepareStart = time.Now()
@@ -764,31 +786,31 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		finish(499, "client_cancelled")
 		return
 	}
-	obj, err := parseRoutingBodyWithHistory(body, rec.Provider == config.ProviderTokenHarbor || rec.Provider == config.ProviderMistral || config.NativeGateway(rec.Provider), rec.Provider != config.ProviderMistral)
+	obj, err := parseRoutingBodyWithHistory(body, rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider), !config.IsMistralFamily(rec.Provider))
 	if err != nil {
-		if rec.Provider == config.ProviderTokenHarbor || rec.Provider == config.ProviderMistral || config.NativeGateway(rec.Provider) {
+		if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
 			redactionObject, _ := parseRequestBody(body) // identity removal only; never used for admission
 			detailIdentities = thIdentityValues(r.Header, redactionObject, cfg.Routing.SessionHeaders)
-			if rec.Provider == config.ProviderMistral {
+			if config.IsMistralFamily(rec.Provider) {
 				detailIdentities = append(detailIdentities, mistralClaudeIdentityValues(redactionObject)...)
 			}
 		}
 		rec.ErrorCategory = "request"
 		message := "request body must be a JSON object"
-		if rec.Provider == config.ProviderTokenHarbor || rec.Provider == config.ProviderMistral || config.NativeGateway(rec.Provider) {
+		if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
 			message = "request body must be valid JSON with at most one lowercase model field"
 		}
 		writeLocalError(w, proto, http.StatusBadRequest, "invalid_request_error", "invalid_json", message, 0)
 		finish(http.StatusBadRequest, "failed")
 		return
 	}
-	if rec.Provider == config.ProviderTokenHarbor || rec.Provider == config.ProviderMistral || config.NativeGateway(rec.Provider) {
+	if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
 		detailIdentities = thIdentityValues(r.Header, obj, cfg.Routing.SessionHeaders)
-		if rec.Provider == config.ProviderMistral {
+		if config.IsMistralFamily(rec.Provider) {
 			detailIdentities = append(detailIdentities, mistralClaudeIdentityValues(obj)...)
 		}
 	}
-	if rec.Provider == config.ProviderMistral {
+	if config.IsMistralFamily(rec.Provider) {
 		prepared := body
 		var aliasErr error
 		if _, hasAlias := obj["promptCacheKey"]; hasAlias {
@@ -847,7 +869,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		finish(400, "failed")
 		return
 	}
-	if rec.Provider == config.ProviderMistral {
+	if config.IsMistralFamily(rec.Provider) {
 		if rec.Model == "" {
 			rec.ErrorCategory = "request"
 			writeLocalError(w, proto, 400, "invalid_request_error", "invalid_model", "Provide a nonempty model.", 0)
@@ -872,11 +894,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			rec.Model = rec.factoryPlan.model
 		}
 	}
-	if !config.IsOpenCode(rec.Provider) && rec.Provider != config.ProviderTokenHarbor && rec.Provider != config.ProviderMistral && rec.Provider != config.ProviderOllama && !config.NativeGateway(rec.Provider) {
+	if !config.IsOpenCode(rec.Provider) && rec.Provider != config.ProviderTokenHarbor && !config.IsMistralFamily(rec.Provider) && rec.Provider != config.ProviderOllama && !config.NativeGateway(rec.Provider) {
 		s.quota.NoteModel(rec.Model)
 	} // OpenCode must not feed OpenDesign preflight coverage
 	identityScope := ck.Group
-	if config.StrictResponses(rec.Provider) || rec.Provider == config.ProviderMistral || config.NativeGateway(rec.Provider) || rec.Provider == config.ProviderALTAPI {
+	if config.StrictResponses(rec.Provider) || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) || rec.Provider == config.ProviderALTAPI {
 		identityScope += "\x00" + ck.ID
 	}
 	var ident Identity
@@ -905,7 +927,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 				ident = Identity{Source: "message_hmac", KeyType: "message_hmac", Confidence: "fallback", Fingerprint: s.fingerprint(identityScope, "gemini", stable)}
 			}
 		}
-	} else if rec.Provider == config.ProviderMistral {
+	} else if config.IsMistralFamily(rec.Provider) {
 		ident = s.mistralIdentity(cfg, identityScope, r.Header, obj)
 		rec.ClientFamily = goClientFamily(r.Header, obj)
 	} else if rec.Provider == config.ProviderALTAPI {
@@ -927,7 +949,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rec.SessionSource, rec.AffinityKeyType, rec.AffinityConfidence = ident.Source, ident.KeyType, ident.Confidence
-	if rec.Provider == config.ProviderMistral {
+	rec.cacheRange = newCacheRangeRequest(cfg, rec.Provider, rec.Model, ident)
+	if config.IsMistralFamily(rec.Provider) {
 		cacheKey, cacheSource := mistralRequestCacheKey(cfg, r.Header, ident)
 		originalMistralBody := body
 		rec.mistralLayoutScope = s.mistralLayouts.scope(cfg, ck, ident, rec.Model, r.URL.Path)
@@ -1028,7 +1051,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		wait := time.Duration(cfg.Routing.ConcurrencyWaitMs) * time.Millisecond
 		maxWaiters := 0
-		if rec.Provider == config.ProviderMistral {
+		if config.IsMistralFamily(rec.Provider) {
 			maxWaiters = cfg.Mistral.EffectivePerformance().MaxWaitingRequests
 			if maxWaiters == 0 {
 				wait = 0
@@ -1041,12 +1064,21 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		if rec.MistralTiming != nil {
 			admissionStart = time.Now()
 		}
+		var maxBound int
+		var deprioritized map[string]bool
+		if rec.Provider == config.ProviderMistralVIP {
+			maxBound = cfg.Mistral.EffectiveMaxSessionsPerAccount()
+			if q := rec.cacheRange; q != nil && q.trackDrops {
+				deprioritized = s.mistralCacheRange.deprioritized(time.Duration(max(q.settings.WindowMin, 1))*time.Minute, time.Now())
+			}
+		}
 		lease, err := s.pool.Acquire(r.Context(), cfg, pool.Request{
 			PinnedAccountID: pinnedAccount,
 			Group:           routeGroup, Model: rec.Model, RequestID: rid,
 			Affinity: ident.Fingerprint, CacheAffinity: cacheAffinity, Explicit: ident.Confidence == "explicit", ClientKeyID: ck.ID,
 			Excluded: excluded, Wait: wait, MaxWaiters: maxWaiters,
 			RequireBinding: stateful, PreserveBinding: config.StrictResponses(rec.Provider) && (rec.Provider != config.ProviderFactory || stateful),
+			MaxBoundSessions: maxBound, Deprioritized: deprioritized,
 		})
 		if !admissionStart.IsZero() {
 			us := time.Since(admissionStart).Microseconds()
@@ -1097,7 +1129,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			case errors.As(err, &ue) && ue.Details["not-entitled"] > 0 && ue.Details["not-entitled"] == sumCounts(ue.Details):
 				rec.ErrorCategory, rec.BlockedBy = "unavailable", "not-entitled"
 				msg := "model " + rec.Model + " is not included in any upstream account's plan"
-				if rec.Provider == config.ProviderMistral {
+				if config.IsMistralFamily(rec.Provider) {
 					msg = "The requested model is not included in any upstream account's plan."
 				}
 				writeLocalError(w, proto, http.StatusServiceUnavailable, "api_error", "model_not_entitled", msg, 0)
@@ -1184,9 +1216,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			w.Header().Set(requestOwnerHeader, token)
 		}
+		if q := rec.cacheRange; q != nil {
+			q.account, q.bindingHit = acct.ID, d.BindingResult == "hit"
+		}
 		res = s.attempt(w, r, cfg, lease, body, proto, rec, i+1, start, identityScope, ident, detailIdentities)
 		res.privateIdentities = detailIdentities
-		if rec.Provider == config.ProviderMistral && len(rec.upstreamIdentities) > 0 {
+		if config.IsMistralFamily(rec.Provider) && len(rec.upstreamIdentities) > 0 {
 			res.privateIdentities = rec.upstreamIdentities
 		}
 		if (rec.Provider == config.ProviderTokenHarbor || config.NativeGateway(rec.Provider)) && (res.kind == outFailed || res.result == "failed") {
@@ -1240,7 +1275,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		att.Action, att.RuleID = ev.action, ev.ruleID
 		rec.Attempts = append(rec.Attempts, att)
 		last = res
-		if !config.IsOpenCode(rec.Provider) && rec.Provider != config.ProviderTokenHarbor && rec.Provider != config.ProviderMistral && !config.NativeGateway(rec.Provider) && res.status == http.StatusBadRequest && strippedTools < 3 {
+		if !config.IsOpenCode(rec.Provider) && rec.Provider != config.ProviderTokenHarbor && !config.IsMistralFamily(rec.Provider) && !config.NativeGateway(rec.Provider) && res.status == http.StatusBadRequest && strippedTools < 3 {
 			// the upstream refuses a hosted tool (e.g. web_search) on this route:
 			// drop that tool type and ask the same account again
 			if nb, ok := stripUnsupportedTool(body, res.body); ok {
@@ -1338,7 +1373,7 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 	reason, truncated := res.mistralRejection.message, false
 	if reason == "" {
 		reasonBody := res.body
-		if acct.Provider == config.ProviderTokenHarbor || acct.Provider == config.ProviderMistral || config.NativeGateway(acct.Provider) {
+		if acct.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(acct.Provider) || config.NativeGateway(acct.Provider) {
 			reasonBody, _ = thBodyPreview(reasonBody, res.privateIdentities, 16<<10)
 		}
 		reason, truncated = errorReason(cfg, reasonBody, res.contentType)
@@ -1348,7 +1383,7 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 	el := errorLog{TS: now.UTC(), RequestID: rid, AttemptIndex: idx, ClientKeyID: keyID, ClientKeyName: keyName, Provider: acct.Provider, AccountID: acct.ID, AccountName: acct.Name, Model: model,
 		Status: res.status, Category: res.category, Terminal: res.terminal, Reason: reason, ReasonTruncated: truncated,
 		MatchedBy: "default", HealthAction: "degrade", ResponseContentType: strings.SplitN(res.contentType, ";", 2)[0], ResponseBytes: len(res.body)}
-	if acct.Provider == config.ProviderMistral {
+	if config.IsMistralFamily(acct.Provider) {
 		el.ResponseBodyTruncated = res.bodyTruncated
 		el.MistralValidation = mistralValidationDetails(res.body)
 	}
@@ -1417,7 +1452,7 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 			errRules = rules.PerchErrorRules(errRules)
 		}
 		ruleMatch, ruleText := matchText, redacted
-		if acct.Provider == config.ProviderMistral {
+		if config.IsMistralFamily(acct.Provider) {
 			ruleMatch, ruleText = mistralRuleText(matchText), mistralRuleText(redacted)
 		}
 		retry := rules.MatchRetry(retRules, st, ruleMatch, res.header)
@@ -1438,7 +1473,7 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 			el.MatchedBy, el.RuleID, el.RuleScope, el.RuleAction = "rule", rule.ID, rule.Scope, rule.Action
 			ev.action, ev.ruleID = rule.Action, rule.ID
 			res.downstreamStatus, res.ruleID = rule.DownstreamStatus, rule.ID
-			res.mistralCapacity = acct.Provider == config.ProviderMistral && rule.ID == "mistral-backend-out-of-capacity" && rule.Scope == rules.ScopeModel && rule.Action == rules.ActionIgnore
+			res.mistralCapacity = config.IsMistralFamily(acct.Provider) && rule.ID == "mistral-backend-out-of-capacity" && rule.Scope == rules.ScopeModel && rule.Action == rules.ActionIgnore
 			switch rule.Action {
 			case rules.ActionIgnore:
 				sample, el.HealthAction = false, "none"
@@ -1447,7 +1482,7 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 				ev.switchAccount = true
 				res.accountScoped = rule.Scope == rules.ScopeAccount
 			case rules.ActionCooldown:
-				if acct.Provider == config.ProviderMistral && (rule.ID == "mistral-tier-not-allowed" || rule.ID == mistralKeyScopeRule) && rule.Scope == rules.ScopeModel {
+				if config.IsMistralFamily(acct.Provider) && (rule.ID == "mistral-tier-not-allowed" || rule.ID == mistralKeyScopeRule) && rule.Scope == rules.ScopeModel {
 					// A model's subscription qualification says nothing about
 					// this key's health or eligibility for other models.
 					sample, el.HealthAction = false, "none"
@@ -1490,7 +1525,7 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 					strikes = s.pool.Strike(acct.ID, key)
 				}
 				var budget rules.ResetBudget
-				if acct.Provider == config.ProviderMistral && rule.Reset != nil && rule.Reset.BudgetReset {
+				if config.IsMistralFamily(acct.Provider) && rule.Reset != nil && rule.Reset.BudgetReset {
 					// Cool to the workspace's own api_budget reset. Reading the
 					// snapshot here costs nothing; a key that has never read a
 					// budget leaves it zero and the rule's fallback applies.
@@ -1522,7 +1557,7 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 				switch target {
 				case "model":
 					s.pool.Cooldown(acct.ID, model, now.Add(d), st, rule.ID, rule.ID)
-					if acct.Provider == config.ProviderMistral && rule.ID == mistralKeyScopeRule {
+					if config.IsMistralFamily(acct.Provider) && rule.ID == mistralKeyScopeRule {
 						el.PeersCooled = s.coolMistralKeyScopePeers(cfg, acct, model, now.Add(d), st, rule.ID)
 					}
 				case "class":
@@ -1573,14 +1608,14 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 	case "compatibility", "egress", "policy_pause", "incomplete_stream", "resource_limit":
 		sample, el.HealthAction = false, "none"
 	case "timeout":
-		if config.StrictResponses(acct.Provider) || acct.Provider == config.ProviderMistral || config.NativeGateway(acct.Provider) {
+		if config.StrictResponses(acct.Provider) || config.IsMistralFamily(acct.Provider) || config.NativeGateway(acct.Provider) {
 			ev.switchAccount = !res.sent.Load()
 			sample, el.HealthAction = false, "none"
 		}
 	case "proxy", "network":
 		// never sent: another account can take it without double billing
 		ev.switchAccount = !res.sent.Load()
-		if (config.StrictResponses(acct.Provider) || acct.Provider == config.ProviderMistral || config.NativeGateway(acct.Provider)) && res.category == "proxy" {
+		if (config.StrictResponses(acct.Provider) || config.IsMistralFamily(acct.Provider) || config.NativeGateway(acct.Provider)) && res.category == "proxy" {
 			sample, el.HealthAction = false, "none"
 		}
 	}
@@ -1636,7 +1671,7 @@ func (s *Server) writeFailure(w http.ResponseWriter, cfg *config.Config, proto, 
 			typ, msg = "permission_error", "upstream policy refused this request; no account or egress replay was attempted"
 		}
 		code := strings.ReplaceAll(res.ruleID, "-", "_")
-		if provider == config.ProviderMistral {
+		if config.IsMistralFamily(provider) {
 			code = strings.TrimPrefix(code, "mistral_")
 			if code == "" || hasMistralErrorBrand([]byte(code)) {
 				_, code, _ = mistralPublicUpstreamError(ds)
@@ -1665,7 +1700,7 @@ func (s *Server) writeFailure(w http.ResponseWriter, cfg *config.Config, proto, 
 		writeLocalError(w, proto, st, "invalid_request_error", res.mistralRejection.code, res.mistralRejection.message, 0)
 		return st
 	}
-	if provider == config.ProviderMistral && hasMistralErrorBrand(res.body) {
+	if config.IsMistralFamily(provider) && hasMistralErrorBrand(res.body) {
 		typ, code, msg := mistralPublicUpstreamError(st)
 		writeLocalError(w, proto, st, typ, code, msg, 0)
 		return st
@@ -1846,7 +1881,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	trace := &httptrace.ClientTrace{WroteHeaders: func() {
 		// Partial body writes are uncertain too: once headers left the socket,
 		// OpenCode must not replay a network failure on another account.
-		if config.StrictResponses(acct.Provider) || acct.Provider == config.ProviderMistral || config.NativeGateway(acct.Provider) {
+		if config.StrictResponses(acct.Provider) || config.IsMistralFamily(acct.Provider) || config.NativeGateway(acct.Provider) {
 			markSent()
 		}
 	}, WroteRequest: func(i httptrace.WroteRequestInfo) {
@@ -1854,7 +1889,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 			markSent()
 		}
 	}}
-	if acct.Provider == config.ProviderMistral {
+	if config.IsMistralFamily(acct.Provider) {
 		res.mistralTiming = newMistralAttemptTiming(start, r.URL.Path)
 		res.mistralTiming.attach(trace)
 		// Plan-key mode: a CHAT (Vibe) key needs the body-level call_source
@@ -1912,7 +1947,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	// the caller names a model by the pool's public name (a base model when
 	// several accounts serve it under their own ids); this account may only
 	// know it by one of its own, so translate before sending
-	if acct.Provider != config.ProviderTokenHarbor && acct.Provider != config.ProviderMistral && !config.NativeGateway(acct.Provider) {
+	if acct.Provider != config.ProviderTokenHarbor && !config.IsMistralFamily(acct.Provider) && !config.NativeGateway(acct.Provider) {
 		body = s.upstreamBody(cfg, acct.ID, rec.Model, body)
 	}
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(actx, trace), http.MethodPost, target, bytes.NewReader(body))
@@ -1956,7 +1991,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 			// caller's other value is not what Factory saw from droid.
 			req.Header.Set("Anthropic-Version", "2023-06-01")
 		}
-	case config.ProviderOllama, config.ProviderModal, config.ProviderTokenHarbor, config.ProviderMistral, config.ProviderDeploy, config.ProviderX50:
+	case config.ProviderOllama, config.ProviderModal, config.ProviderTokenHarbor, config.ProviderMistral, config.ProviderMistralVIP, config.ProviderDeploy, config.ProviderX50:
 		// Token Harbor accepts Bearer on all native protocols.
 		// Ollama's /v1/messages explicitly refuses x-api-key on its own, and
 		// Modal authenticates a proxy token in Authorization only: neither
@@ -1992,7 +2027,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 		// session is exactly that key, and it never leaves as the raw value.
 		req.Header.Set("Modal-Routing-Affinity-Key", ident.Fingerprint)
 	}
-	if acct.Provider == config.ProviderMistral {
+	if config.IsMistralFamily(acct.Provider) {
 		if rec.mistralCacheKey != nil {
 			if req.Header.Get("X-Affinity") == "" && *rec.mistralCacheKey != "" {
 				req.Header.Set("X-Affinity", *rec.mistralCacheKey)
@@ -2028,7 +2063,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	var client *http.Client
 	if acct.Provider == config.ProviderFactory {
 		client = s.factoryHTTPClient(cfg, acct.ProxyURL)
-	} else if acct.Provider == config.ProviderMistral {
+	} else if config.IsMistralFamily(acct.Provider) {
 		client = s.mistralHTTPClient(cfg, acct.ProxyURL)
 	} else if acct.Provider == config.ProviderX50 {
 		client = s.x50HTTPClient(cfg, acct.ProxyURL)
@@ -2039,7 +2074,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	}
 	if acct.Provider == config.ProviderOllama {
 		client = egressid.OllamaClient(client)
-	} else if config.StrictResponses(acct.Provider) || acct.Provider == config.ProviderMistral {
+	} else if config.StrictResponses(acct.Provider) || config.IsMistralFamily(acct.Provider) {
 		client = opencode.NoRedirect(client)
 	}
 	res.upstreamStarted = time.Now()
@@ -2105,11 +2140,11 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		limit := int64(64 << 10)
-		if acct.Provider == config.ProviderMistral {
+		if config.IsMistralFamily(acct.Provider) {
 			limit++ // distinguish a complete64KiB error from a truncated prefix
 		}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
-		if acct.Provider == config.ProviderMistral && len(b) > 64<<10 {
+		if config.IsMistralFamily(acct.Provider) && len(b) > 64<<10 {
 			res.bodyTruncated = true
 			b = b[:64<<10]
 		}
@@ -2118,7 +2153,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 			return res
 		}
 		res.kind, res.status, res.body, res.terminal, res.category = outFailed, resp.StatusCode, b, "upstream_http", "upstream"
-		if acct.Provider == config.ProviderMistral && resp.StatusCode == http.StatusBadRequest {
+		if config.IsMistralFamily(acct.Provider) && resp.StatusCode == http.StatusBadRequest {
 			res.mistralRejection = mistralBadRequest(b, res.bodyTruncated)
 		}
 		return res
@@ -2190,7 +2225,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 		}
 		return s.openCodeCompatibility(w, r, cfg, resp, res, ocTo, ocFrom, rec.Stream, attemptNo, start)
 	}
-	isResponses := strings.HasPrefix(r.URL.Path, "/v1/responses") && acct.Provider != config.ProviderMistral
+	isResponses := strings.HasPrefix(r.URL.Path, "/v1/responses") && !config.IsMistralFamily(acct.Provider)
 	if strings.HasPrefix(strings.ToLower(ct), "text/event-stream") {
 		// A :streamGenerateContent caller without alt=sse asked for the JSON
 		// array shape; stream that array instead of relaying raw SSE frames.
@@ -2202,7 +2237,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	}
 
 	var b []byte
-	if acct.Provider == config.ProviderMistral {
+	if config.IsMistralFamily(acct.Provider) {
 		var release func()
 		b, release, err = s.readMistralResponse(resp.Body, cfg)
 		defer release()
@@ -2243,13 +2278,16 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 			}
 		}
 	}
-	if acct.Provider == config.ProviderMistral && r.URL.Path == "/v1/chat/completions" {
+	if config.IsMistralFamily(acct.Provider) && r.URL.Path == "/v1/chat/completions" {
 		native := b
 		b, err = mistralChatResponse(b, false)
 		if err != nil {
 			return mistralResponseFailure(res)
 		}
 		res.mistralLayout.observe(native, false)
+	}
+	if rec.cacheRange != nil {
+		b = s.applyCacheRange(rec.cacheRange, res.usage, b, false)
 	}
 	h := w.Header()
 	if rec.factoryPlan != nil && rec.factoryPlan.generate && rec.factoryPlan.stream && !strings.HasPrefix(strings.ToLower(ct), "text/event-stream") {
@@ -2561,13 +2599,13 @@ type evMsg struct {
 
 func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config.Config, lease *pool.Lease, resp *http.Response, res *attemptResult,
 	cancel context.CancelFunc, timer *time.Timer, timedOut *atomic.Bool, attemptNo int, start time.Time, isResponses bool, group string, body []byte, privateIdentities []string, audit *cacheAuditAttempt) *attemptResult {
-	mistralResponses := (lease.Account.Provider == config.ProviderMistral || lease.Account.Provider == config.ProviderFactory) && r.URL.Path == "/v1/responses"
+	mistralResponses := (config.IsMistralFamily(lease.Account.Provider) || lease.Account.Provider == config.ProviderFactory) && r.URL.Path == "/v1/responses"
 	geminiStream := lease.Account.Provider == config.ProviderFactory && res.goRecord != nil && res.goRecord.factoryPlan != nil && res.goRecord.factoryPlan.generate
 	rd := bufio.NewReaderSize(resp.Body, 64<<10)
 	events := make(chan evMsg, 16)
 	done := make(chan struct{})
 	readerDone := make(chan struct{})
-	mistral := lease.Account.Provider == config.ProviderMistral
+	mistral := config.IsMistralFamily(lease.Account.Provider)
 	defer func() {
 		close(done)
 		cancel()
@@ -2664,7 +2702,7 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 		res.contentType = "application/json"
 		return res
 	}
-	mistralChat := lease.Account.Provider == config.ProviderMistral && r.URL.Path == "/v1/chat/completions"
+	mistralChat := config.IsMistralFamily(lease.Account.Provider) && r.URL.Path == "/v1/chat/completions"
 	firstNative := first
 	if mistralChat {
 		var err error
@@ -2780,6 +2818,7 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 			res.streamMaxLagUs = lag
 		}
 	}
+	first = s.cacheRangeEvent(res, first, firstData)
 	if !writeUpstreamEvent(firstNative, first, firstEvent, firstData, true, mistralResponses && firstDone, false) {
 		if firstDone {
 			return res
@@ -2853,6 +2892,9 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 					if lag > res.streamMaxLagUs {
 						res.streamMaxLagUs = lag
 					}
+				}
+				if !isErr {
+					outEvent = s.cacheRangeEvent(res, outEvent, data)
 				}
 				if !writeUpstreamEvent(m.ev, outEvent, event, data, real, mistralResponses && done, isErr) {
 					if done {
@@ -3105,7 +3147,7 @@ func (s *Server) fetchModels(ctx context.Context, cfg *config.Config, group stri
 		}
 		if a.Provider == config.ProviderOllama {
 			client = egressid.OllamaClient(client)
-		} else if a.Provider == config.ProviderTokenHarbor || a.Provider == config.ProviderMistral {
+		} else if a.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(a.Provider) {
 			client = opencode.NoRedirect(client)
 		}
 		resp, err := client.Do(req)
@@ -3151,7 +3193,7 @@ func (s *Server) fetchModels(ctx context.Context, cfg *config.Config, group stri
 			// three accounts running DeepSeek offer three different names
 			base, _ := m["base_model_id"].(string)
 			id := quota.PublicModelID(mid, base)
-			if a.Provider == config.ProviderMistral || config.NativeChatOnly(a.Provider) {
+			if config.IsMistralFamily(a.Provider) || config.NativeChatOnly(a.Provider) {
 				id = mid // base_model_id is ancestry, not an alias (e.g. fine-tunes).
 			}
 			if seen[id] {

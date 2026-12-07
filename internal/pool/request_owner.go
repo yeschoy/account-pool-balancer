@@ -11,7 +11,7 @@ import (
 // request owner can fail or wait, never silently borrow another account.
 func (p *Pool) ownerLeaseLocked(cfg *config.Config, req Request, now time.Time) (*Lease, error) {
 	a, ok := cfg.Account(req.PinnedAccountID)
-	if !ok || a.Group != req.Group || a.Provider != config.ProviderMistral || req.Excluded[a.ID] || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
+	if !ok || a.Group != req.Group || !config.IsMistralFamily(a.Provider) || req.Excluded[a.ID] || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
 		return nil, &BindingError{Reason: "request owner unavailable"}
 	}
 	if ok, by, ra := p.admitLocked(a, now); !ok {

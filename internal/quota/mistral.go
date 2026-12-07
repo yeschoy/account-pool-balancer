@@ -303,7 +303,7 @@ func fetchMistralSubscription(ctx context.Context, client *Client, key, seed str
 }
 
 func (p *Poller) fetchMistral(ctx context.Context, cfg *config.Config, a config.Account, force bool) error {
-	cfg = cfg.ForProvider(config.ProviderMistral)
+	cfg = cfg.ForProvider(a.Provider)
 	catalogErr := p.fetchCatalogOnlyForce(ctx, cfg, a, force)
 	source := ResponseBindingSource(cfg, a)
 	// Take the snapshot under the lock, as the catalogue read does: p.Get on
@@ -325,7 +325,7 @@ func (p *Poller) fetchMistral(ctx context.Context, cfg *config.Config, a config.
 			if retry := now.Add(backoff(max(s.Failures, 1))); retry.Before(next) {
 				next = retry
 			}
-		} else if every := cfg.Mistral.ModelInterval(); every > 0 && !s.CatalogAt.IsZero() {
+		} else if every := cfg.MistralFor(a.Provider).ModelInterval(); every > 0 && !s.CatalogAt.IsZero() {
 			if due := s.CatalogAt.Add(time.Duration(every) * time.Second); due.Before(next) {
 				next = due
 			}

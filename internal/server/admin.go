@@ -398,9 +398,9 @@ func (s *Server) accountViews(cfg *config.Config) []accountView {
 			v.Diagnosis = snaps[a.ID].OpenDesignDiagnosis(now, time.Duration(cfg.Quota.StaleSec)*time.Second)
 			v.Diagnosis.AutoRefresh = cfg.Quota.Enabled
 		}
-		if a.Provider == config.ProviderMistral {
+		if config.IsMistralFamily(a.Provider) {
 			if q := snaps[a.ID]; q != nil && q.Mistral != nil {
-				v.MistralBudgetWindow = q.Mistral.UsableBudgetKind(cfg.Mistral.PlanKeyForVibe())
+				v.MistralBudgetWindow = q.Mistral.UsableBudgetKind(cfg.MistralFor(a.Provider).PlanKeyForVibe())
 			}
 		}
 		if config.IsOpenCode(a.Provider) {
@@ -470,7 +470,7 @@ func (s *Server) accountViews(cfg *config.Config) []accountView {
 				v.QuotaFresh = q.FreshOllama(now, time.Duration(cfg.Quota.StaleSec)*time.Second)
 			case config.ProviderTokenHarbor:
 				v.QuotaFresh = q.TokenHarbor.PlanFresh(now)
-			case config.ProviderMistral:
+			case config.ProviderMistral, config.ProviderMistralVIP:
 				if q.Mistral != nil && q.Mistral.Source != quota.ResponseBindingSource(cfg, a) {
 					q.Mistral = nil
 				}
@@ -745,7 +745,7 @@ func (s *Server) apiImportAccounts(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			switch {
-			case (provider == config.ProviderOllama || provider == config.ProviderMistral || config.NativeGateway(provider) || config.IsOpenCode(provider)) && a.RuntimeKey == "" && !strings.Contains(field, "://") && field != "":
+			case (provider == config.ProviderOllama || config.IsMistralFamily(provider) || config.NativeGateway(provider) || config.IsOpenCode(provider)) && a.RuntimeKey == "" && !strings.Contains(field, "://") && field != "":
 				// an Ollama key has no prefix the pool can check, so the
 				// first free token of such a line is the key
 				a.RuntimeKey = field
@@ -899,7 +899,7 @@ func (s *Server) apiAccountAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "quotaRefreshed": false, "catalogRefreshed": true, "message": "模型目录已刷新；余额仍未知，目录成功不证明 Key 已激活或推理授权", "diagnosis": q.DeployDiagnosis(time.Now(), time.Duration(current.ForProvider(a.Provider).Quota.StaleSec)*time.Second)})
 			return
 		}
-		if a.Provider == config.ProviderMistral {
+		if config.IsMistralFamily(a.Provider) {
 			current := s.cfg.Get()
 			next, exists := current.Account(id)
 			q := s.quota.Get(id)
@@ -1041,7 +1041,7 @@ func (s *Server) apiTestAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.Provider == config.ProviderOllama {
 		client = egressid.OllamaClient(client)
-	} else if a.Provider == config.ProviderTokenHarbor || a.Provider == config.ProviderMistral {
+	} else if a.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(a.Provider) {
 		client = opencode.NoRedirect(client)
 	}
 	out := map[string]any{}
@@ -1126,7 +1126,7 @@ func (s *Server) apiTestAccount(w http.ResponseWriter, r *http.Request) {
 				model = "deepseek-ai/DeepSeek-V4.1-Flash"
 			case config.ProviderOllama:
 				model = "gpt-oss:20b"
-			case config.ProviderMistral:
+			case config.ProviderMistral, config.ProviderMistralVIP:
 				model = "deepseek-v4-1-flash-1017"
 			case config.ProviderModelStudio:
 				// The plan decides which models exist (a Token Plan key gets
@@ -1639,7 +1639,7 @@ func (s *Server) apiSettings(w http.ResponseWriter, r *http.Request) {
 		defaults["factoryModels"] = config.DefaultFactoryModels()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"settings":   settingsDoc{Factory: &c.Factory, X50: &x50Settings{BaseURL: c.X50.BaseURL, ModelSyncSec: c.X50.ModelSyncSec, DetailLog: &c.X50.DetailLog, RequestLog: c.X50.RequestLog, ErrorLog: c.X50.ErrorLog}, Revision: c.Revision, Upstream: c.Upstream, Routing: c.ForProvider(prov).Routing, Quota: c.ForProvider(prov).Quota, Logs: c.Logs, Pricing: c.ForProvider(prov).Pricing, Deploy: &deploySettings{BaseURL: c.Deploy.BaseURL, ModelSyncSec: c.Deploy.ModelSyncSec, DetailLog: &c.Deploy.DetailLog, CachePreference: func() *int { v := c.Deploy.EffectiveCachePreference(); return &v }(), QuotaState: "not-connected", QuotaReason: quota.DeployQuotaReason}, ErrorRules: errRules, RetryRules: retRules, OpenCode: &c.OpenCode, Mistral: &c.Mistral, TokenHarbor: &tokenHarborSettings{BaseURL: c.TokenHarbor.BaseURL, ModelSyncSec: c.TokenHarbor.ModelSyncSec, AccountSyncSec: c.TokenHarbor.AccountSyncSec, DetailLog: &c.TokenHarbor.DetailLog}, ALTAPI: &altapiSettings{BaseURL: c.ALTAPI.BaseURL, QuotaPerUnit: &c.ALTAPI.QuotaPerUnit, ModelSyncSec: &c.ALTAPI.ModelSyncSec, DetailLog: &c.ALTAPI.DetailLog, LowBalanceDisable: &c.ALTAPI.LowBalanceDisable, MinBalanceUSD: &c.ALTAPI.MinBalanceUSD}, ModelStudio: &modelStudioSettings{Region: c.ModelStudio.Region, ModelSyncSec: c.ModelStudio.ModelSyncSec, DetailLog: c.ModelStudio.DetailLog, PlanOverrides: c.ModelStudio.PlanOverrides, Console: modelStudioConsoleView{Enabled: c.ModelStudio.Console.Enabled, Endpoint: c.ModelStudio.Console.Endpoint, State: quota.ModelStudioQuotaNotConnected, Reason: quota.ModelStudioQuotaReason, SubscriptionPath: modelStudioSubscriptionPath}}},
+		"settings":   settingsDoc{Factory: &c.Factory, X50: &x50Settings{BaseURL: c.X50.BaseURL, ModelSyncSec: c.X50.ModelSyncSec, DetailLog: &c.X50.DetailLog, RequestLog: c.X50.RequestLog, ErrorLog: c.X50.ErrorLog}, Revision: c.Revision, Upstream: c.Upstream, Routing: c.ForProvider(prov).Routing, Quota: c.ForProvider(prov).Quota, Logs: c.Logs, Pricing: c.ForProvider(prov).Pricing, Deploy: &deploySettings{BaseURL: c.Deploy.BaseURL, ModelSyncSec: c.Deploy.ModelSyncSec, DetailLog: &c.Deploy.DetailLog, CachePreference: func() *int { v := c.Deploy.EffectiveCachePreference(); return &v }(), QuotaState: "not-connected", QuotaReason: quota.DeployQuotaReason}, ErrorRules: errRules, RetryRules: retRules, OpenCode: &c.OpenCode, Mistral: func() *config.Mistral { m := c.MistralFor(prov); return &m }(), TokenHarbor: &tokenHarborSettings{BaseURL: c.TokenHarbor.BaseURL, ModelSyncSec: c.TokenHarbor.ModelSyncSec, AccountSyncSec: c.TokenHarbor.AccountSyncSec, DetailLog: &c.TokenHarbor.DetailLog}, ALTAPI: &altapiSettings{BaseURL: c.ALTAPI.BaseURL, QuotaPerUnit: &c.ALTAPI.QuotaPerUnit, ModelSyncSec: &c.ALTAPI.ModelSyncSec, DetailLog: &c.ALTAPI.DetailLog, LowBalanceDisable: &c.ALTAPI.LowBalanceDisable, MinBalanceUSD: &c.ALTAPI.MinBalanceUSD}, ModelStudio: &modelStudioSettings{Region: c.ModelStudio.Region, ModelSyncSec: c.ModelStudio.ModelSyncSec, DetailLog: c.ModelStudio.DetailLog, PlanOverrides: c.ModelStudio.PlanOverrides, Console: modelStudioConsoleView{Enabled: c.ModelStudio.Console.Enabled, Endpoint: c.ModelStudio.Console.Endpoint, State: quota.ModelStudioQuotaNotConnected, Reason: quota.ModelStudioQuotaReason, SubscriptionPath: modelStudioSubscriptionPath}}},
 		"provider":   prov,
 		"strategies": config.Strategies,
 		"defaults":   defaults,
@@ -1661,10 +1661,10 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			c.Upstream, c.Logs = in.Upstream, in.Logs
 			c.Pricing = in.Pricing
 		}
-		if prov != config.ProviderMistral && prov != config.ProviderModelStudio && !independent {
+		if !config.IsMistralFamily(prov) && prov != config.ProviderModelStudio && !independent {
 			c.Quota = in.Quota
 		}
-		if !config.StrictResponses(prov) && prov != config.ProviderMistral && prov != config.ProviderModelStudio && !independent {
+		if !config.StrictResponses(prov) && !config.IsMistralFamily(prov) && prov != config.ProviderModelStudio && !independent {
 			c.Routing = in.Routing
 		}
 		if in.OpenCode != nil && !independent {
@@ -1737,35 +1737,53 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			c.Deploy.Routing, c.Deploy.Quota, c.Deploy.Pricing = &in.Routing, &in.Quota, &in.Pricing
 			c.DeployErrorRules, c.DeployRetryRules = in.ErrorRules, in.RetryRules
-		case config.ProviderMistral:
+		case config.ProviderMistral, config.ProviderMistralVIP:
+			m, errR, retR := &c.Mistral, &c.MistralErrorRules, &c.MistralRetryRules
+			if prov == config.ProviderMistralVIP {
+				m, errR, retR = &c.MistralVIP, &c.MistralVIPErrorRules, &c.MistralVIPRetryRules
+			}
 			if in.Mistral != nil {
-				c.Mistral.BaseURL = in.Mistral.BaseURL
+				m.BaseURL = in.Mistral.BaseURL
 				if in.Mistral.ModelSyncSec != nil {
-					c.Mistral.ModelSyncSec = in.Mistral.ModelSyncSec
+					m.ModelSyncSec = in.Mistral.ModelSyncSec
 				}
 				if in.Mistral.DetailLog != nil {
-					c.Mistral.DetailLog = in.Mistral.DetailLog
+					m.DetailLog = in.Mistral.DetailLog
 				}
 				if in.Mistral.BindingCapacity != nil {
 					v := *in.Mistral.BindingCapacity
-					c.Mistral.BindingCapacity = &v
+					m.BindingCapacity = &v
 				}
 				if in.Mistral.Performance != nil {
 					v := *in.Mistral.Performance
-					c.Mistral.Performance = &v
+					m.Performance = &v
 				}
 				if in.Mistral.WorkspaceQuotaTTLSec != nil {
 					v := *in.Mistral.WorkspaceQuotaTTLSec
-					c.Mistral.WorkspaceQuotaTTLSec = &v
+					m.WorkspaceQuotaTTLSec = &v
 				}
 				if in.Mistral.ChatMetadata != nil {
 					v := *in.Mistral.ChatMetadata
-					c.Mistral.ChatMetadata = &v
+					m.ChatMetadata = &v
+				}
+				if prov == config.ProviderMistralVIP {
+					if in.Mistral.CacheRange != nil {
+						v := *in.Mistral.CacheRange
+						m.CacheRange = &v
+					}
+					if in.Mistral.MaxSessionsPerAccount != nil {
+						v := *in.Mistral.MaxSessionsPerAccount
+						m.MaxSessionsPerAccount = &v
+					}
+					if in.Mistral.DeprioritizeDropping != nil {
+						v := *in.Mistral.DeprioritizeDropping
+						m.DeprioritizeDropping = &v
+					}
 				}
 			}
-			c.Mistral.Quota = &in.Quota
-			c.Mistral.Routing = &in.Routing
-			c.MistralErrorRules, c.MistralRetryRules = in.ErrorRules, in.RetryRules
+			m.Quota = &in.Quota
+			m.Routing = &in.Routing
+			*errR, *retR = in.ErrorRules, in.RetryRules
 		case config.ProviderTokenHarbor:
 			c.TokenHarbor.Routing = &in.Routing
 			c.TokenHarborErrorRules, c.TokenHarborRetryRules = in.ErrorRules, in.RetryRules
@@ -2142,12 +2160,31 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	bindingLimit, bindingIndependent := s.pool.BindingCapacityFor(want)
 	var mistralView *mistralOverview
-	if want == config.ProviderMistral {
-		mistralView = mistralOverviewFor(views, now, cfg.Mistral.PlanKeyForVibe())
+	var cacheRangeView *cacheRangeOverview
+	if config.IsMistralFamily(want) {
+		mistralView = mistralOverviewForPool(views, want, now, cfg.MistralFor(want).PlanKeyForVibe())
+	}
+	if want == config.ProviderMistralVIP {
+		cacheRangeView = s.mistralCacheRange.overview(cfg.MistralVIP.EffectiveCacheRange(), now)
+		name := func(id string) string {
+			if a, ok := cfg.Account(id); ok && a.Name != "" {
+				return a.Name
+			}
+			return id
+		}
+		for i := range cacheRangeView.Recent {
+			if id := cacheRangeView.Recent[i].Account; id != "" {
+				cacheRangeView.Recent[i].AccountName = name(id)
+			}
+		}
+		for _, id := range cacheRangeView.Deprioritized {
+			cacheRangeView.DeprioritizedNames = append(cacheRangeView.DeprioritizedNames, name(id))
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"go":                      goView,
 		"mistral":                 mistralView,
+		"cacheRange":              cacheRangeView,
 		"factory":                 factoryOverviewFor(views),
 		"deploy":                  deployOverviewFor(views),
 		"accounts":                len(views),
@@ -2188,7 +2225,7 @@ func (s *Server) apiResetCacheRate(w http.ResponseWriter, r *http.Request) {
 	provider := r.URL.Query().Get("provider")
 	switch provider {
 	case config.ProviderOpenDesign, config.ProviderRiver, config.ProviderOllama,
-		config.ProviderModal, config.ProviderMistral, config.ProviderTokenHarbor,
+		config.ProviderModal, config.ProviderMistral, config.ProviderMistralVIP, config.ProviderTokenHarbor,
 		config.ProviderOpenCodeZen, config.ProviderOpenCodeGo, config.ProviderFactory, config.ProviderDeploy, config.ProviderX50:
 	default:
 		apiError(w, http.StatusBadRequest, errors.New("请指定有效的号池"))

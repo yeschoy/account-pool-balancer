@@ -59,7 +59,7 @@ func GroupForProvider(provider string) string {
 		return PerchGroup
 	case ProviderTokenHarbor:
 		return TokenHarborGroup
-	case ProviderOpenCodeZen, ProviderOpenCodeGo, ProviderMistral, ProviderModelStudio, ProviderDeploy, ProviderFactory, ProviderALTAPI, ProviderX50:
+	case ProviderOpenCodeZen, ProviderOpenCodeGo, ProviderMistral, ProviderMistralVIP, ProviderModelStudio, ProviderDeploy, ProviderFactory, ProviderALTAPI, ProviderX50:
 		return provider
 	}
 	return DefaultGroup
@@ -136,7 +136,7 @@ const (
 )
 
 // Providers are the pools Validate accepts.
-var Providers = []string{ProviderOpenDesign, ProviderRiver, ProviderOllama, ProviderModal, ProviderPerch, ProviderTokenHarbor, ProviderOpenCodeZen, ProviderOpenCodeGo, ProviderMistral, ProviderModelStudio, ProviderDeploy, ProviderFactory, ProviderALTAPI, ProviderX50}
+var Providers = []string{ProviderOpenDesign, ProviderRiver, ProviderOllama, ProviderModal, ProviderPerch, ProviderTokenHarbor, ProviderOpenCodeZen, ProviderOpenCodeGo, ProviderMistral, ProviderMistralVIP, ProviderModelStudio, ProviderDeploy, ProviderFactory, ProviderALTAPI, ProviderX50}
 
 // ProviderForKey infers the provider from a runtime key's prefix. It returns
 // "" for a key whose prefix identifies no provider (an ollama.com API key or a
@@ -206,7 +206,7 @@ func ValidRuntimeKeyFor(provider, key string) bool {
 	case ProviderALTAPI:
 		// altapi.ai 的 key 是 48 字符 [A-Za-z0-9]，sk- 前缀可加可不加。
 		return len(key) >= altapiKeyMinLen && openCodeTokenRe.MatchString(key)
-	case ProviderMistral:
+	case ProviderMistral, ProviderMistralVIP:
 		// Mistral also issues opaque keys; mstrl_ is only an inference hint.
 		return len(key) >= 8 && openCodeTokenRe.MatchString(key)
 	case ProviderOllama:
@@ -250,7 +250,7 @@ func KnownProvider(p string) bool {
 func ResolveProvider(declared, key string) string {
 	// OpenCode credentials are opaque and can overlap sk-/other prefixes.
 	// Only an explicit declaration selects a tier; never infer it from a key.
-	if IsOpenCode(declared) || declared == ProviderMistral || declared == ProviderDeploy || declared == ProviderFactory || declared == ProviderALTAPI {
+	if IsOpenCode(declared) || IsMistralFamily(declared) || declared == ProviderDeploy || declared == ProviderFactory || declared == ProviderALTAPI {
 		return declared
 	}
 	switch inferred := ProviderForKey(key); inferred {
@@ -337,7 +337,7 @@ func runtimeKeyError(provider string) string {
 		return "Deploy runtime key must be the 8..512 character secret (not access_key), without whitespace"
 	case ProviderALTAPI:
 		return "altapi runtime key must be the 8..512 character API key (sk- optional), without whitespace"
-	case ProviderMistral:
+	case ProviderMistral, ProviderMistralVIP:
 		return "Mistral runtime key must be an 8..512 character ASCII API token without whitespace"
 	case ProviderRiver:
 		return "runtime key must start with rv_"
@@ -365,6 +365,8 @@ func (c *Config) RulesFor(provider string) ([]rules.ErrorRule, []rules.RetryRule
 		return c.OpenCode.GoErrorRules, c.OpenCode.GoRetryRules
 	case ProviderMistral:
 		return c.MistralErrorRules, c.MistralRetryRules
+	case ProviderMistralVIP:
+		return c.MistralVIPErrorRules, c.MistralVIPRetryRules
 	case ProviderRiver:
 		return c.RiverErrorRules, c.RiverRetryRules
 	case ProviderOllama:
@@ -400,7 +402,7 @@ func DefaultErrorRulesFor(provider string) []rules.ErrorRule {
 		return out
 	}
 	switch provider {
-	case ProviderMistral:
+	case ProviderMistral, ProviderMistralVIP:
 		return rules.DefaultMistralErrorRules()
 	case ProviderRiver:
 		return rules.DefaultRiverErrorRules()
@@ -436,7 +438,7 @@ func DefaultRetryRulesFor(provider string) []rules.RetryRule {
 		return out
 	}
 	switch provider {
-	case ProviderMistral:
+	case ProviderMistral, ProviderMistralVIP:
 		return rules.DefaultMistralRetryRules()
 	case ProviderRiver:
 		return rules.DefaultRiverRetryRules()
@@ -542,9 +544,9 @@ func (c *Config) RuntimeBase(a Account) string {
 		return c.OpenCode.ZenBase
 	case ProviderOpenCodeGo:
 		return c.OpenCode.GoBase
-	case ProviderMistral:
-		if c.Mistral.BaseURL != "" {
-			return c.Mistral.BaseURL
+	case ProviderMistral, ProviderMistralVIP:
+		if m := c.MistralFor(a.Provider); m.BaseURL != "" {
+			return m.BaseURL
 		}
 		return DefaultMistral().BaseURL
 	case ProviderRiver:
@@ -1128,6 +1130,10 @@ type Config struct {
 	Mistral               Mistral           `json:"mistral"`
 	MistralErrorRules     []rules.ErrorRule `json:"mistralErrorRules"`
 	MistralRetryRules     []rules.RetryRule `json:"mistralRetryRules"`
+	// MistralVIP* are the separate VIP Mistral pool's settings and rules.
+	MistralVIP           Mistral           `json:"mistralVip"`
+	MistralVIPErrorRules []rules.ErrorRule `json:"mistralVipErrorRules"`
+	MistralVIPRetryRules []rules.RetryRule `json:"mistralVipRetryRules"`
 	// ModelStudio* are the Alibaba Cloud Model Studio pool's own settings and
 	// rules, isolated from every other pool.
 	ModelStudio           ModelStudio       `json:"modelstudio"`
@@ -1194,6 +1200,9 @@ func Default() *Config {
 		Mistral:               DefaultMistral(),
 		MistralErrorRules:     rules.DefaultMistralErrorRules(),
 		MistralRetryRules:     rules.DefaultMistralRetryRules(),
+		MistralVIP:            DefaultMistral(),
+		MistralVIPErrorRules:  rules.DefaultMistralErrorRules(),
+		MistralVIPRetryRules:  rules.DefaultMistralRetryRules(),
 		X50:                   DefaultX50(),
 		X50ErrorRules:         rules.DefaultX50ErrorRules(),
 		X50RetryRules:         rules.DefaultX50RetryRules(),
@@ -1811,7 +1820,7 @@ func (c *Config) Normalize() error {
 		if !groupRe.MatchString(a.Group) {
 			return fmt.Errorf("accounts[%s]: invalid group", a.ID)
 		}
-		if IsOpenCode(a.Provider) || a.Provider == ProviderMistral || a.Group == MistralGroup || a.Provider == ProviderDeploy || a.Group == ProviderDeploy || a.Provider == ProviderFactory || a.Group == ProviderFactory || a.Provider == ProviderX50 || a.Group == ProviderX50 {
+		if IsOpenCode(a.Provider) || IsMistralFamily(a.Provider) || a.Group == MistralGroup || a.Group == MistralVIPGroup || a.Provider == ProviderDeploy || a.Group == ProviderDeploy || a.Provider == ProviderFactory || a.Group == ProviderFactory || a.Provider == ProviderX50 || a.Group == ProviderX50 {
 			for _, p := range Providers {
 				if p != a.Provider && GroupForProvider(p) == a.Group {
 					return fmt.Errorf("accounts[%s]: provider requires its own group", a.ID)
@@ -2014,14 +2023,14 @@ func (c *Config) Normalize() error {
 	if err := c.Pricing.Normalize(); err != nil {
 		return err
 	}
-	for _, r := range []*Routing{c.OpenCode.ZenRouting, c.OpenCode.GoRouting, c.TokenHarbor.Routing, c.Mistral.Routing, c.ModelStudio.Routing, c.Deploy.Routing, c.Factory.Routing, c.ALTAPI.Routing, c.X50.Routing} {
+	for _, r := range []*Routing{c.OpenCode.ZenRouting, c.OpenCode.GoRouting, c.TokenHarbor.Routing, c.Mistral.Routing, c.MistralVIP.Routing, c.ModelStudio.Routing, c.Deploy.Routing, c.Factory.Routing, c.ALTAPI.Routing, c.X50.Routing} {
 		if r == nil {
 			continue
 		}
 		nested := c.Clone()
 		nested.OpenCode.ZenRouting, nested.OpenCode.GoRouting = nil, nil
 		nested.TokenHarbor.Routing, nested.Mistral.Routing, nested.ModelStudio.Routing, nested.Deploy.Routing, nested.ALTAPI.Routing, nested.X50.Routing = nil, nil, nil, nil, nil, nil
-		nested.Factory.Routing = nil
+		nested.Factory.Routing, nested.MistralVIP.Routing = nil, nil
 		nested.Routing = *r
 		if err := nested.Normalize(); err != nil {
 			return fmt.Errorf("provider routing: %w", err)

@@ -890,6 +890,13 @@ func (p *Poller) dispatch(ctx context.Context) {
 		}
 	}
 	mistralLimit := cfg.ForProvider(config.ProviderMistral).Quota.Concurrency
+	vipInFlight := 0
+	for _, a := range cfg.Accounts {
+		if a.Provider == config.ProviderMistralVIP && p.running[a.ID] != nil {
+			vipInFlight++
+		}
+	}
+	vipLimit := cfg.ForProvider(config.ProviderMistralVIP).Quota.Concurrency
 	factoryInFlight := 0
 	for _, a := range cfg.Accounts {
 		if a.Provider == config.ProviderFactory && p.running[a.ID] != nil {
@@ -939,7 +946,7 @@ func (p *Poller) dispatch(ctx context.Context) {
 			}
 			deployInFlight++
 		} else {
-			if inFlight >= max(cfg.Quota.Concurrency, mistralLimit) {
+			if inFlight >= max(cfg.Quota.Concurrency, mistralLimit, vipLimit) {
 				continue
 			}
 			if a.Provider == config.ProviderMistral {
@@ -947,6 +954,11 @@ func (p *Poller) dispatch(ctx context.Context) {
 					continue
 				}
 				mistralInFlight++
+			} else if a.Provider == config.ProviderMistralVIP {
+				if vipInFlight >= vipLimit {
+					continue
+				}
+				vipInFlight++
 			} else if inFlight >= cfg.Quota.Concurrency {
 				continue
 			}
@@ -1043,7 +1055,7 @@ func (p *Poller) RefreshNow(ctx context.Context, a config.Account) (err error) {
 	if a.Provider == config.ProviderTokenHarbor {
 		return p.fetchTokenHarbor(ctx, p.Cfg(), a, true)
 	}
-	if a.Provider == config.ProviderMistral {
+	if config.IsMistralFamily(a.Provider) {
 		return p.fetchMistral(ctx, p.Cfg(), a, true)
 	}
 	if a.Provider == config.ProviderModelStudio {
@@ -1162,7 +1174,7 @@ func (p *Poller) fetch(ctx context.Context, cfg *config.Config, a config.Account
 		return p.fetchOllama(ctx, cfg, a)
 	case config.ProviderModal:
 		return p.fetchCatalogOnly(ctx, cfg, a)
-	case config.ProviderMistral:
+	case config.ProviderMistral, config.ProviderMistralVIP:
 		return p.fetchMistral(ctx, cfg, a, false)
 	case config.ProviderModelStudio:
 		return p.fetchModelStudio(ctx, cfg, a, false)
@@ -1416,7 +1428,7 @@ func (p *Poller) fetchCatalogOnlyForce(ctx context.Context, cfg *config.Config, 
 		s = &Snapshot{}
 	}
 	now := time.Now()
-	if a.Provider == config.ProviderMistral && s.CatalogSource != ResponseBindingSource(cfg, a) {
+	if config.IsMistralFamily(a.Provider) && s.CatalogSource != ResponseBindingSource(cfg, a) {
 		s = &Snapshot{CatalogSource: ResponseBindingSource(cfg, a)}
 	}
 	// The catalogue read is the only thing that can be asked of a Modal
@@ -1426,13 +1438,13 @@ func (p *Poller) fetchCatalogOnlyForce(ctx context.Context, cfg *config.Config, 
 	// to a bad token as well, so a request can't tell a dead token from a
 	// wrong model name.
 	due := catalogDue(s, now, a.RuntimeKey != "", true)
-	if a.Provider == config.ProviderMistral {
-		every := time.Duration(cfg.Mistral.ModelInterval()) * time.Second
+	if config.IsMistralFamily(a.Provider) {
+		every := time.Duration(cfg.MistralFor(a.Provider).ModelInterval()) * time.Second
 		due = s.CatalogAt.IsZero() || every > 0 && now.Sub(s.CatalogAt) >= every
 	}
 	if force || due {
 		fetch := FetchCatalogFull
-		if a.Provider == config.ProviderMistral {
+		if config.IsMistralFamily(a.Provider) {
 			fetch = FetchMistralCatalog
 		}
 		cat, err := fetch(ctx, p.HTTPFor(a.ProxyURL), cfg.RuntimeBase(a), a.RuntimeKey, a.ID)
@@ -1449,7 +1461,7 @@ func (p *Poller) fetchCatalogOnlyForce(ctx context.Context, cfg *config.Config, 
 			return err
 		default:
 			s.CatalogError = err.Error() // the last good catalogue stays
-			if a.Provider == config.ProviderMistral {
+			if config.IsMistralFamily(a.Provider) {
 				s.LastError, s.LastErrorAt = err.Error(), now
 				s.Failures++
 				s.NextAt = now.Add(backoff(s.Failures))
@@ -1458,7 +1470,7 @@ func (p *Poller) fetchCatalogOnlyForce(ctx context.Context, cfg *config.Config, 
 			}
 		}
 	}
-	if a.Provider == config.ProviderMistral {
+	if config.IsMistralFamily(a.Provider) {
 		s.Failures = 0
 	}
 	s.LastOKAt = now

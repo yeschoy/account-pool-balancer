@@ -54,7 +54,7 @@ func (s *Server) readRequestOwner(cfg *config.Config, ck config.ClientKey, model
 		return requestOwner{}, nil
 	}
 	out := requestOwner{enabled: true}
-	if len(values) != 1 || keyPool(cfg, ck) != config.ProviderMistral || path != "/v1/responses" {
+	if len(values) != 1 || !config.IsMistralFamily(keyPool(cfg, ck)) || path != "/v1/responses" {
 		return out, errRequestOwner
 	}
 	token := values[0]
@@ -81,7 +81,7 @@ func (s *Server) readRequestOwner(cfg *config.Config, ck config.ClientKey, model
 		return out, errRequestOwner
 	}
 	a, ok := cfg.Account(claims.Account)
-	if !ok || !a.Enabled || a.Provider != config.ProviderMistral || a.Group != ck.Group || claims.Source != quota.ResponseBindingSource(cfg, a) {
+	if !ok || !a.Enabled || !config.IsMistralFamily(a.Provider) || a.Group != ck.Group || claims.Source != quota.ResponseBindingSource(cfg, a) {
 		return out, errRequestOwner
 	}
 	out.claims = &claims
@@ -91,7 +91,7 @@ func (s *Server) readRequestOwner(cfg *config.Config, ck config.ClientKey, model
 func (s *Server) ownerForLease(cfg, selectedCfg *config.Config, ck config.ClientKey, model string, a config.Account, owner requestOwner, now time.Time) (string, error) {
 	currentKey, keyOK := cfg.ClientKey(ck.ID)
 	current, ok := cfg.Account(a.ID)
-	if !keyOK || !currentKey.Enabled || currentKey.KeyHash != ck.KeyHash || currentKey.Group != ck.Group || !ok || !current.Enabled || current.Group != ck.Group || current.Provider != config.ProviderMistral || quota.ResponseBindingSource(cfg, current) != quota.ResponseBindingSource(selectedCfg, a) {
+	if !keyOK || !currentKey.Enabled || currentKey.KeyHash != ck.KeyHash || currentKey.Group != ck.Group || !ok || !current.Enabled || current.Group != ck.Group || !config.IsMistralFamily(current.Provider) || quota.ResponseBindingSource(cfg, current) != quota.ResponseBindingSource(selectedCfg, a) {
 		return "", errRequestOwner
 	}
 	if owner.claims != nil {
@@ -131,7 +131,7 @@ func (s *Server) handlePoolCapabilities(w http.ResponseWriter, r *http.Request) 
 		writeLocalError(w, "openai", 503, "api_error", "pool_disabled", "this pool is disabled", 0)
 		return
 	}
-	if provider != config.ProviderMistral {
+	if !config.IsMistralFamily(provider) {
 		writeLocalError(w, "openai", 404, "invalid_request_error", "unsupported_capability", "request-owner tokens are not implemented for this pool", 0)
 		return
 	}

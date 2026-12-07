@@ -117,6 +117,7 @@ type binding struct {
 	mistral       bool   // ordinary persisted preference, not a strict response owner
 	clientKeyID   string // Mistral downstream owner; source also pins its credential
 	mistralPool   bool   // independent budget even before persistence confirmation
+	vipPool       bool   // a mistralPool binding of the VIP pool, budgeted separately
 	budgetElement *list.Element
 	expiryIndex   int
 }
@@ -156,6 +157,8 @@ type Pool struct {
 	sharedLRU       *list.List
 	mistralLRU      *list.List
 	mistralCapacity int
+	vipLRU          *list.List
+	vipCapacity     int
 	bindingConfig   *config.Config // latest publication; also tracks account group moves
 	bindingCounts   map[string]int
 	expiry          bindingExpiry
@@ -182,7 +185,7 @@ func New(quotaFn func(string) *quota.Snapshot) *Pool {
 	}
 	return &Pool{
 		states: map[string]*AccountState{}, active: map[string]int{}, rpm: map[string]*rpmWindow{},
-		bindings: map[string]*list.Element{}, lru: list.New(), sharedLRU: list.New(), mistralLRU: list.New(), bindingCounts: map[string]int{}, healthCache: map[string]healthTotal{}, waiters: map[string]*groupWaiters{},
+		bindings: map[string]*list.Element{}, lru: list.New(), sharedLRU: list.New(), mistralLRU: list.New(), vipLRU: list.New(), bindingCounts: map[string]int{}, healthCache: map[string]healthTotal{}, waiters: map[string]*groupWaiters{},
 		counters: Counters{Version: 1, Accounts: map[string]*Counter{}},
 		health:   map[string]*HealthRing{}, tokens: map[string]*decay{},
 		changed: make(chan struct{}), quota: quotaFn, now: time.Now, classes: map[string]classEntry{},
@@ -247,6 +250,13 @@ type Request struct {
 	Excluded      map[string]bool
 	Wait          time.Duration
 	MaxWaiters    int // 0: legacy caller has no additional queue-length cap
+	// MaxBoundSessions (>0) moves accounts already holding this many bound
+	// sessions behind the others when a new session is placed; when every
+	// candidate is full the original order is kept, so it never refuses.
+	MaxBoundSessions int
+	// Deprioritized accounts go behind the others for a new session. The map
+	// is shared and read-only.
+	Deprioritized map[string]bool
 }
 
 type Decision struct {
@@ -317,7 +327,7 @@ func (p *Pool) classLocked(cfg *config.Config, model string, now time.Time) stri
 	class := "unknown"
 	inCatalog := false
 	for _, a := range cfg.Accounts {
-		if config.IsOpenCode(a.Provider) || a.Provider == config.ProviderTokenHarbor || a.Provider == config.ProviderMistral || config.NativeGateway(a.Provider) {
+		if config.IsOpenCode(a.Provider) || a.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(a.Provider) || config.NativeGateway(a.Provider) {
 			continue
 		} // Independent catalogs must not teach OpenDesign funding classes
 		snap := p.quota(a.ID)
@@ -376,7 +386,7 @@ func (p *Pool) Succeeded(cfg *config.Config, id, model string) {
 	if st == nil || len(st.Strikes) == 0 {
 		return
 	}
-	if a, ok := cfg.Account(id); ok && (config.IsOpenCode(a.Provider) || a.Provider == config.ProviderMistral || config.NativeGateway(a.Provider)) {
+	if a, ok := cfg.Account(id); ok && (config.IsOpenCode(a.Provider) || config.IsMistralFamily(a.Provider) || config.NativeGateway(a.Provider)) {
 		delete(st.Strikes, "account")
 	}
 	delete(st.Strikes, "plan")
@@ -474,7 +484,7 @@ func (p *Pool) unavailableLocked(cfg *config.Config, a config.Account, model str
 	if a.Provider == config.ProviderALTAPI && snap.ALTAPILowBalance(cfg, a, now) {
 		return "low-balance"
 	}
-	if (a.Provider == config.ProviderMistral || config.NativeChatOnly(a.Provider)) && snap != nil && snap.CatalogSource != quota.ResponseBindingSource(cfg, a) {
+	if (config.IsMistralFamily(a.Provider) || config.NativeChatOnly(a.Provider)) && snap != nil && snap.CatalogSource != quota.ResponseBindingSource(cfg, a) {
 		snap = nil // a changed key/base/proxy cannot reuse old permissions
 	}
 	if a.Provider == config.ProviderX50 {
@@ -510,7 +520,7 @@ func (p *Pool) unavailableLocked(cfg *config.Config, a config.Account, model str
 	if !cfg.Routing.IgnoreCatalog && snap.NotEntitled(model, now) {
 		return "not-entitled" // not on this account's plan
 	}
-	if a.Provider == config.ProviderMistral {
+	if config.IsMistralFamily(a.Provider) {
 		return "" // Mistral budget ranks candidates; never apply OpenDesign funding or change PAYG
 	}
 	if a.Provider == config.ProviderOllama {
@@ -699,6 +709,9 @@ func (p *Pool) trimBindingsLocked() {
 	for p.mistralCapacity > 0 && p.mistralLRU.Len() > p.mistralCapacity {
 		p.deleteBindingLocked(p.mistralLRU.Back().Value.(*binding).key)
 	}
+	for p.vipCapacity > 0 && p.vipLRU.Len() > p.vipCapacity {
+		p.deleteBindingLocked(p.vipLRU.Back().Value.(*binding).key)
+	}
 	for p.sharedLRU.Len() > maxBindings {
 		// Evict through the common remover so persisted response-chain removal
 		// marks metadata dirty as well; it must not reappear after a restart.
@@ -718,8 +731,8 @@ func (p *Pool) putProvisionalLocked(cfg *config.Config, req Request, accountID s
 	p.gen++
 	b := &binding{key: req.Affinity, accountID: accountID, explicit: req.Explicit,
 		expiresAt: now.Add(ttl(cfg, req.Explicit)), generation: p.gen, owner: req.RequestID}
-	if a, ok := cfg.Account(accountID); ok && a.Provider == config.ProviderMistral {
-		b.mistralPool = true
+	if a, ok := cfg.Account(accountID); ok && config.IsMistralFamily(a.Provider) {
+		b.mistralPool, b.vipPool = true, a.Provider == config.ProviderMistralVIP
 		b.source = mistralBindingSource(cfg, a, req.ClientKeyID)
 		b.mistral, b.clientKeyID = b.source != "", req.ClientKeyID
 	}
@@ -765,7 +778,7 @@ func (p *Pool) seatLocked(cfg *config.Config, a config.Account, model string, no
 	if a.Provider == config.ProviderFactory {
 		return s
 	}
-	if a.Provider == config.ProviderMistral {
+	if config.IsMistralFamily(a.Provider) {
 		// Which window pays depends on the key and on the pool's plan-key mode.
 		// Without the marker a CHAT key's traffic still bills api_budget; with
 		// it, the same key bills vibe_budget (measured 2026-11-28). Ranking the
@@ -773,7 +786,7 @@ func (p *Pool) seatLocked(cfg *config.Config, a config.Account, model string, no
 		// that is actually spent, so both this and the overview ask
 		// UsableBudget rather than reading api_budget directly.
 		if snap != nil && snap.CatalogSource == quota.ResponseBindingSource(cfg, a) && snap.FreshMistral(now, stale) {
-			if b := snap.Mistral.UsableBudget(cfg.Mistral.PlanKeyForVibe()); b != nil {
+			if b := snap.Mistral.UsableBudget(cfg.MistralFor(a.Provider).PlanKeyForVibe()); b != nil {
 				s.Known, s.Used = true, min(100, b.UsedPercent)
 				s.Soon = []time.Time{b.ResetsAt}
 				s.Pace = max(0, 100-s.Used) / max(b.ResetsAt.Sub(now).Hours(), 1)
@@ -1020,6 +1033,9 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 	order := routes.Order(cfg.Routing.Strategy, req.Group, seats, routes.Params{
 		LowShare: cfg.Routing.LowShare, SpentShare: cfg.Routing.SpentShare, Cursor: p.cursor,
 	})
+	if sticky && !overflow && (req.MaxBoundSessions > 0 || len(req.Deprioritized) > 0) {
+		p.demoteLocked(cands, order, req)
+	}
 	preferred := ""
 	if req.CacheAffinity != "" {
 		if b := p.getBindingLocked(req.CacheAffinity, now); b != nil && b.cache {

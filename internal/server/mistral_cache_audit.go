@@ -127,7 +127,7 @@ func newMistralCacheAudit(cfg *config.Config, keyID string, now time.Time) (*mis
 	}
 	valid := false
 	for _, k := range cfg.ClientKeys {
-		if k.ID == keyID && k.Enabled && keyPool(cfg, k) == config.ProviderMistral {
+		if k.ID == keyID && k.Enabled && config.IsMistralFamily(keyPool(cfg, k)) {
 			valid = true
 		}
 	}
@@ -343,7 +343,7 @@ func (a *mistralCacheAudit) expire(now time.Time) {
 }
 
 func (a *mistralCacheAudit) begin(rec *requestLog, ident Identity, client, prepared []byte, now time.Time) *mistralAuditRequest {
-	if a == nil || rec.Provider != config.ProviderMistral || rec.ClientKeyID != a.keyID || rec.Path != "/v1/chat/completions" && rec.Path != "/v1/responses" {
+	if a == nil || !config.IsMistralFamily(rec.Provider) || rec.ClientKeyID != a.keyID || rec.Path != "/v1/chat/completions" && rec.Path != "/v1/responses" {
 		return nil
 	}
 	a.mu.Lock()

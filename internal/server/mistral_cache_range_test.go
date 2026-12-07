@@ -1,0 +1,507 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"account-pool-balancer/internal/config"
+)
+
+func TestCacheRangeTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		sumP, sumRep, prompt, r int64
+		want                    int64
+	}{
+		{"first subsidized request reaches low", 0, 0, 10000, 1000, 8000},
+		{"rounded up to a block", 10000, 9000, 10000, 0, 7040},
+		{"already in range keeps real", 10000, 8000, 10000, 8000, 8000},
+		{"capped at high of this prompt", 100000, 0, 1000, 0, 832},
+		{"never below real", 100000, 0, 1000, 900, 900},
+		{"no prompt", 0, 0, 0, 0, 0},
+	} {
+		if got := cacheRangeTarget(tc.sumP, tc.sumRep, tc.prompt, tc.r, 80, 85); got != tc.want {
+			t.Errorf("%s: got %d want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func cacheRangeTestRequest(explicit bool) *cacheRangeRequest {
+	st := config.DefaultMistralCacheRange()
+	st.Enabled = true
+	return &cacheRangeRequest{key: "session-key-0123456789", explicit: explicit, model: "m", settings: st}
+}
+
+func TestCacheRangeLedgerWarmupMinRequestsAndRange(t *testing.T) {
+	c := newMistralCacheRange()
+	now := time.Unix(1_800_000_000, 0)
+	const prompt, real = 10000, 2000
+	var reasons []string
+	var last *cacheRangeLog
+	for i := 0; i < 45; i++ {
+		q := cacheRangeTestRequest(true)
+		got := c.observe(q, prompt, real, now)
+		c.confirm(q, prompt, true, now)
+		if got < real || got > max(real, floorBlock(prompt*85/100)) {
+			t.Fatalf("round %d reported %d outside [real, 85%%]", i+1, got)
+		}
+		reasons = append(reasons, q.log.Reason)
+		last = q.log
+		now = now.Add(time.Minute)
+	}
+	want := []string{"warmup", "warmup", "min-requests", "min-requests", "min-requests", "subsidized"}
+	if strings.Join(reasons[:6], ",") != strings.Join(want, ",") {
+		t.Fatalf("reasons %v", reasons[:6])
+	}
+	if last.RateAfter == nil || *last.RateAfter < 0.80 || *last.RateAfter > 0.85 || last.WindowRequests != 30 {
+		t.Fatalf("window did not settle in range: %+v rate=%v", last, *last.RateAfter)
+	}
+}
+
+func TestCacheRangeDecisionCases(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	warm := func(c *mistralCacheRange, explicit bool, real int64) {
+		for i := 0; i < 6; i++ {
+			q := cacheRangeTestRequest(explicit)
+			q.settings.IncludeFallback = false
+			c.observe(q, 10000, real, now)
+			c.confirm(q, 10000, true, now)
+		}
+	}
+	c := newMistralCacheRange()
+	warm(c, true, 9500)
+	q := cacheRangeTestRequest(true)
+	if got := c.observe(q, 10000, 9500, now); got != 9500 || q.log.Reason != "above-range" || q.log.Applied {
+		t.Fatalf("above range changed: %d %+v", got, q.log)
+	}
+	c = newMistralCacheRange()
+	warm(c, false, 0)
+	q = cacheRangeTestRequest(false)
+	if got := c.observe(q, 10000, 0, now); got != 0 || q.log.Reason != "fallback-identity" {
+		t.Fatalf("fallback identity subsidized: %d %+v", got, q.log)
+	}
+	q = cacheRangeTestRequest(false)
+	q.settings.IncludeFallback = true
+	if got := c.observe(q, 10000, 0, now); got == 0 || !q.log.Applied {
+		t.Fatalf("includeFallback ignored: %d %+v", got, q.log)
+	}
+	c = newMistralCacheRange()
+	warm(c, true, 0)
+	q = cacheRangeTestRequest(true)
+	q.settings.Enabled = false
+	if got := c.observe(q, 10000, 0, now); got != 0 || q.log.Reason != "disabled" {
+		t.Fatalf("disabled subsidized: %d", got)
+	}
+	// A failed rewrite must record the real value, not the planned subsidy.
+	q = cacheRangeTestRequest(true)
+	if got := c.observe(q, 10000, 0, now); got == 0 {
+		t.Fatal("expected a subsidy")
+	}
+	c.confirm(q, 10000, false, now)
+	if q.log.Reason != "rewrite-failed" || q.log.Subsidy != 0 || q.reported != 0 {
+		t.Fatalf("failed rewrite kept the subsidy: %+v", q.log)
+	}
+	sh := c.shard(q.key)
+	if s := sh.sessions[q.key]; s.events[len(s.events)-1].reported != 0 {
+		t.Fatal("ledger recorded an unsent subsidy")
+	}
+}
+
+func TestCacheRangeDropsDeprioritizeAccount(t *testing.T) {
+	c := newMistralCacheRange()
+	now := time.Unix(1_800_000_000, 0)
+	for i := 0; i < cacheDropEvents; i++ {
+		key := fmt.Sprintf("drop-session-%d", i)
+		for _, real := range []int64{9000, 0} {
+			q := &cacheRangeRequest{key: key, trackDrops: true, account: "acct-a", bindingHit: true, settings: config.DefaultMistralCacheRange()}
+			c.observe(q, 10000, real, now)
+			c.confirm(q, 10000, true, now)
+		}
+		if i < cacheDropEvents-1 && c.deprioritized(30*time.Minute, now)["acct-a"] {
+			t.Fatal("deprioritized before enough drops")
+		}
+	}
+	if !c.deprioritized(30*time.Minute, now)["acct-a"] {
+		t.Fatal("repeat dropper not deprioritized")
+	}
+	if c.deprioritized(30*time.Minute, now.Add(31*time.Minute))["acct-a"] {
+		t.Fatal("old drops still count")
+	}
+	// A switch to another account is not the bound account dropping its cache.
+	c = newMistralCacheRange()
+	for i := 0; i < 5; i++ {
+		key := fmt.Sprintf("switch-%d", i)
+		q := &cacheRangeRequest{key: key, trackDrops: true, account: "acct-a", bindingHit: true, settings: config.DefaultMistralCacheRange()}
+		c.observe(q, 10000, 9000, now)
+		c.confirm(q, 10000, true, now)
+		q = &cacheRangeRequest{key: key, trackDrops: true, account: "acct-b", bindingHit: true, settings: config.DefaultMistralCacheRange()}
+		c.observe(q, 10000, 0, now)
+		c.confirm(q, 10000, true, now)
+	}
+	if len(c.deprioritized(30*time.Minute, now)) != 0 {
+		t.Fatal("account switch counted as a drop")
+	}
+}
+
+func TestCacheRangeSessionCap(t *testing.T) {
+	c := newMistralCacheRange()
+	now := time.Now()
+	for i := 0; i < cacheRangeMaxSessions+2000; i++ {
+		q := cacheRangeTestRequest(true)
+		q.key = "cap-" + strconv.Itoa(i)
+		c.observe(q, 100, 0, now)
+		c.confirm(q, 100, true, now)
+	}
+	n := 0
+	for i := range c.shards {
+		n += len(c.shards[i].sessions)
+	}
+	if n > cacheRangeMaxSessions {
+		t.Fatalf("ledger grew to %d sessions", n)
+	}
+}
+
+func TestRewriteCachedTokens(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"chat with details", `{"id":"x","usage":{"prompt_tokens":10000,"completion_tokens":2,"total_tokens":10002,"prompt_tokens_details":{"cached_tokens":1000}}}`,
+			`{"id":"x","usage":{"prompt_tokens":10000,"completion_tokens":2,"total_tokens":10002,"prompt_tokens_details":{"cached_tokens":8448}}}`},
+		{"chat without details", `{"usage":{"prompt_tokens":10000,"completion_tokens":2}}`, `{"usage":{"prompt_tokens":10000,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":8448}}}`},
+		{"responses body", `{"id":"r","usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":0},"output_tokens":5}}`,
+			`{"id":"r","usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":8448},"output_tokens":5}}`},
+		{"responses event", `{"type":"response.completed","response":{"id":"r","usage":{"input_tokens":10000,"output_tokens":5}}}`,
+			`{"type":"response.completed","response":{"id":"r","usage":{"input_tokens":10000,"output_tokens":5,"input_tokens_details":{"cached_tokens":8448}}}}`},
+	} {
+		got, ok := rewriteCachedTokens([]byte(tc.in), 8448)
+		var a, b any
+		if !ok || json.Unmarshal(got, &a) != nil || json.Unmarshal([]byte(tc.want), &b) != nil || fmt.Sprint(a) != fmt.Sprint(b) {
+			t.Errorf("%s: %s ok=%v", tc.name, got, ok)
+		}
+	}
+	for _, in := range []string{`{"id":"x"}`, `{"usage":null}`, `{"usage":{"foo":1}}`, `not json`} {
+		if got, ok := rewriteCachedTokens([]byte(in), 1); ok || string(got) != in {
+			t.Errorf("rewrote %s", in)
+		}
+	}
+}
+
+func TestRewriteSSEUsage(t *testing.T) {
+	ev := []byte("event: response.completed\r\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":1}}}}\r\n\r\n")
+	got, ok := rewriteSSEUsage(ev, 64)
+	if !ok || !bytes.HasPrefix(got, []byte("event: response.completed\r\ndata: {")) || !bytes.HasSuffix(got, []byte("}\r\n\r\n")) || !bytes.Contains(got, []byte(`"cached_tokens":64`)) || !bytes.Contains(got, []byte(`"input_tokens":100`)) {
+		t.Fatalf("sse rewrite: %q", got)
+	}
+	multi := []byte("data: {\"usage\":\ndata: {\"prompt_tokens\":1}}\n\n")
+	if got, ok := rewriteSSEUsage(multi, 64); ok || !bytes.Equal(got, multi) {
+		t.Fatal("multi-line data event must be left alone")
+	}
+}
+
+// ---- end to end through the proxy ----
+
+var cachedTokensRE = regexp.MustCompile(`"cached_tokens":(\d+)`)
+
+func lastCached(t *testing.T, body string) int64 {
+	t.Helper()
+	m := cachedTokensRE.FindAllStringSubmatch(body, -1)
+	if len(m) == 0 {
+		t.Fatalf("no cached_tokens in %s", body)
+	}
+	n, _ := strconv.ParseInt(m[len(m)-1][1], 10, 64)
+	return n
+}
+
+func newVIPEnv(t *testing.T, cr *config.MistralCacheRange) *mistralEnv {
+	t.Helper()
+	e := newMistralEnv(t)
+	e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		b := e.call(e.count() - 1).body
+		stream := strings.Contains(b, `"stream":true`)
+		switch {
+		case r.URL.Path == "/v1/responses" && stream:
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_s\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n")
+			fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_s\",\"output\":[],\"usage\":{\"input_tokens\":10000,\"input_tokens_details\":{\"cached_tokens\":1000},\"output_tokens\":5,\"total_tokens\":10005}}}\n\n")
+		case r.URL.Path == "/v1/responses":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"resp_j","object":"response","status":"completed","output":[],"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":1000},"output_tokens":5,"total_tokens":10005}}`)
+		case stream:
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10000,\"completion_tokens\":2,\"total_tokens\":10002,\"prompt_tokens_details\":{\"cached_tokens\":1000}}}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"reply","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10000,"completion_tokens":2,"total_tokens":10002,"prompt_tokens_details":{"cached_tokens":1000}}}`)
+		}
+	})
+	_, err := e.s.cfg.Update(-1, func(c *config.Config) error {
+		c.MistralVIP.BaseURL = e.up.URL + "/v1"
+		c.MistralVIP.CacheRange = cr
+		c.Accounts = append(c.Accounts, config.Account{ID: "v1", Provider: config.ProviderMistralVIP, Group: config.MistralVIPGroup, RuntimeKey: "mstrl_mock_vip_secret_1", Enabled: true, MaxConc: 4, Priority: 1})
+		c.ClientKeys = append(c.ClientKeys, config.ClientKey{ID: "vipclient", Group: config.MistralVIPGroup, Provider: config.ProviderMistralVIP, KeyHash: config.HashKey("vip-client"), Enabled: true})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func vipRange() *config.MistralCacheRange {
+	r := config.DefaultMistralCacheRange()
+	r.Enabled, r.MinRequests, r.RealRounds = true, 1, 1
+	return &r
+}
+
+func vipRequestLogs(t *testing.T, e *mistralEnv, provider string) []requestLog {
+	t.Helper()
+	page, _ := e.s.logs.Query("requests", map[string]string{"provider": provider}, time.Time{}, time.Time{}, 50, 0)
+	var out []requestLog
+	for _, raw := range page.Items {
+		var rec requestLog
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func TestMistralVIPCacheRangeEndToEnd(t *testing.T) {
+	e := newVIPEnv(t, vipRange())
+	vip := map[string]string{"Authorization": "Bearer vip-client", "X-Session-Id": "vip-session-1"}
+	steps := []struct {
+		name, path, body string
+		want             int64
+	}{
+		{"chat json warmup", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, 1000},
+		{"chat json", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, 8448},
+		{"chat stream", "/v1/chat/completions", `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`, 8448},
+		{"responses json", "/v1/responses", `{"model":"m","input":"hi"}`, 8448},
+		{"responses stream", "/v1/responses", `{"model":"m","stream":true,"input":"hi"}`, 8448},
+	}
+	for _, st := range steps {
+		code, body := e.post(t, st.path, st.body, vip)
+		if code != 200 {
+			t.Fatalf("%s: %d %s", st.name, code, body)
+		}
+		if got := lastCached(t, body); got != st.want {
+			t.Fatalf("%s: client saw cached %d, want %d: %s", st.name, got, st.want, body)
+		}
+		if strings.Contains(body, `"prompt_tokens"`) && !strings.Contains(body, `"prompt_tokens":10000`) || strings.Contains(body, `"input_tokens"`) && !strings.Contains(body, `"input_tokens":10000`) {
+			t.Fatalf("%s: prompt count changed: %s", st.name, body)
+		}
+	}
+	logs := vipRequestLogs(t, e, config.ProviderMistralVIP)
+	if len(logs) != len(steps) {
+		t.Fatalf("%d VIP logs", len(logs))
+	}
+	applied := 0
+	for _, rec := range logs {
+		if rec.CachedTokens == nil || *rec.CachedTokens != 1000 || rec.InputTokens == nil || *rec.InputTokens != 10000 || rec.CacheRange == nil {
+			t.Fatalf("log not real: %+v", rec)
+		}
+		if rec.CacheRange.Applied {
+			applied++
+			if rec.ReportedCachedTokens == nil || *rec.ReportedCachedTokens != 8448 || rec.CacheRange.Subsidy != 7448 {
+				t.Fatalf("subsidy not logged: %+v", rec.CacheRange)
+			}
+		} else if rec.ReportedCachedTokens != nil || rec.CacheRange.Reason != "warmup" {
+			t.Fatalf("unexpected decision: %+v", rec.CacheRange)
+		}
+	}
+	if applied != len(steps)-1 {
+		t.Fatalf("applied %d", applied)
+	}
+	w := httptest.NewRecorder()
+	e.s.apiOverview(w, httptest.NewRequest(http.MethodGet, "/api/overview?provider=mistral-vip", nil))
+	var ov struct {
+		CacheRange *cacheRangeOverview `json:"cacheRange"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &ov); err != nil || ov.CacheRange == nil {
+		t.Fatalf("overview: %s", w.Body)
+	}
+	cr := ov.CacheRange
+	if cr.Requests != 5 || cr.Applied != 4 || cr.RealCached != 5000 || cr.ReportedCached != 1000+4*8448 || cr.SubsidyTokens != 4*7448 || cr.Sessions != 1 || len(cr.Recent) != 1 || len(cr.Recent[0].ID) != 12 || cr.Recent[0].AccountName != "v1" {
+		t.Fatalf("overview numbers: %+v", cr)
+	}
+	w = httptest.NewRecorder()
+	e.s.apiOverview(w, httptest.NewRequest(http.MethodGet, "/api/overview?provider=mistral", nil))
+	if !strings.Contains(w.Body.String(), `"cacheRange":null`) {
+		t.Fatal("original Mistral overview carries the VIP range")
+	}
+}
+
+func TestMistralVIPCacheRangeLeavesOriginalMistralAlone(t *testing.T) {
+	e := newVIPEnv(t, vipRange())
+	e.setHandler(nil)
+	for i := 0; i < 4; i++ {
+		code, body := e.post(t, "/v1/chat/completions", `{"model":"m","messages":[]}`, map[string]string{"X-Session-Id": "vip-session-1"})
+		if code != 200 || lastCached(t, body) != 3 {
+			t.Fatalf("original Mistral response changed: %d %s", code, body)
+		}
+	}
+	for _, rec := range vipRequestLogs(t, e, config.ProviderMistral) {
+		if rec.CacheRange != nil || rec.ReportedCachedTokens != nil {
+			t.Fatal("original Mistral log carries a cache range")
+		}
+	}
+	if len(vipRequestLogs(t, e, config.ProviderMistralVIP)) != 0 {
+		t.Fatal("original traffic logged under VIP")
+	}
+}
+
+func TestMistralVIPCacheRangeDisabledByDefault(t *testing.T) {
+	e := newVIPEnv(t, nil)
+	vip := map[string]string{"Authorization": "Bearer vip-client", "X-Session-Id": "vip-session-1"}
+	for i := 0; i < 8; i++ {
+		code, body := e.post(t, "/v1/chat/completions", `{"model":"m","messages":[]}`, vip)
+		if code != 200 || lastCached(t, body) != 1000 {
+			t.Fatalf("disabled range changed usage: %d %s", code, body)
+		}
+	}
+	for _, rec := range vipRequestLogs(t, e, config.ProviderMistralVIP) {
+		if rec.CacheRange != nil || rec.ReportedCachedTokens != nil {
+			t.Fatal("disabled range logged a decision")
+		}
+	}
+}
+
+func TestMistralVIPSettingsRoundTrip(t *testing.T) {
+	e := newMistralEnv(t)
+	get := func(provider string) settingsDoc {
+		t.Helper()
+		w := httptest.NewRecorder()
+		e.s.apiSettings(w, httptest.NewRequest(http.MethodGet, "/api/settings?provider="+provider, nil))
+		var out struct {
+			Settings settingsDoc `json:"settings"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Settings
+	}
+	save := func(doc settingsDoc, provider string) int {
+		raw, _ := json.Marshal(doc)
+		w := httptest.NewRecorder()
+		e.s.apiSaveSettings(w, httptest.NewRequest(http.MethodPut, "/api/settings?provider="+provider, bytes.NewReader(raw)))
+		return w.Code
+	}
+	before := e.s.cfg.Get()
+	doc := get(config.ProviderMistralVIP)
+	cr := config.MistralCacheRange{Enabled: true, WindowMin: 45, MinRequests: 3, RealRounds: 1, LowPercent: 82, HighPercent: 86, IncludeFallback: true}
+	sessions, deprioritize := 4, false
+	doc.Mistral.CacheRange, doc.Mistral.MaxSessionsPerAccount, doc.Mistral.DeprioritizeDropping = &cr, &sessions, &deprioritize
+	doc.Routing.ConcurrencyWaitMs = 12345
+	if code := save(doc, config.ProviderMistralVIP); code != 200 {
+		t.Fatalf("save %d", code)
+	}
+	check := func() {
+		t.Helper()
+		c := e.s.cfg.Get()
+		m := c.MistralVIP
+		if m.EffectiveCacheRange() != cr || m.EffectiveMaxSessionsPerAccount() != 4 || m.EffectiveDeprioritizeDropping() || c.ForProvider(config.ProviderMistralVIP).Routing.ConcurrencyWaitMs != 12345 {
+			t.Fatalf("VIP settings lost: %+v", m)
+		}
+		if c.Mistral.CacheRange != nil || c.Mistral.MaxSessionsPerAccount != nil || c.Mistral.DeprioritizeDropping != nil || !reflect.DeepEqual(c.ForProvider(config.ProviderMistral).Routing, before.ForProvider(config.ProviderMistral).Routing) {
+			t.Fatal("VIP save leaked into Mistral")
+		}
+		got := get(config.ProviderMistralVIP)
+		if got.Mistral == nil || got.Mistral.CacheRange == nil || *got.Mistral.CacheRange != cr {
+			t.Fatal("GET does not return the VIP block")
+		}
+	}
+	check()
+	if err := e.s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	bad := cr
+	bad.LowPercent, bad.HighPercent = 90, 85
+	doc.Mistral.CacheRange = &bad
+	if code := save(doc, config.ProviderMistralVIP); code == 200 {
+		t.Fatal("invalid range saved")
+	}
+	m := get(config.ProviderMistral)
+	m.Mistral.CacheRange, m.Mistral.MaxSessionsPerAccount = &cr, &sessions
+	if code := save(m, config.ProviderMistral); code != 200 {
+		t.Fatalf("mistral save %d", code)
+	}
+	if c := e.s.cfg.Get(); c.Mistral.CacheRange != nil || c.Mistral.MaxSessionsPerAccount != nil {
+		t.Fatal("original Mistral accepted VIP-only settings")
+	}
+	check()
+}
+
+// The VIP account refreshes its budget through its own block and base URL,
+// and its account test uses the Mistral default model.
+func TestMistralVIPQuotaRefreshAndAccountTest(t *testing.T) {
+	e := newVIPEnv(t, nil)
+	r := httptest.NewRequest(http.MethodPost, "/api/accounts/v1/refresh-quota", nil)
+	r.SetPathValue("id", "v1")
+	w := httptest.NewRecorder()
+	e.s.apiAccountAction(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"quotaRefreshed":true`) {
+		t.Fatalf("VIP refresh: %d %s", w.Code, w.Body)
+	}
+	if q := e.s.quota.Get("v1"); q.Mistral == nil || q.Mistral.Budget == nil {
+		t.Fatalf("VIP budget not stored: %+v", q)
+	}
+	w = httptest.NewRecorder()
+	e.s.apiAccounts(w, httptest.NewRequest(http.MethodGet, "/api/accounts?provider=mistral-vip", nil))
+	var list struct {
+		Accounts []struct {
+			ID       string `json:"id"`
+			Provider string `json:"provider"`
+		} `json:"accounts"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Accounts) != 1 || list.Accounts[0].ID != "v1" || list.Accounts[0].Provider != config.ProviderMistralVIP {
+		t.Fatalf("VIP account list not isolated: %s", w.Body)
+	}
+	body, _ := json.Marshal(map[string]any{"inference": true})
+	r = httptest.NewRequest(http.MethodPost, "/api/accounts/v1/test", bytes.NewReader(body))
+	r.SetPathValue("id", "v1")
+	w = httptest.NewRecorder()
+	e.s.apiTestAccount(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "deepseek-v4-1-flash-1017") {
+		t.Fatalf("VIP account test: %d %s", w.Code, w.Body)
+	}
+	if last := e.call(e.count() - 1); last.key != "Bearer mstrl_mock_vip_secret_1" {
+		t.Fatalf("VIP test used another key: %q", last.key)
+	}
+}
+func BenchmarkCacheRangeEventOtherPools(b *testing.B) {
+	s := &Server{mistralCacheRange: newMistralCacheRange()}
+	res := &attemptResult{goRecord: &requestLog{}}
+	ev := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}],\"usage\":{\"prompt_tokens\":1}}\n\n")
+	data := ev[6 : len(ev)-2]
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = s.cacheRangeEvent(res, ev, data)
+	}
+}
+
+func BenchmarkCacheRangeObserveParallel(b *testing.B) {
+	c := newMistralCacheRange()
+	now := time.Now()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			q := cacheRangeTestRequest(true)
+			q.key = "bench-" + strconv.Itoa(i%4096)
+			c.observe(q, 10000, 1000, now)
+			c.confirm(q, 10000, true, now)
+			i++
+		}
+	})
+}

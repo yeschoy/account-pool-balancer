@@ -76,6 +76,7 @@
       <button class="pool-tab" data-pool="ollama" role="tab">Ollama 号池</button>
       <button class="pool-tab" data-pool="modal" role="tab">Modal 号池</button>
       <button class="pool-tab" data-pool="mistral" role="tab">Mistral 号池</button>
+      <button class="pool-tab" data-pool="mistral-vip" role="tab">Mistral VIP</button>
       <button class="pool-tab" data-pool="tokenharbor" role="tab">Token Harbor 号池</button>
       <button class="pool-tab" data-pool="modelstudio" role="tab">百炼 Model Studio</button>
       <button class="pool-tab" data-pool="factory" role="tab">Factory AI</button>
@@ -97,7 +98,13 @@
       <div id="ov-cards" class="cards"></div>
       <div class="panel"><h2>各模型 24 小时概况</h2>
         <div class="table-wrap"><table class="table" id="ov-models"><thead><tr><th>模型</th><th>请求</th><th>成功率</th><th>输入</th><th>输出</th><th>缓存命中率</th><th>首字 p50 / p95</th><th>费用</th></tr></thead><tbody></tbody></table></div></div>
-      <div class="panel hidden" id="ov-factory-accounts-panel">
+      <div class="panel hidden" id="ov-cache-range-panel">
+<div class="head-row"><h2>VIP 会话缓存率</h2><span class="muted small" id="ov-cache-range-sub"></span></div>
+<div class="table-wrap"><table class="table" id="ov-cache-range"><thead><tr><th>会话</th><th>模型 / 账号</th><th>窗口请求 / 总轮次</th><th>真实缓存率</th><th>客户端缓存率</th><th>补贴 Token</th><th>最近</th></tr></thead><tbody></tbody></table></div>
+<p class="muted small" id="ov-cache-range-drops"></p>
+<p class="muted small">客户端缓存率只改响应最终 usage 里的 cached_tokens（不低于真实值、不超过本次提示的上限比例）；提示/输出/总 Token、日志、统计、额度与费用均为上游真实值。重启后窗口从零开始。</p>
+</div>
+<div class="panel hidden" id="ov-factory-accounts-panel">
         <div class="head-row"><h2>各账号使用额度统计</h2><span class="muted small" id="ov-factory-accounts-sub">按官方单价 × 记录到的 token 估算（非上游账单）</span></div>
         <div class="table-wrap"><table class="table" id="ov-factory-accounts"><thead><tr><th>账号</th><th>24h 估算 / 请求</th><th>累计请求</th><th>累计输入</th><th>累计输出</th><th>累计缓存</th><th>累计估算额度</th><th>占比</th><th>最近使用</th></tr></thead><tbody></tbody></table></div>
       </div>
@@ -1341,7 +1348,7 @@
         </div>
       </div>
       <div class="panel hidden" id="mistral-settings">
-        <h2>Mistral 独立设置</h2>
+        <h2 id="mistral-settings-title">Mistral 独立设置</h2>
         <p class="muted small">本池独立保存下方选号/粘性/健康/超时、额度轮询、错误规则和重试规则。两张表都显示工作区的 api_budget 与 vibe_budget；号池流量按 Mistral 规定只扣 api_budget（CHAT/API Key 相同），因此只有 api_budget 参与余量排序、pace 和概览合计，vibe_budget 仅展示并注明「仅限 Mistral 官方产品，号池调用不扣此项」。未知/过期不伪造零，同组织同一预算共享，不能逐 Key 累加。402/2303 默认冷却到 api_budget 重置时间后自动恢复。钱包余额未知，不使用 OpenDesign 钱包参数，也不代改官网 PAYG。原生 Chat / Responses / FIM / Embeddings；Responses 无状态，不支持 previous_response_id 或 store=true。</p>
         <div class="form"><label for="mistral-base">API Base（含 /v1）</label><input id="mistral-base" placeholder="https://api.mistral.ai/v1">
           <label for="mistral-sync">目录刷新间隔（秒）</label><input id="mistral-sync" type="number" min="0" max="86400"><span></span><span class="hint">默认600秒；0关闭目录周期更新，首次与手动刷新仍读取目录；启用时60–86400秒。下方额度轮询参数仅保存到Mistral，关闭不影响手动刷新；首次保存前继承共享额度设置。</span>
@@ -1351,6 +1358,24 @@
           <label for="mistral-chat-metadata">Chat 计划键元数据</label><select id="mistral-chat-metadata"><option value="off">关闭（原样透传）</option><option value="chat-key">仅 CHAT（Vibe）Key 注入</option><option value="all-keys">所有 Key 都注入</option></select><span></span><span class="hint">Mistral 按请求体 <code>metadata.call_source</code> 决定一笔调用记到 api_budget（$15，第三方网关默认）还是 Vibe 订阅额度。开启后仅对「根上完全没有 metadata 字段」的 Chat 请求追加 <code>{"call_source": …}</code>，调用方自己带的 metadata（含 null）一个字节都不改；Responses、计数、FIM、Embeddings 与非 Mistral 池不受影响。「仅 CHAT（Vibe）Key」按工作区读取到的 Key 类型决定，未读过的 Key 视为未知、不注入。这不是额度提升：订阅额度是否被上游认可、是否扣减以 <code>/v1/billing/budget</code> 与真实响应为准。</span>
           <label for="mistral-chat-metadata-source">call_source 值</label><input id="mistral-chat-metadata-source" placeholder="vibe_code" autocomplete="off"><span></span><span class="hint">仅接受 <code>vibe_code</code>（留空即此值）。这是 issue #7216 抓到的官方 Vibe CLI 取值；不接受任意值，避免把请求稳定记到错误的那本账。</span>
           <label for="mistral-chat-metadata-client">client_name 值</label><input id="mistral-chat-metadata-client" placeholder="留空则不发送" autocomplete="off"><span></span><span class="hint">可选，仅接受 <code>vibe_programmatic</code>，用于同时模拟官方客户端的 client_name；留空只发 call_source。报告记录单独发 client_name 无效，但两者同时存在与官方一致。</span></div>
+        <div class="hidden" id="mistral-vip-settings">
+          <h3>VIP 会话缓存率区间</h3>
+          <p class="muted small">仅 Mistral VIP 池，默认关闭。按会话（客户端固定传入的 X-Session-Id / prompt_cache_key 等）统计最近窗口内<b>返回给客户端</b>的缓存率；低于下限时，只调高该次响应最终 usage 里的 cached_tokens，使窗口回到区间。报告值不低于真实值、不超过本次提示 × 上限；提示/输出/总 Token 不变；真实缓存率高于上限时如实返回，从不下调。日志、统计、额度与费用仍按真实值，补贴量在概览与请求日志里单独标出。多段 data 的 SSE 事件不改写，按真实值记录。</p>
+          <div class="form">
+            <label for="mvip-cr-enabled">启用区间</label><label class="check"><input type="checkbox" id="mvip-cr-enabled">开启</label>
+            <label for="mvip-cr-window">统计窗口（分钟）</label><input id="mvip-cr-window" type="number" min="1" max="1440" step="1"><span></span><span class="hint">默认30；1–1440。窗口只在内存中，重启后重新累计。</span>
+            <label for="mvip-cr-min">窗口最少请求数</label><input id="mvip-cr-min" type="number" min="0" max="1000" step="1"><span></span><span class="hint">默认5；窗口内已有请求少于此数时如实返回。</span>
+            <label for="mvip-cr-real">前几轮如实</label><input id="mvip-cr-real" type="number" min="0" max="100" step="1"><span></span><span class="hint">默认2；每个会话的前几次请求总是返回真实缓存。</span>
+            <label for="mvip-cr-low">区间下限（%）</label><input id="mvip-cr-low" type="number" min="0.1" max="99.9" step="0.1">
+            <label for="mvip-cr-high">区间上限（%）</label><input id="mvip-cr-high" type="number" min="0.1" max="99.9" step="0.1"><span></span><span class="hint">默认80%–85%；需 0 &lt; 下限 ≤ 上限 &lt; 100。</span>
+            <label for="mvip-cr-fallback">包含推断会话</label><label class="check"><input type="checkbox" id="mvip-cr-fallback">开启</label><span></span><span class="hint">默认只对客户端显式传入的会话标识生效；按消息内容推断的身份可能把不同会话合并，谨慎开启。</span>
+          </div>
+          <h3>VIP 真实缓存改进</h3>
+          <div class="form">
+            <label for="mvip-max-sessions">每账号新会话上限</label><input id="mvip-max-sessions" type="number" min="0" max="100000" step="1"><span></span><span class="hint">0不限。新会话优先分到绑定会话数未达上限的账号，减少同一账号上会话互相挤掉缓存；全部满时仍会分配，不拒绝服务。已绑定会话不受影响。</span>
+            <label for="mvip-deprioritize">降级掉缓存账号</label><label class="check"><input type="checkbox" id="mvip-deprioritize">开启</label><span></span><span class="hint">默认开启。同一账号在窗口内多次（≥3）出现绑定会话缓存从 ≥50% 跌到 &lt;10% 时，新会话暂时把它排在后面；不影响已绑定会话，不禁用账号。</span>
+          </div>
+        </div>
         <h3>Mistral 本地资源保护</h3><p class="muted small">输入、适配后正文、非流式响应与排队SSE事件共用字节预算；实际预算还受Go软内存的1/3约束，不是进程硬内存上限，也不保证上游TPM。其他池原设置保持。采样只影响新正文详情，不关闭请求/错误摘要或删除历史。</p><div class="form" id="form-mistral-performance"></div>
       </div>
       <div class="panel hidden" id="x50-pool-settings">

@@ -14,7 +14,28 @@ const (
 	ProviderMistral  = "mistral"
 	MistralGroup     = ProviderMistral
 	MistralKeyPrefix = "mstrl_"
+	// ProviderMistralVIP is a second, fully separate Mistral pool (its own
+	// accounts, routing, rules, quota and settings) served by the same
+	// adapters. Its keys share the Mistral shape, so it is only selected by an
+	// explicit declaration; the mstrl_ prefix keeps inferring the original pool.
+	ProviderMistralVIP = "mistral-vip"
+	MistralVIPGroup    = ProviderMistralVIP
 )
+
+// IsMistralFamily reports whether provider is served by the Mistral adapters.
+func IsMistralFamily(provider string) bool {
+	return provider == ProviderMistral || provider == ProviderMistralVIP
+}
+
+// MistralFor is the settings block of a Mistral-family pool. Any other
+// provider gets the original pool's block, which is what callers that predate
+// the VIP pool always read.
+func (c *Config) MistralFor(provider string) Mistral {
+	if provider == ProviderMistralVIP {
+		return c.MistralVIP
+	}
+	return c.Mistral
+}
 
 // Mistral uses the existing scheduler. An absent override inherits the same
 // routing and busy-binding policy as OpenDesign, without sharing its rules.
@@ -40,6 +61,76 @@ type Mistral struct {
 	// touched. Values are constrained so a typo cannot silently send an
 	// unknown call_source that Mistral might bill as API traffic.
 	ChatMetadata *MistralChatMetadata `json:"chatMetadata,omitempty"`
+	// CacheRange, MaxSessionsPerAccount and DeprioritizeDropping are read only
+	// for the VIP pool.
+	CacheRange *MistralCacheRange `json:"cacheRange,omitempty"`
+	// MaxSessionsPerAccount caps how many live bound sessions a new session
+	// may join on one account; nil/0 is unlimited. When every account is full
+	// the cap is ignored rather than refusing service.
+	MaxSessionsPerAccount *int `json:"maxSessionsPerAccount,omitempty"`
+	// DeprioritizeDropping moves accounts that recently dropped a warm cache
+	// to the end of a new session's order; nil means on.
+	DeprioritizeDropping *bool `json:"deprioritizeDropping,omitempty"`
+}
+
+// MistralCacheRange keeps the cache rate a session reports to its client
+// within [LowPercent, HighPercent] over a rolling window. Only the reported
+// cached_tokens of the final usage change; the prompt/completion/total
+// numbers, internal statistics, quota and logs stay real, and a reported value
+// is never below the real one.
+type MistralCacheRange struct {
+	Enabled     bool    `json:"enabled"`
+	WindowMin   int     `json:"windowMin"`
+	MinRequests int     `json:"minRequests"`
+	RealRounds  int     `json:"realRounds"`
+	LowPercent  float64 `json:"lowPercent"`
+	HighPercent float64 `json:"highPercent"`
+	// IncludeFallback also covers sessions identified only by the message
+	// fingerprint, not an explicit session id / prompt_cache_key.
+	IncludeFallback bool `json:"includeFallback"`
+}
+
+// DefaultMistralCacheRange is what an unsaved VIP pool uses (disabled).
+func DefaultMistralCacheRange() MistralCacheRange {
+	return MistralCacheRange{WindowMin: 30, MinRequests: 5, RealRounds: 2, LowPercent: 80, HighPercent: 85}
+}
+
+// EffectiveCacheRange is the saved range, or the disabled defaults.
+func (m Mistral) EffectiveCacheRange() MistralCacheRange {
+	if m.CacheRange != nil {
+		return *m.CacheRange
+	}
+	return DefaultMistralCacheRange()
+}
+
+// EffectiveMaxSessionsPerAccount is the bound-session cap; 0 is unlimited.
+func (m Mistral) EffectiveMaxSessionsPerAccount() int {
+	if m.MaxSessionsPerAccount != nil && *m.MaxSessionsPerAccount > 0 {
+		return *m.MaxSessionsPerAccount
+	}
+	return 0
+}
+
+// EffectiveDeprioritizeDropping defaults to on.
+func (m Mistral) EffectiveDeprioritizeDropping() bool {
+	return m.DeprioritizeDropping == nil || *m.DeprioritizeDropping
+}
+
+func cacheRangeError(name string, r *MistralCacheRange) error {
+	if r == nil {
+		return nil
+	}
+	switch {
+	case r.WindowMin < 1 || r.WindowMin > 1440:
+		return fmt.Errorf("%s.cacheRange.windowMin must be 1–1440", name)
+	case r.MinRequests < 0 || r.MinRequests > 1000:
+		return fmt.Errorf("%s.cacheRange.minRequests must be 0–1000", name)
+	case r.RealRounds < 0 || r.RealRounds > 100:
+		return fmt.Errorf("%s.cacheRange.realRounds must be 0–100", name)
+	case !(r.LowPercent > 0 && r.LowPercent <= r.HighPercent && r.HighPercent < 100):
+		return fmt.Errorf("%s.cacheRange needs 0 < lowPercent ≤ highPercent < 100", name)
+	}
+	return nil
 }
 
 // MistralChatMetadata is the plan-key metadata template. CallSource must be
@@ -140,30 +231,48 @@ func (m Mistral) WorkspaceQuotaTTL() time.Duration {
 }
 
 func (c *Config) normalizeMistral() error {
-	m := &c.Mistral
+	if err := normalizeMistralBlock("mistral", &c.Mistral); err != nil {
+		return err
+	}
+	if err := normalizeMistralRules("mistral", &c.MistralErrorRules, &c.MistralRetryRules); err != nil {
+		return err
+	}
+	if err := normalizeMistralBlock("mistralVip", &c.MistralVIP); err != nil {
+		return err
+	}
+	return normalizeMistralRules("mistralVip", &c.MistralVIPErrorRules, &c.MistralVIPRetryRules)
+}
+
+func normalizeMistralBlock(name string, m *Mistral) error {
 	if m.BaseURL == "" {
 		m.BaseURL = DefaultMistral().BaseURL
 	}
 	m.BaseURL = strings.TrimRight(strings.TrimSpace(m.BaseURL), "/")
 	u, err := url.Parse(m.BaseURL)
 	if err != nil || len(m.BaseURL) > 4096 || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || !strings.HasSuffix(u.Path, "/v1") {
-		return fmt.Errorf("mistral.baseUrl: HTTP(S) API base must include /v1, without credentials, query or fragment")
+		return fmt.Errorf("%s.baseUrl: HTTP(S) API base must include /v1, without credentials, query or fragment", name)
 	}
 	if m.Quota != nil {
 		if err := normalizeQuota(m.Quota); err != nil {
-			return fmt.Errorf("mistral: %w", err)
+			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
 	if m.ModelSyncSec != nil && (*m.ModelSyncSec < 0 || *m.ModelSyncSec > 86400 || *m.ModelSyncSec > 0 && *m.ModelSyncSec < 60) {
-		return fmt.Errorf("mistral.modelSyncSec must be 0 or 60–86400")
+		return fmt.Errorf("%s.modelSyncSec must be 0 or 60–86400", name)
 	}
 	if m.BindingCapacity != nil && (*m.BindingCapacity < 0 || *m.BindingCapacity > 1000000) {
-		return fmt.Errorf("mistral.bindingCapacity must be 0 (legacy shared) or 1–1000000")
+		return fmt.Errorf("%s.bindingCapacity must be 0 (legacy shared) or 1–1000000", name)
 	}
 	switch v := m.WorkspaceQuotaTTLSec; {
 	case v == nil || *v == 0:
 	case *v < 0 || *v > 86400:
-		return fmt.Errorf("mistral.workspaceQuotaTtlSec must be 0 (default) or 1–86400")
+		return fmt.Errorf("%s.workspaceQuotaTtlSec must be 0 (default) or 1–86400", name)
+	}
+	if v := m.MaxSessionsPerAccount; v != nil && (*v < 0 || *v > 100000) {
+		return fmt.Errorf("%s.maxSessionsPerAccount must be 0 (unlimited) or 1–100000", name)
+	}
+	if err := cacheRangeError(name, m.CacheRange); err != nil {
+		return err
 	}
 	if c := m.ChatMetadata; c != nil {
 		c.Mode = strings.TrimSpace(c.Mode)
@@ -191,10 +300,14 @@ func (c *Config) normalizeMistral() error {
 			{p.UploadTimeoutSec, 1, 3600, "uploadTimeoutSec"}, {p.WriteTimeoutSec, 1, 600, "writeTimeoutSec"}, {p.DetailSamplePercent, 0, 100, "detailSamplePercent"},
 		} {
 			if v.n < v.lo || v.n > v.hi {
-				return fmt.Errorf("mistral.performance.%s must be %d–%d", v.name, v.lo, v.hi)
+				return fmt.Errorf("%s.performance.%s must be %d–%d", name, v.name, v.lo, v.hi)
 			}
 		}
 	}
+	return nil
+}
+
+func normalizeMistralRules(name string, errorRules *[]rules.ErrorRule, retryRules *[]rules.RetryRule) error {
 	errors, retries := rules.DefaultMistralErrorRules(), rules.DefaultMistralRetryRules()
 	// Five factory error lists have shipped: the original one (no 3800
 	// service rule), the tier/capacity one (3800 first), the one that also
@@ -203,17 +316,17 @@ func (c *Config) normalizeMistral() error {
 	// Only an exact, unmodified older list is
 	// replaced; any administrator edit (notes/order/items/disabled/empty
 	// included) is kept as it is.
-	if c.MistralErrorRules == nil || !reflect.DeepEqual(c.MistralErrorRules, errors) && isShippedMistralErrorList(c.MistralErrorRules) {
-		c.MistralErrorRules = errors
+	if *errorRules == nil || !reflect.DeepEqual(*errorRules, errors) && isShippedMistralErrorList(*errorRules) {
+		*errorRules = errors
 	}
-	if c.MistralRetryRules == nil || isShippedMistralRetryList(c.MistralRetryRules) {
-		c.MistralRetryRules = retries
+	if *retryRules == nil || isShippedMistralRetryList(*retryRules) {
+		*retryRules = retries
 	}
-	if err := rules.ValidateErrorRules(c.MistralErrorRules); err != nil {
-		return fmt.Errorf("mistral: %w", err)
+	if err := rules.ValidateErrorRules(*errorRules); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
 	}
-	if err := rules.ValidateRetryRules(c.MistralRetryRules); err != nil {
-		return fmt.Errorf("mistral: %w", err)
+	if err := rules.ValidateRetryRules(*retryRules); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
 	}
 	return nil
 }
@@ -229,7 +342,7 @@ func (m Mistral) ModelInterval() int {
 // marker. It no longer governs administrator display, which the user explicitly
 // enabled; Mistral Responses remains stateless and has no server-side bindings.
 func WriteOnlyCredentials(provider string) bool {
-	return StrictResponses(provider) || provider == ProviderMistral || provider == ProviderDeploy
+	return StrictResponses(provider) || IsMistralFamily(provider) || provider == ProviderDeploy
 }
 
 // The factory lists that have shipped, written out rather than derived from
