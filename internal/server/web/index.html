@@ -102,7 +102,7 @@
 <div class="head-row"><h2>VIP 会话缓存率</h2><span class="muted small" id="ov-cache-range-sub"></span></div>
 <div class="table-wrap"><table class="table" id="ov-cache-range"><thead><tr><th>会话</th><th>模型 / 账号</th><th>窗口请求 / 总轮次</th><th>真实缓存率</th><th>客户端缓存率</th><th>补贴 Token</th><th>最近</th></tr></thead><tbody></tbody></table></div>
 <p class="muted small" id="ov-cache-range-drops"></p>
-<p class="muted small">客户端缓存率只改响应最终 usage 里的 cached_tokens（不低于真实值、不超过本次提示的上限比例）；提示/输出/总 Token、日志、统计、额度与费用均为上游真实值。重启后窗口从零开始。</p>
+<p class="muted small">客户端缓存率只改响应最终 usage 里的 cached_tokens（补贴时不低于真实值、不超过本次提示的上限比例；开启「高于区间时下压」后，高于上限的会话会被压回上限附近）；提示/输出/总 Token、日志、统计、额度与费用均为上游真实值。重启后窗口从零开始。</p>
 </div>
 <div class="panel hidden" id="ov-factory-accounts-panel">
         <div class="head-row"><h2>各账号使用额度统计</h2><span class="muted small" id="ov-factory-accounts-sub">按官方单价 × 记录到的 token 估算（非上游账单）</span></div>
@@ -1360,7 +1360,7 @@
           <label for="mistral-chat-metadata-client">client_name 值</label><input id="mistral-chat-metadata-client" placeholder="留空则不发送" autocomplete="off"><span></span><span class="hint">可选，仅接受 <code>vibe_programmatic</code>，用于同时模拟官方客户端的 client_name；留空只发 call_source。报告记录单独发 client_name 无效，但两者同时存在与官方一致。</span></div>
         <div class="hidden" id="mistral-vip-settings">
           <h3>VIP 会话缓存率区间</h3>
-          <p class="muted small">仅 Mistral VIP 池，默认关闭。按会话（客户端固定传入的 X-Session-Id / prompt_cache_key 等）统计最近窗口内<b>返回给客户端</b>的缓存率；低于下限时，只调高该次响应最终 usage 里的 cached_tokens，使窗口回到区间。报告值不低于真实值、不超过本次提示 × 上限；提示/输出/总 Token 不变；真实缓存率高于上限时如实返回，从不下调。日志、统计、额度与费用仍按真实值，补贴量在概览与请求日志里单独标出。多段 data 的 SSE 事件不改写，按真实值记录。</p>
+          <p class="muted small">仅 Mistral VIP 池，默认关闭。按会话（客户端固定传入的 X-Session-Id / prompt_cache_key 等）统计最近窗口内<b>返回给客户端</b>的缓存率；低于下限时，只调高该次响应最终 usage 里的 cached_tokens，使窗口回到区间。报告值不低于真实值、不超过本次提示 × 上限；提示/输出/总 Token 不变；真实缓存率高于上限时默认如实返回，只有打开「高于区间时下压」才会往下改。日志、统计、额度与费用仍按真实值，补贴量在概览与请求日志里单独标出。多段 data 的 SSE 事件不改写，按真实值记录。</p>
           <div class="form">
             <label for="mvip-cr-enabled">启用区间</label><label class="check"><input type="checkbox" id="mvip-cr-enabled">开启</label>
             <label for="mvip-cr-window">统计窗口（分钟）</label><input id="mvip-cr-window" type="number" min="1" max="1440" step="1"><span></span><span class="hint">默认30；1–1440。窗口只在内存中，重启后重新累计。</span>
@@ -1369,6 +1369,7 @@
             <label for="mvip-cr-low">区间下限（%）</label><input id="mvip-cr-low" type="number" min="0.1" max="99.9" step="0.1">
             <label for="mvip-cr-high">区间上限（%）</label><input id="mvip-cr-high" type="number" min="0.1" max="99.9" step="0.1"><span></span><span class="hint">默认80%–85%；需 0 &lt; 下限 ≤ 上限 &lt; 100。</span>
             <label for="mvip-cr-fallback">包含推断会话</label><label class="check"><input type="checkbox" id="mvip-cr-fallback">开启</label><span></span><span class="hint">默认只对客户端显式传入的会话标识生效；按消息内容推断的身份可能把不同会话合并，谨慎开启。</span>
+            <label for="mvip-cr-lower">高于区间时下压</label><label class="check"><input type="checkbox" id="mvip-cr-lower">开启</label><span></span><span class="hint">默认关闭：窗口缓存率高于上限时如实返回。开启后把返回给客户端的 cached_tokens 压回上限附近（单次不低于本次提示 × 下限、不高于真实值），客户端看到的缓存会少于真实值，按缓存计费的下游会多计费。仅在区间启用时生效。</span>
           </div>
           <h3>VIP 真实缓存改进</h3>
           <div class="form">

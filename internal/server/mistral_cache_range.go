@@ -19,8 +19,10 @@ import (
 // window of {prompt, real cached, reported cached}; once it has enough history
 // and its reported window rate is below the range, the final usage of the
 // next response reports more cached tokens (never fewer than the real ones,
-// never more than highPercent of that response's prompt). Only the client's
-// copy of cached_tokens changes; logs, statistics and quota stay real.
+// never more than highPercent of that response's prompt). Above the range the
+// real value is reported, unless lowerAbove asks to pull it back down to
+// highPercent. Only the client's copy of cached_tokens changes; logs,
+// statistics and quota stay real.
 //
 // The ledger is memory-only and sharded so concurrent sessions never share a
 // lock; each request costs one map lookup and amortized O(1) window pruning.
@@ -81,8 +83,11 @@ type cacheRangeShard struct {
 type cacheRangeMinute struct {
 	minute                 int64
 	requests, applied      int64
+	lowered                int64
 	prompt, real, reported int64
+	raised, reduced        int64
 	subsidyCost            float64
+	loweredCost            float64
 	currency               string
 }
 
@@ -166,18 +171,31 @@ func ceilBlock(n int64) int64 {
 }
 
 // cacheRangeTarget is the pure decision: the cached tokens to report for one
-// response so the window's reported rate reaches lowPercent, capped at
-// highPercent of this prompt and never below the real value.
-func cacheRangeTarget(sumP, sumRep, prompt, real int64, low, high float64) int64 {
+// response. Below the range it raises the value so the window reaches
+// lowPercent, capped at highPercent of this prompt and never below the real
+// value. Above the range it keeps the real value unless lowerAbove is set;
+// then it lowers it so the window returns to highPercent, keeping this
+// response within [lowPercent, highPercent] of its prompt and never above the
+// real value.
+func cacheRangeTarget(sumP, sumRep, prompt, real int64, low, high float64, lowerAbove bool) int64 {
 	total := sumP + prompt
-	if total <= 0 || float64(sumRep+real) >= low/100*float64(total) {
+	if total <= 0 {
+		return real
+	}
+	window := float64(sumRep + real)
+	if lowerAbove && window > high/100*float64(total) {
+		want := floorBlock(int64(high/100*float64(total)) - sumRep)
+		lo, hi := ceilBlock(int64(math.Ceil(low/100*float64(prompt)))), floorBlock(int64(high/100*float64(prompt)))
+		lo = min(lo, hi)
+		return min(real, min(max(want, lo), hi))
+	}
+	if window >= low/100*float64(total) {
 		return real
 	}
 	need := ceilBlock(int64(math.Ceil(low/100*float64(total))) - sumRep)
 	ceiling := floorBlock(int64(high / 100 * float64(prompt)))
 	return max(min(need, ceiling), real)
 }
-
 func rate(cached, prompt int64) *float64 {
 	if prompt <= 0 {
 		return nil
@@ -214,10 +232,12 @@ func (c *mistralCacheRange) plan(q *cacheRangeRequest, prompt, real int64, now t
 	case n < st.MinRequests:
 		lg.Reason = "min-requests"
 	default:
-		reported = cacheRangeTarget(sumP, sumRe, prompt, real, st.LowPercent, st.HighPercent)
+		reported = cacheRangeTarget(sumP, sumRe, prompt, real, st.LowPercent, st.HighPercent, st.LowerAbove)
 		switch {
 		case reported > real:
 			lg.Reason, lg.Applied = "subsidized", true
+		case reported < real:
+			lg.Reason, lg.Applied = "lowered", true
 		case float64(sumRe+real) > st.HighPercent/100*float64(sumP+prompt):
 			lg.Reason = "above-range"
 		default:
@@ -274,6 +294,9 @@ func (c *mistralCacheRange) commit(q *cacheRangeRequest, prompt, real, reported 
 // send; the caller reports back through confirm whether it could.
 func (c *mistralCacheRange) observe(q *cacheRangeRequest, prompt, real int64, now time.Time) int64 {
 	if q.decided {
+		if q.reported < q.real {
+			return min(q.reported, real)
+		}
 		return max(q.reported, real)
 	}
 	reported, lg := c.plan(q, prompt, real, now)
@@ -350,29 +373,39 @@ func (c *mistralCacheRange) record(lg *cacheRangeLog, prompt int64, now time.Tim
 	b.prompt += prompt
 	b.real += lg.RealCached
 	b.reported += lg.ReportedCached
-	if lg.Applied {
+	switch {
+	case lg.Subsidy > 0:
 		b.applied++
+		b.raised += lg.Subsidy
+	case lg.Subsidy < 0:
+		b.lowered++
+		b.reduced -= lg.Subsidy
 	}
 	if lg.SubsidyCost != nil {
-		b.subsidyCost += *lg.SubsidyCost
+		if *lg.SubsidyCost >= 0 {
+			b.subsidyCost += *lg.SubsidyCost
+		} else {
+			b.loweredCost -= *lg.SubsidyCost
+		}
 		b.currency = lg.Currency
 	}
 	c.sumMu.Unlock()
 }
 
 type cacheRangeSessionView struct {
-	ID             string   `json:"id"` // a short prefix of the session HMAC, never the raw id
-	Model          string   `json:"model,omitempty"`
-	Account        string   `json:"account,omitempty"`
-	AccountName    string   `json:"accountName,omitempty"`
-	Requests       int      `json:"requests"`
-	Rounds         int      `json:"rounds"`
-	RealRate       *float64 `json:"realRate"`
-	ReportedRate   *float64 `json:"reportedRate"`
-	LastAt         string   `json:"lastAt"`
-	SubsidyTokens  int64    `json:"subsidyTokens"`
-	PromptTokens   int64    `json:"promptTokens"`
-	ReportedTokens int64    `json:"reportedTokens"`
+	ID           string   `json:"id"` // a short prefix of the session HMAC, never the raw id
+	Model        string   `json:"model,omitempty"`
+	Account      string   `json:"account,omitempty"`
+	AccountName  string   `json:"accountName,omitempty"`
+	Requests     int      `json:"requests"`
+	Rounds       int      `json:"rounds"`
+	RealRate     *float64 `json:"realRate"`
+	ReportedRate *float64 `json:"reportedRate"`
+	LastAt       string   `json:"lastAt"`
+	// SubsidyTokens is the net reported-minus-real; negative when lowered.
+	SubsidyTokens  int64 `json:"subsidyTokens"`
+	PromptTokens   int64 `json:"promptTokens"`
+	ReportedTokens int64 `json:"reportedTokens"`
 }
 
 type cacheRangeOverview struct {
@@ -387,10 +420,14 @@ type cacheRangeOverview struct {
 	ReportedRate   *float64                 `json:"reportedRate"`
 	SubsidyTokens  int64                    `json:"subsidyTokens"`
 	SubsidyCost    float64                  `json:"subsidyCost"`
+	Lowered        int64                    `json:"lowered"`
+	LoweredTokens  int64                    `json:"loweredTokens"`
+	LoweredCost    float64                  `json:"loweredCost"`
 	Currency       string                   `json:"currency,omitempty"`
 	Sessions       int                      `json:"sessions"`
 	InRange        int                      `json:"sessionsInRange"`
 	Below          int                      `json:"sessionsBelow"`
+	Above          int                      `json:"sessionsAbove"`
 	Deprioritized  []string                 `json:"deprioritizedAccounts"`
 	// DeprioritizedNames is filled by the admin API, parallel to Deprioritized.
 	DeprioritizedNames []string                `json:"deprioritizedNames,omitempty"`
@@ -408,17 +445,20 @@ func (c *mistralCacheRange) overview(settings config.MistralCacheRange, now time
 		if b.minute > from && b.minute <= now.Unix()/60 {
 			out.Requests += b.requests
 			out.Applied += b.applied
+			out.Lowered += b.lowered
 			out.PromptTokens += b.prompt
 			out.RealCached += b.real
 			out.ReportedCached += b.reported
+			out.SubsidyTokens += b.raised
+			out.LoweredTokens += b.reduced
 			out.SubsidyCost += b.subsidyCost
+			out.LoweredCost += b.loweredCost
 			if b.currency != "" {
 				out.Currency = b.currency
 			}
 		}
 	}
 	c.sumMu.Unlock()
-	out.SubsidyTokens = out.ReportedCached - out.RealCached
 	out.RealRate, out.ReportedRate = rate(out.RealCached, out.PromptTokens), rate(out.ReportedCached, out.PromptTokens)
 	cutoff := now.Add(-window).UnixNano()
 	for i := range c.shards {
@@ -437,6 +477,8 @@ func (c *mistralCacheRange) overview(settings config.MistralCacheRange, now time
 					out.Below++
 				case *r*100 <= settings.HighPercent:
 					out.InRange++
+				default:
+					out.Above++
 				}
 			}
 			id := s.key

@@ -38,8 +38,8 @@ polling budget, binding LRU and statistics.
 ## Session cache range ("reported cache")
 
 `mistralVip.cacheRange = {enabled, windowMin, minRequests, realRounds,
-lowPercent, highPercent, includeFallback}`; unsaved default is disabled
-30/5/2/80/85/false. Validation: windowMin 1–1440, minRequests 0–1000,
+lowPercent, highPercent, includeFallback, lowerAbove}`; unsaved default is
+disabled 30/5/2/80/85/false/false. Validation: windowMin 1–1440, minRequests 0–1000,
 realRounds 0–100, `0 < low ≤ high < 100`. Only the VIP save branch writes it.
 
 Per request (`internal/server/mistral_cache_range.go`):
@@ -52,10 +52,16 @@ Per request (`internal/server/mistral_cache_range.go`):
    `response.incomplete`. Order: disabled → fallback identity (unless
    `includeFallback`) → warmup (`seen < realRounds`) → min-requests (window
    count `< minRequests`) → `cacheRangeTarget`.
-3. `cacheRangeTarget(sumP, sumRep, prompt, real, low, high)`: if the window's
-   reported rate including this request already reaches `low`, report `real`;
-   else `need = ceil64(low·(sumP+prompt) − sumRep)`, capped at
-   `floor64(high·prompt)`, and never below `real`.
+3. `cacheRangeTarget(sumP, sumRep, prompt, real, low, high, lowerAbove)`:
+   - `lowerAbove` and the window including this request is above `high`:
+     `want = floor64(high·(sumP+prompt) − sumRep)`, clamped to
+     `[ceil64(low·prompt), floor64(high·prompt)]`, then `min(real, ·)`
+     (reason `lowered`, `subsidy < 0`).
+   - else if the window already reaches `low`, report `real`
+     (`in-range` / `above-range`);
+   - else `need = ceil64(low·(sumP+prompt) − sumRep)`, capped at
+     `floor64(high·prompt)`, and never below `real` (`subsidized`).
+   A repeated usage frame in the same request keeps the decided value.
 4. Only `cached_tokens` inside `prompt_tokens_details` / `input_tokens_details`
    (top-level usage or `response.usage`) is spliced; details are created if
    missing. prompt/completion/total tokens are untouched. SSE events with more
@@ -65,8 +71,11 @@ Per request (`internal/server/mistral_cache_range.go`):
 
 Invariants (tests: `mistral_cache_range_test.go`):
 
-- reported ≥ real, never decreased, never above `high` of that prompt (unless
-  real already is).
+- With `lowerAbove` off (default): reported ≥ real, never decreased, never
+  above `high` of that prompt (unless real already is).
+- With `lowerAbove` on, only sessions above the range are lowered, each
+  response stays within `[low, high]` of its prompt and ≤ real; below/in-range
+  behaviour is unchanged.
 - `requestLog.CachedTokens`, `InputTokens`, cost, stats, quota stay real.
   `reportedCachedTokens` and `cacheRange{applied,reason,round,windowRequests,
   rateBefore,rateAfter,realCached,reportedCached,subsidy,subsidyCost}` are added
@@ -76,7 +85,9 @@ Invariants (tests: `mistral_cache_range_test.go`):
   events per session, running sums, amortized O(1) pruning. Restart resets
   windows. Overview walks shards and is admin-only.
 - Overview `cacheRange` (only for `provider=mistral-vip`) exposes window
-  totals, subsidy tokens/cost, sessions in/below range, deprioritized accounts
+  totals, subsidy tokens/cost (raises only), `lowered`/`loweredTokens`/
+  `loweredCost`, sessions in/below/above range (session `subsidyTokens` is
+  net and may be negative), deprioritized accounts
   and the 50 most recent sessions by a 12-char fingerprint prefix, never the raw
   session id.
 

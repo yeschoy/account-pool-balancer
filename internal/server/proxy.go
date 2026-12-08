@@ -607,7 +607,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		if q := rec.cacheRange; q != nil && q.decided && q.log != nil && q.settings.Enabled {
 			lg := q.log
-			if lg.Subsidy > 0 {
+			if lg.Subsidy != 0 {
 				reported := lg.ReportedCached
 				rec.ReportedCachedTokens = &reported
 				if c, cur, ok := poolPricing.Cost(rec.Model, rec.TS, rec.InputTokens, &reported, rec.OutputTokens, anthropic); ok && rec.Cost != nil {

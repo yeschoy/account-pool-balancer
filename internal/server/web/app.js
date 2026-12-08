@@ -1892,7 +1892,7 @@ async function loadSettings() {
   $('#mistral-settings-title').textContent = vip ? 'Mistral VIP 独立设置' : 'Mistral 独立设置';
   $('#mistral-vip-settings').classList.toggle('hidden', !vip);
   if (vip) {
-    const cr = { enabled: false, windowMin: 30, minRequests: 5, realRounds: 2, lowPercent: 80, highPercent: 85, includeFallback: false, ...(s.mistral?.cacheRange || {}) };
+    const cr = { enabled: false, windowMin: 30, minRequests: 5, realRounds: 2, lowPercent: 80, highPercent: 85, includeFallback: false, lowerAbove: false, ...(s.mistral?.cacheRange || {}) };
     $('#mvip-cr-enabled').checked = !!cr.enabled;
     $('#mvip-cr-window').value = cr.windowMin;
     $('#mvip-cr-min').value = cr.minRequests;
@@ -1900,6 +1900,7 @@ async function loadSettings() {
     $('#mvip-cr-low').value = cr.lowPercent;
     $('#mvip-cr-high').value = cr.highPercent;
     $('#mvip-cr-fallback').checked = !!cr.includeFallback;
+  $('#mvip-cr-lower').checked = !!cr.lowerAbove;
     $('#mvip-max-sessions').value = s.mistral?.maxSessionsPerAccount ?? 0;
     $('#mvip-deprioritize').checked = s.mistral?.deprioritizeDropping !== false;
   }
@@ -1986,7 +1987,7 @@ $('#btn-save-settings').addEventListener('click', async () => {
       chatMetadata: { mode: planMode, callSource: planMode === 'off' ? '' : (callSource || 'vibe_code'), clientName: planMode === 'off' ? '' : clientName } };
     if (pool === 'mistral-vip') {
       const n = (id) => Number($(id).value);
-      const cacheRange = { enabled: $('#mvip-cr-enabled').checked, windowMin: n('#mvip-cr-window'), minRequests: n('#mvip-cr-min'), realRounds: n('#mvip-cr-real'), lowPercent: n('#mvip-cr-low'), highPercent: n('#mvip-cr-high'), includeFallback: $('#mvip-cr-fallback').checked };
+      const cacheRange = { enabled: $('#mvip-cr-enabled').checked, windowMin: n('#mvip-cr-window'), minRequests: n('#mvip-cr-min'), realRounds: n('#mvip-cr-real'), lowPercent: n('#mvip-cr-low'), highPercent: n('#mvip-cr-high'), includeFallback: $('#mvip-cr-fallback').checked, lowerAbove: $('#mvip-cr-lower').checked };
       if (!(cacheRange.lowPercent > 0 && cacheRange.lowPercent <= cacheRange.highPercent && cacheRange.highPercent < 100)) { toast('缓存率区间需满足 0 < 下限 ≤ 上限 < 100'); return; }
       if (!Number.isInteger(cacheRange.windowMin) || cacheRange.windowMin < 1 || cacheRange.windowMin > 1440) { toast('统计窗口须为 1–1440 分钟'); return; }
       const maxSessions = n('#mvip-max-sessions');
@@ -2052,10 +2053,10 @@ function cacheRangeCards(c) {
   if (!c) return [];
   const s = c.settings || {};
   return [
-    ['VIP 客户端缓存率', pct(c.reportedRate), `${s.enabled ? '区间 ' + s.lowPercent + '%–' + s.highPercent + '%' : '区间未开启'} · 近 ${num(c.windowMin)} 分钟 ${num(c.requests)} 次 · 补贴 ${num(c.applied)} 次`],
+    ['VIP 客户端缓存率', pct(c.reportedRate), `${s.enabled ? '区间 ' + s.lowPercent + '%–' + s.highPercent + '%' + (s.lowerAbove ? '（高于上限下压）' : '') : '区间未开启'} · 近 ${num(c.windowMin)} 分钟 ${num(c.requests)} 次 · 补贴 ${num(c.applied)} 次${c.lowered ? ' · 下压 ' + num(c.lowered) + ' 次' : ''}`],
     ['VIP 真实缓存率', pct(c.realRate), `真实缓存 ${num(c.realCached)} / 提示 ${num(c.promptTokens)} token；日志、统计、额度与费用按真实值`],
-    ['VIP 补贴缓存 Token', num(c.subsidyTokens), c.subsidyCost ? `按本池价格表，客户端少计约 ${c.currency || ''} ${Number(c.subsidyCost).toFixed(4)}` : '无补贴或未配价格'],
-    ['VIP 会话', `${num(c.sessionsInRange)} / ${num(c.sessions)}`, `区间内 / 窗口内活跃 · 低于下限 ${num(c.sessionsBelow)} · 降级账号 ${num((c.deprioritizedAccounts || []).length)}`],
+    ['VIP 补贴缓存 Token', num(c.subsidyTokens), [c.subsidyCost ? `按本池价格表，客户端少计约 ${c.currency || ''} ${Number(c.subsidyCost).toFixed(4)}` : '无补贴或未配价格', c.loweredTokens ? `下压 ${num(c.loweredTokens)} token${c.loweredCost ? `，客户端多计约 ${c.currency || ''} ${Number(c.loweredCost).toFixed(4)}` : ''}` : ''].filter(Boolean).join(' · ')],
+    ['VIP 会话', `${num(c.sessionsInRange)} / ${num(c.sessions)}`, `区间内 / 窗口内活跃 · 低于下限 ${num(c.sessionsBelow)} · 高于上限 ${num(c.sessionsAbove || 0)} · 降级账号 ${num((c.deprioritizedAccounts || []).length)}`],
   ];
 }
 function renderCacheRange(o) {
@@ -2190,12 +2191,12 @@ function requestFirstCell(r) {
   const output = !Number.isFinite(us) ? '输出 —' : `${text <= tool ? '正文' : '工具'} ${num(Math.round(us / 1000))}ms`;
   return `${first}<div class="acc-sub" title="Balancer 首次成功刷新含非空白正文或工具调用的帧，取较早者；不含思考或客户端网络。详见首字分段。">${output}</div>`;
 }
-const CACHE_RANGE_REASON = { subsidized: '已补到区间', 'in-range': '已在区间内', 'above-range': '高于上限，如实', warmup: '前几轮如实', 'min-requests': '样本不足，如实', 'fallback-identity': '推断会话，如实', 'rewrite-failed': '改写失败，如实', disabled: '未开启', 'no-prompt': '无提示数' };
+const CACHE_RANGE_REASON = { subsidized: '已补到区间', lowered: '已压回区间', 'in-range': '已在区间内', 'above-range': '高于上限，如实', warmup: '前几轮如实', 'min-requests': '样本不足，如实', 'fallback-identity': '推断会话，如实', 'rewrite-failed': '改写失败，如实', disabled: '未开启', 'no-prompt': '无提示数' };
 // Only the VIP range writes these fields; every other number in the row is real.
 function cacheRangeLogCell(r) {
   if (!r.cacheRange) return '';
   const c = r.cacheRange;
-  const shown = r.reportedCachedTokens != null ? `客户端缓存 ${num(r.reportedCachedTokens)}（+${num(c.subsidy)}）` : '客户端缓存 = 真实';
+  const shown = r.reportedCachedTokens != null ? `客户端缓存 ${num(r.reportedCachedTokens)}（${c.subsidy < 0 ? '−' + num(-c.subsidy) : '+' + num(c.subsidy)}）` : '客户端缓存 = 真实';
   return `<div class="acc-sub" title="VIP 会话缓存率区间：只改返回给客户端的 cached_tokens；输入/输出/费用/统计均为真实值">${esc(shown)} · ${esc(CACHE_RANGE_REASON[c.reason] || c.reason)}</div>`;
 }
 function requestRow(r) {

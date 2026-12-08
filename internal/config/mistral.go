@@ -76,8 +76,8 @@ type Mistral struct {
 // MistralCacheRange keeps the cache rate a session reports to its client
 // within [LowPercent, HighPercent] over a rolling window. Only the reported
 // cached_tokens of the final usage change; the prompt/completion/total
-// numbers, internal statistics, quota and logs stay real, and a reported value
-// is never below the real one.
+// numbers, internal statistics, quota and logs stay real. A reported value is
+// never below the real one unless LowerAbove is on.
 type MistralCacheRange struct {
 	Enabled     bool    `json:"enabled"`
 	WindowMin   int     `json:"windowMin"`
@@ -88,6 +88,10 @@ type MistralCacheRange struct {
 	// IncludeFallback also covers sessions identified only by the message
 	// fingerprint, not an explicit session id / prompt_cache_key.
 	IncludeFallback bool `json:"includeFallback"`
+	// LowerAbove pulls a session whose cache is above the range back down to
+	// HighPercent (each response stays at least LowPercent of its prompt).
+	// Off by default: above the range the real value is reported.
+	LowerAbove bool `json:"lowerAbove"`
 }
 
 // DefaultMistralCacheRange is what an unsaved VIP pool uses (disabled).

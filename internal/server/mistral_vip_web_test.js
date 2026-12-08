@@ -8,7 +8,7 @@ const html = fs.readFileSync(path.join(__dirname, 'web/index.html'), 'utf8');
 // The VIP pool is its own tab, shares the Mistral pages except registration,
 // and keeps its cache-range settings out of the original Mistral block.
 assert.equal([...html.matchAll(/data-pool="mistral-vip" role="tab"/g)].length, 1);
-for (const id of ['mistral-vip-settings', 'mvip-cr-enabled', 'mvip-cr-window', 'mvip-cr-min', 'mvip-cr-real', 'mvip-cr-low', 'mvip-cr-high', 'mvip-cr-fallback', 'mvip-max-sessions', 'mvip-deprioritize', 'ov-cache-range-panel', 'ov-cache-range'])
+for (const id of ['mistral-vip-settings', 'mvip-cr-enabled', 'mvip-cr-window', 'mvip-cr-min', 'mvip-cr-real', 'mvip-cr-low', 'mvip-cr-high', 'mvip-cr-fallback', 'mvip-cr-lower', 'mvip-max-sessions', 'mvip-deprioritize', 'ov-cache-range-panel', 'ov-cache-range'])
   assert.ok(html.includes(`id="${id}"`), id);
 
 const pools = { localStorage: { getItem() { return 'mistral-vip'; } } };
@@ -26,7 +26,7 @@ function node(id) {
   return nodes.get(id);
 }
 const settings = { revision: 1, upstream: {}, routing: { strategy: 'smart', sessionHeaders: [] }, quota: {}, logs: {}, pricing: { models: [] },
-  mistral: { baseUrl: 'http://mock.invalid/v1', cacheRange: { enabled: true, windowMin: 45, minRequests: 3, realRounds: 1, lowPercent: 82, highPercent: 86, includeFallback: false }, maxSessionsPerAccount: 6, deprioritizeDropping: false } };
+  mistral: { baseUrl: 'http://mock.invalid/v1', cacheRange: { enabled: true, windowMin: 45, minRequests: 3, realRounds: 1, lowPercent: 82, highPercent: 86, includeFallback: false, lowerAbove: true }, maxSessionsPerAccount: 6, deprioritizeDropping: false } };
 const calls = [];
 const c = {
   $: node, $$: () => [], pool: 'mistral-vip', settingsCache: null, errRules: [], retRules: [], priceRows: [], POOL_LABEL: { mistral: 'Mistral', 'mistral-vip': 'Mistral VIP' },
@@ -53,14 +53,16 @@ vm.runInContext(source.slice(source.indexOf('async function loadSettings()'), so
   assert.equal(node('#mvip-cr-low').value, 82);
   assert.equal(node('#mvip-max-sessions').value, 6);
   assert.equal(node('#mvip-deprioritize').checked, false);
+  assert.equal(node('#mvip-cr-lower').checked, true);
   node('#mvip-cr-high').value = '88';
+  node('#mvip-cr-lower').checked = false;
   node('#mvip-max-sessions').value = '8';
   const save = node('#btn-save-settings').handlers.click;
   c.loadSettings = async () => {};
   await save();
   let put = calls.find(x => x.method === 'PUT');
   assert.equal(put.url, '/api/settings?provider=mistral-vip');
-  assert.deepEqual(put.body.mistral.cacheRange, { enabled: true, windowMin: 45, minRequests: 3, realRounds: 1, lowPercent: 82, highPercent: 88, includeFallback: false });
+  assert.deepEqual(put.body.mistral.cacheRange, { enabled: true, windowMin: 45, minRequests: 3, realRounds: 1, lowPercent: 82, highPercent: 88, includeFallback: false, lowerAbove: false });
   assert.equal(put.body.mistral.maxSessionsPerAccount, 8);
   assert.equal(put.body.mistral.deprioritizeDropping, false);
 
@@ -106,5 +108,11 @@ vm.runInContext(source.slice(source.indexOf('async function loadSettings()'), so
   assert.match(view.cacheRangeLogCell({ reportedCachedTokens: 8448, cacheRange: { reason: 'subsidized', subsidy: 7448 } }), /客户端缓存 8448（\+7448） · 已补到区间/);
   assert.match(view.cacheRangeLogCell({ cacheRange: { reason: 'warmup', subsidy: 0 } }), /客户端缓存 = 真实 · 前几轮如实/);
   assert.equal(view.cacheRangeLogCell({}), '');
+  assert.match(view.cacheRangeLogCell({ reportedCachedTokens: 8000, cacheRange: { reason: 'lowered', subsidy: -1500 } }), /客户端缓存 8000（−1500） · 已压回区间/);
+  const lowCards = view.cacheRangeCards({ ...ov, settings: { enabled: true, lowPercent: 80, highPercent: 85, lowerAbove: true }, applied: 0, lowered: 4, subsidyTokens: 0, subsidyCost: 0, loweredTokens: 5104, loweredCost: 0.002, sessionsAbove: 1 });
+  assert.match(lowCards[0][2], /高于上限下压/);
+  assert.match(lowCards[0][2], /下压 4 次/);
+  assert.match(lowCards[2][2], /下压 5104 token，客户端多计约 USD 0\.0020/);
+  assert.match(lowCards[3][2], /高于上限 1/);
   console.log('Mistral VIP web tests passed');
 })().catch((e) => { console.error(e); process.exitCode = 1; });

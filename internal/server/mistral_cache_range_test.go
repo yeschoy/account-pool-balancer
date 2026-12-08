@@ -29,12 +29,71 @@ func TestCacheRangeTarget(t *testing.T) {
 		{"never below real", 100000, 0, 1000, 900, 900},
 		{"no prompt", 0, 0, 0, 0, 0},
 	} {
-		if got := cacheRangeTarget(tc.sumP, tc.sumRep, tc.prompt, tc.r, 80, 85); got != tc.want {
+		if got := cacheRangeTarget(tc.sumP, tc.sumRep, tc.prompt, tc.r, 80, 85, false); got != tc.want {
 			t.Errorf("%s: got %d want %d", tc.name, got, tc.want)
 		}
 	}
 }
 
+func TestCacheRangeTargetLowerAbove(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		sumP, sumRep, prompt, r int64
+		lower                   bool
+		want                    int64
+	}{
+		{"off keeps a high real value", 40000, 38000, 10000, 9500, false, 9500},
+		{"far above is lowered but not below low of this prompt", 40000, 38000, 10000, 9500, true, 8000},
+		{"near the edge lands at high, block aligned", 40000, 34000, 10000, 9500, true, 8448},
+		{"in range is untouched", 40000, 33000, 10000, 8400, true, 8400},
+		{"below range still raises", 40000, 0, 10000, 0, true, 8448},
+		{"never above real", 40000, 38000, 10000, 8100, true, 8000},
+	} {
+		if got := cacheRangeTarget(tc.sumP, tc.sumRep, tc.prompt, tc.r, 80, 85, tc.lower); got != tc.want {
+			t.Errorf("%s: got %d want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestCacheRangeLedgerLowerAboveSettlesInRange(t *testing.T) {
+	c := newMistralCacheRange()
+	now := time.Unix(1_800_000_000, 0)
+	const prompt, real = 10000, 9500
+	var last *cacheRangeLog
+	lowered := 0
+	for i := 0; i < 45; i++ {
+		q := cacheRangeTestRequest(true)
+		q.settings.LowerAbove = true
+		got := c.observe(q, prompt, real, now)
+		c.confirm(q, prompt, true, now)
+		if got > real || got < ceilBlock(prompt*80/100) {
+			t.Fatalf("round %d reported %d outside [80%%, real]", i+1, got)
+		}
+		if i < 5 && got != real {
+			t.Fatalf("round %d changed before warmup/min-requests: %d", i+1, got)
+		}
+		if q.log.Reason == "lowered" {
+			lowered++
+			if !q.log.Applied || q.log.Subsidy != got-real || q.log.Subsidy >= 0 {
+				t.Fatalf("lowered log: %+v", q.log)
+			}
+		}
+		last = q.log
+		now = now.Add(time.Minute)
+	}
+	if lowered == 0 || last.RateAfter == nil || *last.RateAfter < 0.80 || *last.RateAfter > 0.85 {
+		t.Fatalf("window did not settle in range: lowered=%d %+v", lowered, last)
+	}
+	ov := c.overview(func() config.MistralCacheRange {
+		s := config.DefaultMistralCacheRange()
+		s.Enabled, s.LowerAbove = true, true
+		return s
+	}(), now)
+	// The window keeps sliding after the last decision, so allow a hair over.
+	if ov.Sessions != 1 || len(ov.Recent) != 1 || *ov.Recent[0].ReportedRate < 0.80 || *ov.Recent[0].ReportedRate > 0.86 || ov.Recent[0].SubsidyTokens >= 0 {
+		t.Fatalf("session view: %+v", ov.Recent)
+	}
+}
 func cacheRangeTestRequest(explicit bool) *cacheRangeRequest {
 	st := config.DefaultMistralCacheRange()
 	st.Enabled = true
@@ -82,6 +141,14 @@ func TestCacheRangeDecisionCases(t *testing.T) {
 	q := cacheRangeTestRequest(true)
 	if got := c.observe(q, 10000, 9500, now); got != 9500 || q.log.Reason != "above-range" || q.log.Applied {
 		t.Fatalf("above range changed: %d %+v", got, q.log)
+	}
+	q = cacheRangeTestRequest(true)
+	q.settings.LowerAbove = true
+	if got := c.observe(q, 10000, 9500, now); got != 8000 || q.log.Reason != "lowered" || !q.log.Applied || q.log.Subsidy != -1500 {
+		t.Fatalf("lowerAbove did not lower: %d %+v", got, q.log)
+	}
+	if got := c.observe(q, 10000, 9500, now); got != 8000 {
+		t.Fatalf("a repeated usage frame must keep the lowered value: %d", got)
 	}
 	c = newMistralCacheRange()
 	warm(c, false, 0)
@@ -341,6 +408,95 @@ func TestMistralVIPCacheRangeEndToEnd(t *testing.T) {
 	}
 }
 
+func TestMistralVIPCacheRangeLowerAboveEndToEnd(t *testing.T) {
+	high := func(e *mistralEnv) {
+		e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+			b := e.call(e.count() - 1).body
+			stream := strings.Contains(b, `"stream":true`)
+			switch {
+			case r.URL.Path == "/v1/responses" && stream:
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_s\",\"output\":[],\"usage\":{\"input_tokens\":10000,\"input_tokens_details\":{\"cached_tokens\":9500},\"output_tokens\":5,\"total_tokens\":10005}}}\n\n")
+			case r.URL.Path == "/v1/responses":
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"id":"resp_j","object":"response","status":"completed","output":[],"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":9500},"output_tokens":5,"total_tokens":10005}}`)
+			case stream:
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10000,\"completion_tokens\":2,\"total_tokens\":10002,\"prompt_tokens_details\":{\"cached_tokens\":9500}}}\n\ndata: [DONE]\n\n")
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"id":"reply","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10000,"completion_tokens":2,"total_tokens":10002,"prompt_tokens_details":{"cached_tokens":9500}}}`)
+			}
+		})
+	}
+	steps := []struct{ name, path, body string }{
+		{"chat json", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`},
+		{"chat json", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`},
+		{"chat stream", "/v1/chat/completions", `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+		{"responses json", "/v1/responses", `{"model":"m","input":"hi"}`},
+		{"responses stream", "/v1/responses", `{"model":"m","stream":true,"input":"hi"}`},
+	}
+	run := func(t *testing.T, lower bool, want []int64) *mistralEnv {
+		cr := vipRange()
+		cr.LowerAbove = lower
+		e := newVIPEnv(t, cr)
+		high(e)
+		vip := map[string]string{"Authorization": "Bearer vip-client", "X-Session-Id": "vip-high-1"}
+		for i, st := range steps {
+			code, body := e.post(t, st.path, st.body, vip)
+			if code != 200 {
+				t.Fatalf("%s: %d %s", st.name, code, body)
+			}
+			if got := lastCached(t, body); got != want[i] {
+				t.Fatalf("step %d %s: client saw cached %d, want %d: %s", i, st.name, got, want[i], body)
+			}
+			if strings.Contains(body, `"prompt_tokens"`) && !strings.Contains(body, `"prompt_tokens":10000`) || strings.Contains(body, `"input_tokens"`) && !strings.Contains(body, `"input_tokens":10000`) {
+				t.Fatalf("%s: prompt count changed: %s", st.name, body)
+			}
+		}
+		for _, rec := range vipRequestLogs(t, e, config.ProviderMistralVIP) {
+			if rec.CachedTokens == nil || *rec.CachedTokens != 9500 {
+				t.Fatalf("log not real: %+v", rec)
+			}
+		}
+		return e
+	}
+	t.Run("off reports the real high value", func(t *testing.T) {
+		e := run(t, false, []int64{9500, 9500, 9500, 9500, 9500})
+		for _, rec := range vipRequestLogs(t, e, config.ProviderMistralVIP) {
+			if rec.ReportedCachedTokens != nil || rec.CacheRange.Applied {
+				t.Fatalf("changed with lowerAbove off: %+v", rec.CacheRange)
+			}
+		}
+	})
+	t.Run("on pulls the window back to the range", func(t *testing.T) {
+		e := run(t, true, []int64{9500, 8000, 8000, 8448, 8448})
+		lowered := 0
+		for _, rec := range vipRequestLogs(t, e, config.ProviderMistralVIP) {
+			if rec.CacheRange.Reason == "lowered" {
+				lowered++
+				if rec.ReportedCachedTokens == nil || *rec.ReportedCachedTokens != 9500+rec.CacheRange.Subsidy || rec.CacheRange.Subsidy >= 0 {
+					t.Fatalf("lowered log: %+v", rec.CacheRange)
+				}
+			}
+		}
+		if lowered != 4 {
+			t.Fatalf("lowered %d", lowered)
+		}
+		w := httptest.NewRecorder()
+		e.s.apiOverview(w, httptest.NewRequest(http.MethodGet, "/api/overview?provider=mistral-vip", nil))
+		var ov struct {
+			CacheRange *cacheRangeOverview `json:"cacheRange"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &ov); err != nil || ov.CacheRange == nil {
+			t.Fatalf("overview: %s", w.Body)
+		}
+		cr := ov.CacheRange
+		if cr.Lowered != 4 || cr.LoweredTokens != 1500+1500+1052+1052 || cr.Applied != 0 || cr.SubsidyTokens != 0 || cr.RealCached != 5*9500 || cr.InRange != 1 {
+			t.Fatalf("overview numbers: %+v", cr)
+		}
+	})
+}
 func TestMistralVIPCacheRangeLeavesOriginalMistralAlone(t *testing.T) {
 	e := newVIPEnv(t, vipRange())
 	e.setHandler(nil)
@@ -398,7 +554,7 @@ func TestMistralVIPSettingsRoundTrip(t *testing.T) {
 	}
 	before := e.s.cfg.Get()
 	doc := get(config.ProviderMistralVIP)
-	cr := config.MistralCacheRange{Enabled: true, WindowMin: 45, MinRequests: 3, RealRounds: 1, LowPercent: 82, HighPercent: 86, IncludeFallback: true}
+	cr := config.MistralCacheRange{Enabled: true, WindowMin: 45, MinRequests: 3, RealRounds: 1, LowPercent: 82, HighPercent: 86, IncludeFallback: true, LowerAbove: true}
 	sessions, deprioritize := 4, false
 	doc.Mistral.CacheRange, doc.Mistral.MaxSessionsPerAccount, doc.Mistral.DeprioritizeDropping = &cr, &sessions, &deprioritize
 	doc.Routing.ConcurrencyWaitMs = 12345
