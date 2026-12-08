@@ -38,6 +38,14 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral VIP 会话缓存率改为会话总量 + 逐轮爬升（2026-12-08 18:32 UTC，4b5e93c）
+
+- 背景：用户要求 VIP 缓存率区间按**会话总缓存率**（Σ客户端缓存 / Σ提示，不是每轮平均）计算；前 2 轮如实，第 3 轮起逐步调高，第 5 轮必须进入区间；会话空闲 30 分钟重置；要求高性能。
+- `4b5e93c`：去掉每会话事件列表和滑动窗口裁剪，会话只存累计值，每次请求 O(1)；`windowMin` 改为会话空闲重置分钟，`minRequests` 改为「第几轮达标」（不早于如实轮后的第一轮）；剩余轮次按本轮外推，把所需补贴平均分摊，日志新增原因 `ramping` 与字段 `targetRound`（替代 `windowRequests`）。单次报告值不超过本次提示、不让会话总量超过上限。控制台文案、`docs/mistral-vip.md`、spec 同步。`go vet ./...`、`go build ./...`、`go test ./...` 全过，`mistral_vip_web_test.js` 通过；`BenchmarkCacheRangeObserveParallel` 约 81 ns/op。
+- 构建：`git archive 4b5e93c`（SHA256 校验一致，首次直传 tar 过慢超时，改 gzip 后 18 秒传完）→ `/home/ubuntu/project/account-pool-balancer-releases/20261208T182751Z-4b5e93c/`；构建约 16 秒，镜像 `account-pool-balancer:release-4b5e93c-20261208T182751Z`（`sha256:053ccf97…`）。旧镜像保留为 `rollback-20261208T182751Z`（= `eb4fa3b`）。Compose 有效配置只差 image 一行。
+- 切换：停旧到新容器启动约 3 秒（含备份），约 30 秒后 Docker healthy；0 重启、1000:1000、8GiB、Healthcheck 存在；`ai-internal` 别名保留 `account-pool-balancer`、`opendesign-balancer`，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`。备份存 `/home/ubuntu/backups/account-pool-balancer/20261208T182751Z-vip-session-total-4b5e93c/`（0700，含 data.tgz、.env、compose、override、config.json）。线上区间设置未改（80%–90%、如实 2 轮、第 5 轮达标、空闲 30 分钟）。
+- 真实验证（`vip-test` Key，GLM 5.4，固定 `X-Session-Id`，8 轮递增上下文）：第 1–2 轮 warmup 如实（0、7936）；第 3、4 轮 `ramping`（真实 9536→客户端 11008，11136→12224），会话总量 45.3%→66.1%→75.2%；第 5 轮 `subsidized`（12736→13504），会话总量 80.07%；第 6–8 轮真实已足够，`in-range` 如实，会话总量 82.2%/83.9%/85.2%。空闲 30 分钟重置只做了单元测试，线上未等待验证。
+- 回退：override image 改回 `rollback-20261208T182751Z` 后 `up -d --no-build --no-deps account-pool-balancer`。
 ## Mistral VIP 允许与原池共用 Key + 复制 45 个启用账号（2026-12-08 17:14 UTC，eb4fa3b）
 
 - 背景：用户要求把原 Mistral 池的启用账号复制到 Mistral VIP，两池共用。第一次经管理 API 复制 45 个全部 400 `runtime key already used by another account`（Key 全局唯一校验），配置未变（revision 7184）。
