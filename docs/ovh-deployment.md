@@ -38,6 +38,17 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral VIP 独立号池 + 会话缓存率区间（2026-12-08 09:51 UTC，ee1cb84）
+
+- 内容：新增 `mistral-vip` 独立号池（账号/分组/下游 Key/设置/规则/额度/统计与原 Mistral 池隔离，复用 Mistral 适配器）、VIP 选号的真实缓存改进（新会话每号上限、降级掉缓存账号，只调顺序不拒绝）、会话缓存率区间（**默认关闭**，只抬高返回客户端的 `cached_tokens`，内部日志/统计/额度/费用保持真实）。契约见 `docs/mistral-vip.md` 与 `.trellis/spec/backend/mistral-vip.md`。提交前 `go vet ./...`、`go test ./...`、`-race`（server/pool/config/quota）、18 个 node web 测试通过，本地模拟上游 + 浏览器核对过 VIP 设置往返与原池隔离。
+- SSH：`~/.ssh/167.114.158.4_ubuntu_49555_ed25519` 已被拒绝（publickey），12-08 轮换后的私钥在 `/Users/lyh_god/GolandProjects/ovh-server/167.114.158.4_ubuntu_49555_ed25519`。
+- 预检：原运行 `release-6619ae8-20261207T011313Z` healthy、0 重启、1000:1000、8GiB、Healthcheck 存在；磁盘余 235G；revision 7166、329 账号、21 下游 Key、48 个启用 Mistral 号，配置中尚无 `mistralVip`。
+- 构建：`git archive ee1cb84`（1012 文件，scp 后 SHA256 校验）→ `/home/ubuntu/project/account-pool-balancer-releases/20261208T033933Z-ee1cb84/`；**03:40:02.8–03:40:10.9** 构建 `account-pool-balancer:release-ee1cb84-20261208T033933Z`（`sha256:a6634404…`，OCI revision `ee1cb84`）。旧镜像保留为 `rollback-20261208T033933Z`（= `6619ae8`）。新旧 Compose 有效配置只差 image 一行。第一次切换命令执行前被中断（线上未受影响），确认后于 09:51 重新执行；构建与切换之间的间隔为等待确认，不计停机。
+- 切换：**09:51:01.0** 停旧实例，**09:51:03.9** 一致备份完成（`data.tgz` 92,602,459 字节，SHA256 前16位 `53e099f89166efd3`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`），存 `/home/ubuntu/backups/account-pool-balancer/20261208T033933Z-mistral-vip-ee1cb84/`（0700）；**09:51:04.3** 新实例启动，**09:51:04.5** 宿主机首次健康（停机约 3.5 秒），**09:51:35** Docker healthy（0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在）。
+- 验收：`ai-internal` 别名保留 `account-pool-balancer`、`opendesign-balancer`；`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；线上 `/assets/app.js?v=08f3568a42` 含 `mistral-vip`（14 处）；revision 7166、329 账号、21 下游 Key、48 个启用 Mistral 号、12 条 Mistral 规则、`chatMetadata=chat-key` 保留；启动日志无 panic/fatal/corrupt。
+- 10 分钟观察（09:51:04–10:01:20，每分钟采样）：Mistral 1369 次全部 2xx、真实缓存率 97.8%；Deploy 87 次全部 2xx；错误日志 0 条；全程 healthy、0 重启，CPU 3–13%，内存 468–532MiB。对照切换前 10 分钟：Mistral 1513 次（7 次 400 `400-image`、13 次 499）、缓存率 94.7%。切换前的 14 次 499（Mistral 13、Deploy 1）请求起始时间都在 09:50:52–09:51:00，判断为停旧实例时被中断的在途流。
+- 未完成：线上尚未导入 VIP 账号、未创建 VIP 下游 Key，缓存率区间保持默认关闭，因此 VIP 路由与假缓存还没有生产样本；需要在控制台「Mistral VIP」导入账号、给老板的下游 Key 指向 VIP 分组，并按需开启区间。
+- 回退：把项目目录 `deploy-image.override.yml` 的 image 改回 `account-pool-balancer:rollback-20261208T033933Z`，`docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；旧版不认识 `mistral-vip` 账号与 `mistralVip` 配置块。不自动用旧 data 覆盖上线后写入。
 ## Mistral Responses 错误信封匹配规则 + GLM 5.4 兼容（2026-12-07 03:15 UTC，6619ae8）
 
 - 背景：`235ff19` 上线后 12-05 仍有 58 次 `zai-glm-5-4` 502 `upstream account authentication failed`，全部是 Vibe Key（m6/m4/zxg-01-vibe/zxg-08-vibe）走 `/v1/responses`。Responses 的错误体是 `{"error":{"code":"1912",...}}`，规则只读顶层 code，1912 规则不命中 → retry-stop、不冷却、会话绑定继续落在同一 Vibe Key，`writeFailure` 把 403 改写成 502。Chat 的顶层 `code` 一直正常命中。另有 GLM 5.4 Chat 422（`body.thinking` 18 次、`body.store` 8 次）和 400/3051（`reasoning_effort 'none'`）3 次。
