@@ -38,6 +38,13 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral VIP 补贴单轮上限 98%（2026-12-08 19:32 UTC，4d05b6d）
+
+- 背景：用户要求单轮缓存率最多 98%，并确认只限制补贴（真实缓存本来更高的轮次照实返回），做成设置。
+- `4d05b6d`：`mistralVip.cacheRange.maxRoundPercent`（默认 98，可设下限–100；旧配置没有该字段或为 0 时按 98），补贴时单轮最多报到本次提示 × 该比例（按 64 token 向下取整）。控制台新增「单轮最高缓存率（%）」，保存前校验；docs/spec 同步。`go vet ./...`、`go build ./...`、`go test ./...`（32 包）与 `mistral_vip_web_test.js` 通过。线上配置未改，按默认 98 生效。
+- 构建/切换：`git archive 4d05b6d` gzip 上传、SHA256 一致 → `/home/ubuntu/project/account-pool-balancer-releases/20261208T193215Z-4d05b6d/`；构建约 9 秒，镜像 `account-pool-balancer:release-4d05b6d-20261208T193215Z`（`sha256:61f30e3c…`）；旧镜像保留为 `rollback-20261208T193215Z`（= `4b5e93c`）。Compose 只差 image 一行。停旧到启动约 2 秒（含备份），19:32:46 启动，约 30 秒 Docker healthy；0 重启、1000:1000、8GiB、Healthcheck 存在，双内网别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`，启动日志无 panic/fatal。备份 `/home/ubuntu/backups/account-pool-balancer/20261208T193215Z-vip-round-cap-4d05b6d/`。
+- 真实验证（`vip-test`，GLM 5.4，8 轮）：第 3 轮补贴从上一版的 98.7% 变为 97.56%（10880/11152），第 4、5 轮 96.33%、94.46%；第 5 轮会话总量 80.07%；第 6–8 轮真实即在区间，如实返回；页面含 `mvip-cr-round`。
+- 回退：override image 改回 `rollback-20261208T193215Z`。
 ## Mistral VIP 会话缓存率改为会话总量 + 逐轮爬升（2026-12-08 18:32 UTC，4b5e93c）
 
 - 背景：用户要求 VIP 缓存率区间按**会话总缓存率**（Σ客户端缓存 / Σ提示，不是每轮平均）计算；前 2 轮如实，第 3 轮起逐步调高，第 5 轮必须进入区间；会话空闲 30 分钟重置；要求高性能。
