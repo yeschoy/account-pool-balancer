@@ -676,6 +676,11 @@ func mistralChatMessages(raw []byte, deepSeek, reasoningAlias bool) ([]byte, boo
 					return nil, false, err
 				}
 			}
+			if role == "assistant" {
+				if err := mistralAssistantEmptyAnnotations(message); err != nil {
+					return nil, false, err
+				}
+			}
 			if deepSeek && (role == "user" || role == "assistant") {
 				if err := mistralDeepSeekTextChunks(message, role == "assistant"); err != nil {
 					return nil, false, err

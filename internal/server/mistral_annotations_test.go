@@ -86,9 +86,6 @@ func TestMistralDeepSeekAnnotationsScopeAndMeaningfulValues(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct{ model, path, role, chunk string }{
-		{"zai-glm-5-3", "/v1/chat/completions", "assistant", `{"type":"text","text":"answer","annotations":[]}`},
-		{"zai-glm-5-3-flash", "/v1/chat/completions", "assistant", `{"type":"text","text":"answer","annotations":[]}`},
-		{"other-model", "/v1/chat/completions", "assistant", `{"type":"text","text":"answer","annotations":[]}`},
 		{"deepseek-v4-1-flash-1017", "/v1/responses", "assistant", `{"type":"text","text":"answer","annotations":[]}`},
 		{"deepseek-v4-1-flash-1017", "/v1/fim/completions", "assistant", `{"type":"text","text":"answer","annotations":[]}`},
 		{"deepseek-v4-1-flash-1017", "/v1/chat/completions", "user", `{"type":"text","text":"question","annotations":[]}`},
@@ -131,5 +128,58 @@ func TestMistralAnnotationValidationLocationIsPrivate(t *testing.T) {
 	b, _ := json.Marshal(mistralValidationDetails(raw))
 	if string(b) != `[{"loc":["body","messages",5,"assistant","content",1,"text","annotations"],"type":"extra_forbidden"}]` {
 		t.Fatalf("fixed schema name lost or private annotations leaked: %s", b)
+	}
+}
+
+// Production 2026-12-08: zai-glm-5-4 Chat history replayed assistant text
+// chunks with annotations:[] and got 422 extra_forbidden; the same request
+// failed on GLM 5.3, GLM 5.3 Flash and mistral-small/medium. Every Chat model
+// now consumes empty annotations, while real citations stay native.
+func TestMistralChatEmptyAnnotationsEveryModel(t *testing.T) {
+	for _, model := range []string{"zai-glm-5-4", "zai-glm-5-3", "zai-glm-5-3-flash", "mistral-small-latest", "other-model"} {
+		t.Run(model, func(t *testing.T) {
+			body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"},` +
+				`{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"thought"}]},{"type":"text","text":"first","annotations":[]}]},` +
+				`{"role":"user","content":"again"},` +
+				`{"role":"assistant","content":[{"type":"text","annotations":null,"text":"second"}]},` +
+				`{"role":"user","content":"next"}]}`
+			e := newMistralEnv(t)
+			e.setHandler(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(e.call(e.count()-1).body, "annotations") {
+					w.WriteHeader(422)
+					fmt.Fprint(w, `{"detail":[{"type":"extra_forbidden","loc":["body","messages",1,"assistant","content","[other]",1,"text","annotations"]}]}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+			})
+			status, reply := e.post(t, "/v1/chat/completions", body, nil)
+			if status != 200 || e.count() != 1 {
+				t.Fatalf("empty annotations reached upstream: %d %s attempts=%d", status, reply, e.count())
+			}
+			sent := e.call(0).body
+			for _, want := range []string{`"text":"first"`, `"text":"second"`, `"thinking":[{"type":"text","text":"thought"}]`} {
+				if !strings.Contains(sent, want) {
+					t.Fatalf("history text lost (%s): %s", want, sent)
+				}
+			}
+		})
+	}
+	cite := `[{"type":"url_citation","url":"https://example.invalid/citation"}]`
+	for _, tc := range []struct{ path, role, chunk string }{
+		{"/v1/chat/completions", "assistant", `{"type":"text","text":"answer","annotations":` + cite + `}`},
+		{"/v1/chat/completions", "user", `{"type":"text","text":"question","annotations":[]}`},
+		{"/v1/responses", "assistant", `{"type":"text","text":"answer","annotations":[]}`},
+	} {
+		body := []byte(fmt.Sprintf(`{"model":"zai-glm-5-4","messages":[{"role":%q,"content":[%s]}]}`, tc.role, tc.chunk))
+		out, _, err := prepareMistralRequest(body, tc.path, "")
+		if err != nil || !bytes.Contains(out, []byte(`"annotations"`)) {
+			t.Fatalf("annotations outside the empty assistant Chat case changed: %+v %v %s", tc, err, out)
+		}
+	}
+	e := newMistralEnv(t)
+	status, _ := e.post(t, "/v1/chat/completions", `{"model":"zai-glm-5-4","messages":[{"role":"assistant","content":[{"type":"text","text":"a","annotations":[],"annotations":null}]}]}`, nil)
+	if status != 400 || e.count() != 0 {
+		t.Fatalf("ambiguous annotations were sent: %d attempts=%d", status, e.count())
 	}
 }
