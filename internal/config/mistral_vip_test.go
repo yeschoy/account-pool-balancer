@@ -91,6 +91,8 @@ func TestMistralVIPCacheRangeConfig(t *testing.T) {
 		{WindowMin: 30, LowPercent: 80, HighPercent: 100},
 		{WindowMin: 30, LowPercent: 0, HighPercent: 85},
 		{WindowMin: 30, MinRequests: -1, LowPercent: 80, HighPercent: 85},
+		{WindowMin: 30, LowPercent: 80, HighPercent: 85, MaxRoundPercent: 79},
+		{WindowMin: 30, LowPercent: 80, HighPercent: 85, MaxRoundPercent: 101},
 	} {
 		c := Default()
 		b := bad

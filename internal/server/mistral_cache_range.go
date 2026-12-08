@@ -21,7 +21,7 @@ import (
 // the session total is moved toward the range a share of the remaining gap at
 // a time, so it reaches the range by round minRequests (the "target round")
 // and is held there afterwards. A response never reports fewer cached tokens
-// than it really had when raising, nor more than its prompt. Above the range
+// than it really had when raising, nor more than maxRoundPercent of its prompt. Above the range
 // the real value stands unless lowerAbove asks to pull the total back down to
 // highPercent the same gradual way. A session idle for windowMin minutes
 // starts over. Only the client's copy of cached_tokens changes; logs,
@@ -172,10 +172,10 @@ func ceilBlock(n int64) int64 {
 // the session total on the range bound after all of them is spread evenly, so
 // the total climbs a step per round and lands in range on the target round
 // whenever a response can carry it. Raising never goes below the real value,
-// above this prompt, or past the session's high bound. Lowering (lowerAbove
+// above roundCap percent of this prompt, or past the session's high bound. Lowering (lowerAbove
 // only) never goes above the real value, below lowPercent of this prompt, or
 // below the session's low bound.
-func cacheRangeTarget(sumP, sumRep, prompt, real int64, low, high float64, lowerAbove bool, remaining int) int64 {
+func cacheRangeTarget(sumP, sumRep, prompt, real int64, low, high, roundCap float64, lowerAbove bool, remaining int) int64 {
 	total := sumP + prompt
 	if total <= 0 || prompt <= 0 {
 		return real
@@ -189,7 +189,7 @@ func cacheRangeTarget(sumP, sumRep, prompt, real int64, low, high float64, lower
 	case cur < lowGoal:
 		need := int64(math.Ceil((low/100*projP - projRep) / float64(steps)))
 		want := ceilBlock(real + max(need, 0))
-		want = min(want, floorBlock(highGoal-sumRep), floorBlock(prompt))
+		want = min(want, floorBlock(highGoal-sumRep), floorBlock(int64(roundCap/100*float64(prompt))))
 		return max(want, real)
 	case lowerAbove && cur > highGoal:
 		cut := int64(math.Ceil((projRep - high/100*projP) / float64(steps)))
@@ -234,7 +234,7 @@ func (c *mistralCacheRange) plan(q *cacheRangeRequest, prompt, real int64, now t
 	case seen < st.RealRounds:
 		lg.Reason = "warmup"
 	default:
-		reported = cacheRangeTarget(sumP, sumRe, prompt, real, st.LowPercent, st.HighPercent, st.LowerAbove, target-seen)
+		reported = cacheRangeTarget(sumP, sumRe, prompt, real, st.LowPercent, st.HighPercent, st.RoundCap(), st.LowerAbove, target-seen)
 		switch {
 		case reported > real && seen+1 < target:
 			lg.Reason, lg.Applied = "ramping", true

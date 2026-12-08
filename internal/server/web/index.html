@@ -102,7 +102,7 @@
 <div class="head-row"><h2>VIP 会话缓存率</h2><span class="muted small" id="ov-cache-range-sub"></span></div>
 <div class="table-wrap"><table class="table" id="ov-cache-range"><thead><tr><th>会话</th><th>模型 / 账号</th><th>轮次</th><th>真实缓存率</th><th>客户端缓存率</th><th>补贴 Token</th><th>最近</th></tr></thead><tbody></tbody></table></div>
 <p class="muted small" id="ov-cache-range-drops"></p>
-<p class="muted small">客户端缓存率只改响应最终 usage 里的 cached_tokens，按会话总缓存率（Σ客户端缓存 / Σ提示）计算（补贴时不低于真实值、不超过本次提示；开启「高于区间时下压」后，高于上限的会话会被压回上限附近）；提示/输出/总 Token、日志、统计、额度与费用均为上游真实值。会话空闲超时或服务重启后从零开始。</p>
+<p class="muted small">客户端缓存率只改响应最终 usage 里的 cached_tokens，按会话总缓存率（Σ客户端缓存 / Σ提示）计算（补贴时不低于真实值、不超过本次提示 × 单轮最高缓存率；开启「高于区间时下压」后，高于上限的会话会被压回上限附近）；提示/输出/总 Token、日志、统计、额度与费用均为上游真实值。会话空闲超时或服务重启后从零开始。</p>
 </div>
 <div class="panel hidden" id="ov-factory-accounts-panel">
         <div class="head-row"><h2>各账号使用额度统计</h2><span class="muted small" id="ov-factory-accounts-sub">按官方单价 × 记录到的 token 估算（非上游账单）</span></div>
@@ -1360,14 +1360,15 @@
           <label for="mistral-chat-metadata-client">client_name 值</label><input id="mistral-chat-metadata-client" placeholder="留空则不发送" autocomplete="off"><span></span><span class="hint">可选，仅接受 <code>vibe_programmatic</code>，用于同时模拟官方客户端的 client_name；留空只发 call_source。报告记录单独发 client_name 无效，但两者同时存在与官方一致。</span></div>
         <div class="hidden" id="mistral-vip-settings">
           <h3>VIP 会话缓存率区间</h3>
-          <p class="muted small">仅 Mistral VIP 池，默认关闭。按会话（客户端固定传入的 X-Session-Id / prompt_cache_key 等）统计<b>返回给客户端</b>的会话总缓存率（Σ客户端缓存 / Σ提示，不是每轮平均）。前几轮如实返回，之后逐轮调高该次响应最终 usage 里的 cached_tokens，使会话总缓存率在「第几轮达标」那一轮进入区间并保持。报告值不低于真实值、不超过本次提示；提示/输出/总 Token 不变；真实缓存率高于上限时默认如实返回，只有打开「高于区间时下压」才会往下改。日志、统计、额度与费用仍按真实值，补贴量在概览与请求日志里单独标出。多段 data 的 SSE 事件不改写，按真实值记录。</p>
+          <p class="muted small">仅 Mistral VIP 池，默认关闭。按会话（客户端固定传入的 X-Session-Id / prompt_cache_key 等）统计<b>返回给客户端</b>的会话总缓存率（Σ客户端缓存 / Σ提示，不是每轮平均）。前几轮如实返回，之后逐轮调高该次响应最终 usage 里的 cached_tokens，使会话总缓存率在「第几轮达标」那一轮进入区间并保持。报告值不低于真实值、补贴时不超过本次提示 × 单轮最高缓存率（默认 98%）；提示/输出/总 Token 不变；真实缓存率高于上限时默认如实返回，只有打开「高于区间时下压」才会往下改。日志、统计、额度与费用仍按真实值，补贴量在概览与请求日志里单独标出。多段 data 的 SSE 事件不改写，按真实值记录。</p>
           <div class="form">
             <label for="mvip-cr-enabled">启用区间</label><label class="check"><input type="checkbox" id="mvip-cr-enabled">开启</label>
             <label for="mvip-cr-window">会话空闲重置（分钟）</label><input id="mvip-cr-window" type="number" min="1" max="1440" step="1"><span></span><span class="hint">默认30；1–1440。会话超过这么久没有请求，下一次请求按新会话从第 1 轮重新统计。只在内存中，重启后重新累计；概览也统计这段时间。</span>
-            <label for="mvip-cr-min">第几轮达标</label><input id="mvip-cr-min" type="number" min="0" max="1000" step="1"><span></span><span class="hint">默认5；如实轮之后逐轮爬升，到这一轮会话总缓存率进入区间（不早于如实轮之后的第一轮）。前几轮真实缓存太低、单轮补到 100% 也追不上时，之后继续补直到进入区间。</span>
+            <label for="mvip-cr-min">第几轮达标</label><input id="mvip-cr-min" type="number" min="0" max="1000" step="1"><span></span><span class="hint">默认5；如实轮之后逐轮爬升，到这一轮会话总缓存率进入区间（不早于如实轮之后的第一轮）。前几轮真实缓存太低、单轮补到「单轮最高缓存率」也追不上时，之后继续补直到进入区间。</span>
             <label for="mvip-cr-real">前几轮如实</label><input id="mvip-cr-real" type="number" min="0" max="100" step="1"><span></span><span class="hint">默认2；每个会话的前几次请求总是返回真实缓存。</span>
             <label for="mvip-cr-low">区间下限（%）</label><input id="mvip-cr-low" type="number" min="0.1" max="99.9" step="0.1">
             <label for="mvip-cr-high">区间上限（%）</label><input id="mvip-cr-high" type="number" min="0.1" max="99.9" step="0.1"><span></span><span class="hint">默认80%–85%；需 0 &lt; 下限 ≤ 上限 &lt; 100。</span>
+            <label for="mvip-cr-round">单轮最高缓存率（%）</label><input id="mvip-cr-round" type="number" min="0.1" max="100" step="0.1"><span></span><span class="hint">默认98；下限–100。补贴时单轮返回的缓存最多到本次提示的这个比例；真实缓存本来就更高的轮次照实返回，不受此限制。</span>
             <label for="mvip-cr-fallback">包含推断会话</label><label class="check"><input type="checkbox" id="mvip-cr-fallback">开启</label><span></span><span class="hint">默认只对客户端显式传入的会话标识生效；按消息内容推断的身份可能把不同会话合并，谨慎开启。</span>
             <label for="mvip-cr-lower">高于区间时下压</label><label class="check"><input type="checkbox" id="mvip-cr-lower">开启</label><span></span><span class="hint">默认关闭：会话总缓存率高于上限时如实返回。开启后把返回给客户端的 cached_tokens 压回上限附近（单次不低于本次提示 × 下限、不高于真实值），客户端看到的缓存会少于真实值，按缓存计费的下游会多计费。仅在区间启用时生效。</span>
           </div>

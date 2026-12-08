@@ -104,11 +104,25 @@ type MistralCacheRange struct {
 	// HighPercent (each response stays at least LowPercent of its prompt).
 	// Off by default: above the range the real value is reported.
 	LowerAbove bool `json:"lowerAbove"`
+	// MaxRoundPercent caps a raised response at this share of its prompt; a
+	// response whose real cache is already higher is still reported as is.
+	// 0 (configs saved before the field existed) means 98.
+	MaxRoundPercent float64 `json:"maxRoundPercent"`
+}
+
+const defaultCacheRangeMaxRoundPercent = 98
+
+// RoundCap is the effective MaxRoundPercent.
+func (r MistralCacheRange) RoundCap() float64 {
+	if r.MaxRoundPercent > 0 {
+		return r.MaxRoundPercent
+	}
+	return defaultCacheRangeMaxRoundPercent
 }
 
 // DefaultMistralCacheRange is what an unsaved VIP pool uses (disabled).
 func DefaultMistralCacheRange() MistralCacheRange {
-	return MistralCacheRange{WindowMin: 30, MinRequests: 5, RealRounds: 2, LowPercent: 80, HighPercent: 85}
+	return MistralCacheRange{WindowMin: 30, MinRequests: 5, RealRounds: 2, LowPercent: 80, HighPercent: 85, MaxRoundPercent: defaultCacheRangeMaxRoundPercent}
 }
 
 // EffectiveCacheRange is the saved range, or the disabled defaults.
@@ -145,6 +159,8 @@ func cacheRangeError(name string, r *MistralCacheRange) error {
 		return fmt.Errorf("%s.cacheRange.realRounds must be 0–100", name)
 	case !(r.LowPercent > 0 && r.LowPercent <= r.HighPercent && r.HighPercent < 100):
 		return fmt.Errorf("%s.cacheRange needs 0 < lowPercent ≤ highPercent < 100", name)
+	case r.MaxRoundPercent != 0 && (r.MaxRoundPercent < r.LowPercent || r.MaxRoundPercent > 100):
+		return fmt.Errorf("%s.cacheRange.maxRoundPercent must be lowPercent–100", name)
 	}
 	return nil
 }

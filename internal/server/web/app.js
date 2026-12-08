@@ -1893,12 +1893,14 @@ async function loadSettings() {
   $('#mistral-vip-settings').classList.toggle('hidden', !vip);
   if (vip) {
     const cr = { enabled: false, windowMin: 30, minRequests: 5, realRounds: 2, lowPercent: 80, highPercent: 85, includeFallback: false, lowerAbove: false, ...(s.mistral?.cacheRange || {}) };
+    if (!cr.maxRoundPercent) cr.maxRoundPercent = 98;
     $('#mvip-cr-enabled').checked = !!cr.enabled;
     $('#mvip-cr-window').value = cr.windowMin;
     $('#mvip-cr-min').value = cr.minRequests;
     $('#mvip-cr-real').value = cr.realRounds;
     $('#mvip-cr-low').value = cr.lowPercent;
     $('#mvip-cr-high').value = cr.highPercent;
+    $('#mvip-cr-round').value = cr.maxRoundPercent;
     $('#mvip-cr-fallback').checked = !!cr.includeFallback;
   $('#mvip-cr-lower').checked = !!cr.lowerAbove;
     $('#mvip-max-sessions').value = s.mistral?.maxSessionsPerAccount ?? 0;
@@ -1987,8 +1989,9 @@ $('#btn-save-settings').addEventListener('click', async () => {
       chatMetadata: { mode: planMode, callSource: planMode === 'off' ? '' : (callSource || 'vibe_code'), clientName: planMode === 'off' ? '' : clientName } };
     if (pool === 'mistral-vip') {
       const n = (id) => Number($(id).value);
-      const cacheRange = { enabled: $('#mvip-cr-enabled').checked, windowMin: n('#mvip-cr-window'), minRequests: n('#mvip-cr-min'), realRounds: n('#mvip-cr-real'), lowPercent: n('#mvip-cr-low'), highPercent: n('#mvip-cr-high'), includeFallback: $('#mvip-cr-fallback').checked, lowerAbove: $('#mvip-cr-lower').checked };
+      const cacheRange = { enabled: $('#mvip-cr-enabled').checked, windowMin: n('#mvip-cr-window'), minRequests: n('#mvip-cr-min'), realRounds: n('#mvip-cr-real'), lowPercent: n('#mvip-cr-low'), highPercent: n('#mvip-cr-high'), includeFallback: $('#mvip-cr-fallback').checked, lowerAbove: $('#mvip-cr-lower').checked, maxRoundPercent: n('#mvip-cr-round') };
       if (!(cacheRange.lowPercent > 0 && cacheRange.lowPercent <= cacheRange.highPercent && cacheRange.highPercent < 100)) { toast('缓存率区间需满足 0 < 下限 ≤ 上限 < 100'); return; }
+      if (!(cacheRange.maxRoundPercent >= cacheRange.lowPercent && cacheRange.maxRoundPercent <= 100)) { toast('单轮最高缓存率须在 下限–100 之间'); return; }
       if (!Number.isInteger(cacheRange.windowMin) || cacheRange.windowMin < 1 || cacheRange.windowMin > 1440) { toast('会话空闲重置须为 1–1440 分钟'); return; }
       const maxSessions = n('#mvip-max-sessions');
       if (!Number.isInteger(maxSessions) || maxSessions < 0) { toast('每账号会话上限须为非负整数（0 不限）'); return; }

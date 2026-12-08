@@ -51,6 +51,7 @@ vm.runInContext(source.slice(source.indexOf('async function loadSettings()'), so
   assert.equal(node('#mvip-cr-enabled').checked, true);
   assert.equal(node('#mvip-cr-window').value, 45);
   assert.equal(node('#mvip-cr-low').value, 82);
+  assert.equal(node('#mvip-cr-round').value, 98, 'a config saved before the field shows the default');
   assert.equal(node('#mvip-max-sessions').value, 6);
   assert.equal(node('#mvip-deprioritize').checked, false);
   assert.equal(node('#mvip-cr-lower').checked, true);
@@ -62,7 +63,7 @@ vm.runInContext(source.slice(source.indexOf('async function loadSettings()'), so
   await save();
   let put = calls.find(x => x.method === 'PUT');
   assert.equal(put.url, '/api/settings?provider=mistral-vip');
-  assert.deepEqual(put.body.mistral.cacheRange, { enabled: true, windowMin: 45, minRequests: 3, realRounds: 1, lowPercent: 82, highPercent: 88, includeFallback: false, lowerAbove: false });
+  assert.deepEqual(put.body.mistral.cacheRange, { enabled: true, windowMin: 45, minRequests: 3, realRounds: 1, lowPercent: 82, highPercent: 88, includeFallback: false, lowerAbove: false, maxRoundPercent: 98 });
   assert.equal(put.body.mistral.maxSessionsPerAccount, 8);
   assert.equal(put.body.mistral.deprioritizeDropping, false);
 
@@ -72,6 +73,11 @@ vm.runInContext(source.slice(source.indexOf('async function loadSettings()'), so
   assert.ok(!calls.some(x => x.method === 'PUT'), 'an inverted range is not saved');
   assert.match(c.toasts.at(-1), /下限 ≤ 上限/);
   node('#mvip-cr-low').value = '82';
+  node('#mvip-cr-round').value = '81';
+  calls.length = 0;
+  await save();
+  assert.ok(!calls.some(x => x.method === 'PUT'), 'a round cap below the low bound is not saved');
+  node('#mvip-cr-round').value = '98';
 
   // The original Mistral pool never sends or shows VIP-only settings.
   c.pool = 'mistral';

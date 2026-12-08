@@ -26,14 +26,15 @@ func TestCacheRangeTarget(t *testing.T) {
 		{"first subsidized request reaches low", 0, 0, 10000, 1000, 1, 8000},
 		{"rounded up to a block", 10000, 9000, 10000, 0, 1, 7040},
 		{"already in range keeps real", 10000, 8000, 10000, 8000, 1, 8000},
-		{"capped at this prompt", 100000, 0, 1000, 0, 1, 960},
+		{"capped at 98% of this prompt", 100000, 0, 10000, 0, 1, 9792},
+		{"a real value above the cap stands", 100000, 0, 10000, 9900, 1, 9900},
 		{"never below real", 100000, 0, 1000, 1000, 1, 1000},
 		{"no prompt", 0, 0, 0, 0, 1, 0},
 		// three rounds left: (80% of 50000 - 12000 - 3*6000) / 3 = 3334 extra
 		{"ramp spreads the gap over the rounds left", 20000, 12000, 10000, 6000, 3, 9344},
-		{"ramp still capped at this prompt", 10000, 0, 10000, 0, 2, 9984},
+		{"ramp still capped at 98% of this prompt", 10000, 0, 10000, 0, 2, 9792},
 	} {
-		if got := cacheRangeTarget(tc.sumP, tc.sumRep, tc.prompt, tc.r, 80, 85, false, tc.remaining); got != tc.want {
+		if got := cacheRangeTarget(tc.sumP, tc.sumRep, tc.prompt, tc.r, 80, 85, 98, false, tc.remaining); got != tc.want {
 			t.Errorf("%s: got %d want %d", tc.name, got, tc.want)
 		}
 	}
@@ -49,10 +50,10 @@ func TestCacheRangeTargetLowerAbove(t *testing.T) {
 		{"far above is lowered but not below low of this prompt", 40000, 38000, 10000, 9500, true, 8000},
 		{"near the edge lands at high, block aligned", 40000, 34000, 10000, 9500, true, 8448},
 		{"in range is untouched", 40000, 33000, 10000, 8400, true, 8400},
-		{"below range still raises", 40000, 0, 10000, 0, true, 9984},
+		{"below range still raises", 40000, 0, 10000, 0, true, 9792},
 		{"never above real", 40000, 38000, 10000, 8100, true, 8000},
 	} {
-		if got := cacheRangeTarget(tc.sumP, tc.sumRep, tc.prompt, tc.r, 80, 85, tc.lower, 1); got != tc.want {
+		if got := cacheRangeTarget(tc.sumP, tc.sumRep, tc.prompt, tc.r, 80, 85, 98, tc.lower, 1); got != tc.want {
 			t.Errorf("%s: got %d want %d", tc.name, got, tc.want)
 		}
 	}
@@ -166,6 +167,39 @@ func TestCacheRangeLedgerGrowingPromptsReachRangeByTargetRound(t *testing.T) {
 			t.Fatalf("round %d session total %v", i+1, r)
 		}
 		now = now.Add(2 * time.Minute)
+	}
+}
+
+func TestCacheRangeLedgerRoundCap(t *testing.T) {
+	for _, capPct := range []float64{0, 95} {
+		c := newMistralCacheRange()
+		now := time.Unix(1_800_000_000, 0)
+		raised := false
+		for i := 0; i < 20; i++ {
+			q := cacheRangeTestRequest(true)
+			q.settings.MaxRoundPercent = capPct
+			got := c.observe(q, 10000, 2000, now)
+			c.confirm(q, 10000, true, now)
+			if float64(got) > 10000*q.settings.RoundCap()/100 {
+				t.Fatalf("cap %v round %d reported %d", capPct, i+1, got)
+			}
+			raised = raised || got > 2000
+			now = now.Add(time.Minute)
+		}
+		if !raised {
+			t.Fatalf("cap %v never raised", capPct)
+		}
+	}
+	// A real value above the cap is never lowered by it.
+	c := newMistralCacheRange()
+	now := time.Unix(1_800_000_000, 0)
+	for i := 0; i < 8; i++ {
+		q := cacheRangeTestRequest(true)
+		q.settings.HighPercent = 99
+		if got := c.observe(q, 10000, 9950, now); got != 9950 {
+			t.Fatalf("round %d changed a 99.5%% real value: %d", i+1, got)
+		}
+		c.confirm(q, 10000, true, now)
 	}
 }
 
@@ -421,10 +455,10 @@ func TestMistralVIPCacheRangeEndToEnd(t *testing.T) {
 		want             int64
 	}{
 		{"chat json warmup", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, 1000},
-		{"chat json", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, 9984},
-		{"chat stream", "/v1/chat/completions", `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`, 9984},
-		{"responses json", "/v1/responses", `{"model":"m","input":"hi"}`, 9984},
-		{"responses stream", "/v1/responses", `{"model":"m","stream":true,"input":"hi"}`, 9088},
+		{"chat json", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, 9792},
+		{"chat stream", "/v1/chat/completions", `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`, 9792},
+		{"responses json", "/v1/responses", `{"model":"m","input":"hi"}`, 9792},
+		{"responses stream", "/v1/responses", `{"model":"m","stream":true,"input":"hi"}`, 9664},
 	}
 	for _, st := range steps {
 		code, body := e.post(t, st.path, st.body, vip)
@@ -468,7 +502,7 @@ func TestMistralVIPCacheRangeEndToEnd(t *testing.T) {
 		t.Fatalf("overview: %s", w.Body)
 	}
 	cr := ov.CacheRange
-	if cr.Requests != 5 || cr.Applied != 4 || cr.RealCached != 5000 || cr.ReportedCached != 1000+3*9984+9088 || cr.SubsidyTokens != 3*8984+8088 || cr.Sessions != 1 || len(cr.Recent) != 1 || len(cr.Recent[0].ID) != 12 || cr.Recent[0].AccountName != "v1" {
+	if cr.Requests != 5 || cr.Applied != 4 || cr.RealCached != 5000 || cr.ReportedCached != 1000+3*9792+9664 || cr.SubsidyTokens != 3*8792+8664 || cr.Sessions != 1 || len(cr.Recent) != 1 || len(cr.Recent[0].ID) != 12 || cr.Recent[0].AccountName != "v1" {
 		t.Fatalf("overview numbers: %+v", cr)
 	}
 	w = httptest.NewRecorder()
@@ -624,7 +658,7 @@ func TestMistralVIPSettingsRoundTrip(t *testing.T) {
 	}
 	before := e.s.cfg.Get()
 	doc := get(config.ProviderMistralVIP)
-	cr := config.MistralCacheRange{Enabled: true, WindowMin: 45, MinRequests: 3, RealRounds: 1, LowPercent: 82, HighPercent: 86, IncludeFallback: true, LowerAbove: true}
+	cr := config.MistralCacheRange{Enabled: true, WindowMin: 45, MinRequests: 3, RealRounds: 1, LowPercent: 82, HighPercent: 86, IncludeFallback: true, LowerAbove: true, MaxRoundPercent: 97}
 	sessions, deprioritize := 4, false
 	doc.Mistral.CacheRange, doc.Mistral.MaxSessionsPerAccount, doc.Mistral.DeprioritizeDropping = &cr, &sessions, &deprioritize
 	doc.Routing.ConcurrencyWaitMs = 12345

@@ -38,8 +38,9 @@ polling budget, binding LRU and statistics.
 ## Session cache range ("reported cache")
 
 `mistralVip.cacheRange = {enabled, windowMin, minRequests, realRounds,
-lowPercent, highPercent, includeFallback, lowerAbove}`; unsaved default is
-disabled 30/5/2/80/85/false/false. Validation: windowMin 1–1440, minRequests 0–1000,
+lowPercent, highPercent, includeFallback, lowerAbove, maxRoundPercent}`; unsaved
+default is disabled 30/5/2/80/85/false/false/98; a saved `maxRoundPercent: 0`
+(older configs) means 98 (`RoundCap()`), otherwise it must be low–100. Validation: windowMin 1–1440, minRequests 0–1000,
 realRounds 0–100, `0 < low ≤ high < 100`. Only the VIP save branch writes it.
 
 Per request (`internal/server/mistral_cache_range.go`):
@@ -55,12 +56,12 @@ Per request (`internal/server/mistral_cache_range.go`):
    target − seen` (≥ 1). Rates are the session total `Σreported / Σprompt`,
    never a per-round average. A session idle ≥ `windowMin` minutes restarts
    at round 1 (checked on plan and commit).
-3. `cacheRangeTarget(sumP, sumRep, prompt, real, low, high, lowerAbove, remaining)`
+3. `cacheRangeTarget(sumP, sumRep, prompt, real, low, high, roundCap, lowerAbove, remaining)`
    projects the remaining rounds as copies of this one
    (`projP = sumP + remaining·prompt`, `projRep = sumRep + remaining·real`):
    - session total including this request below `low`: extra
      `= ceil((low·projP − projRep) / remaining)`, `want = ceil64(real + extra)`
-     capped at `floor64(high·(sumP+prompt) − sumRep)` and `floor64(prompt)`,
+     capped at `floor64(high·(sumP+prompt) − sumRep)` and `floor64(roundCap·prompt)`,
      never below `real` (`ramping` before the target round, `subsidized` at or
      after it);
    - `lowerAbove` and above `high`: cut `= ceil((projRep − high·projP) /
@@ -81,7 +82,7 @@ Per request (`internal/server/mistral_cache_range.go`):
 
 Invariants (tests: `mistral_cache_range_test.go`):
 
-- With `lowerAbove` off (default): reported ≥ real, never above the prompt,
+- With `lowerAbove` off (default): reported ≥ real, a raise never above `roundCap` of the prompt (a higher real value stands),
   and never pushes the session total above `high`. Rounds ≤ realRounds are
   real; the session total climbs each round up to the target round and is in
   `[low, high]` from it whenever reachable.
