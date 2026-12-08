@@ -38,6 +38,17 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral Chat 空 annotations 全模型清除（2026-12-08 15:42 UTC，b646fd7）
+
+- 背景：客户 12-06 用 GLM 5.4 报 422 `bad_response_status_code`。查 `6619ae8` 上线后（12-07 03:15 起）`zai-glm-5-4` 共 91 次：85 成功；2 次 422 是长会话历史里 assistant 文本块带 `annotations:[]`（`messages.168…198.assistant.content.[other].N.text.annotations` / `extra_forbidden`）；3 次本地 400（211 字节小请求，参数被本地明确拒绝，请求体未留存，原因无法还原）；1 次 503（Vibe Key 403/1912 正常冷却换号后，下一个号 402 `billing_payment_failure`）。临时 Key 实测空注解在 GLM 5.4/5.3/5.3 Flash、mistral-small/medium 全部 422，真实 url_citation 同样 422，是 Mistral Chat 文本块 schema 的通用限制；`thinking`/`store`/`reasoning_effort:none` 与 Responses 均已 200。
+- `b646fd7`：新增 `mistralAssistantEmptyAnnotations`，所有模型的 Chat assistant 顶层文本块清除 `annotations:null/[]`；真实引用、user/system、嵌套 thinking、Responses/FIM 不变，重复字段仍本地 400。新增按模型的 mock HTTP 测试（去掉修复即复现 422），`go vet ./...`、`go build ./...`、`go test ./...`（32 包）通过。
+- 构建：`git archive b646fd7`（1012 文件，scp 后 SHA256 校验）→ `/home/ubuntu/project/account-pool-balancer-releases/20261208T154056Z-b646fd7/`；**15:41:55.5–15:42:03.3** 构建 `account-pool-balancer:release-20261208T154056Z-b646fd7`（`sha256:e1f6ddad…`，OCI revision `b646fd7`；标签顺序与以往 `release-<sha>-<ts>` 不同，仅命名差异）。旧镜像保留为 `rollback-20261208T154056Z`（= `0588eca`）。新旧 Compose 有效配置只差 image 一行。
+- 切换：**15:42:39.8** 停旧实例，**15:42:42.5** 一致备份完成（`data.tgz` 92,280,395 字节，SHA256 前16位 `105db902b85f876a`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`），存 `/home/ubuntu/backups/account-pool-balancer/20261208T154056Z-mistral-annotations-b646fd7/`（0700）；**15:42:42.8** 新实例启动，**15:42:43.0** 宿主机首次健康（停机约 3.2 秒），**15:43:13** Docker healthy（0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在）。
+- 验收：`ai-internal` 别名保留 `account-pool-balancer`、`opendesign-balancer`；`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；revision 7182、329 账号、22 下游 Key、无残留 `tmp-` Key；启动日志无 panic/fatal/corrupt。公网 healthz 本轮未单独检查。
+- 真实验证（临时 Mistral 下游 Key `tmp-glm54-verify`，用后删除，clientKeys 回到 22）：GLM 5.4 空注解历史（非流/流式/null/40 轮长历史）、GLM 5.3、mistral-small、DeepSeek 空注解、GLM 5.4 `thinking+store+effort none`、GLM 5.4 Responses，共 10 次全部 200。
+- 未处理：真实非空引用仍会被上游 422（按约定不丢语义）；3 次本地 400 的具体参数未知；402 欠费号属账号问题。
+- 回退：把项目目录 `deploy-image.override.yml` 的 image 改回 `account-pool-balancer:rollback-20261208T154056Z`，`docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后写入。
+
 ## Mistral VIP「高于区间时下压」开关（2026-12-08 11:19 UTC，0588eca）
 
 - 内容：`mistralVip.cacheRange.lowerAbove`（默认关闭）。开启后窗口缓存率高于上限的会话把返回给客户端的 `cached_tokens` 压回上限附近（单次 ∈ [下限×提示, 上限×提示] 且 ≤ 真实值），低于/区间内行为不变；概览分开统计补贴与下压，请求日志显示带符号的调整量。提交前 `go vet ./...`、`go test ./...`、相关 `-race`、18 个 node web 测试通过；本地浏览器核对开关保存/刷新保留、只写 VIP 块、原 Mistral 池不显示。
