@@ -38,6 +38,16 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral VIP 允许与原池共用 Key + 复制 45 个启用账号（2026-12-08 17:14 UTC，eb4fa3b）
+
+- 背景：用户要求把原 Mistral 池的启用账号复制到 Mistral VIP，两池共用。第一次经管理 API 复制 45 个全部 400 `runtime key already used by another account`（Key 全局唯一校验），配置未变（revision 7184）。
+- `eb4fa3b`：新增 `config.RuntimeKeyScope`，只把 VIP 池的 Key 单独计入唯一性；同一 Key 可在原池和 VIP 各一个账号，同池内或其他池之间仍拒绝重复；导入覆盖检查用同一范围。新增 config 测试，`go vet ./...`、`go build ./...`、`go test ./...`（32 包）通过。
+- 构建：`git archive eb4fa3b`（1012 文件，SHA256 校验）→ `/home/ubuntu/project/account-pool-balancer-releases/20261208T171332Z-eb4fa3b/`；**17:14:06.5–17:14:14.2** 构建 `account-pool-balancer:release-eb4fa3b-20261208T171332Z`（`sha256:4e25d628…`）。旧镜像保留为 `rollback-20261208T171332Z`（= `b646fd7`）。Compose 有效配置只差 image 一行。
+- 切换：**17:14:18.3** 停旧，**17:14:21.0** 备份完成（`data.tgz` 92,334,168 字节，SHA256 前16位 `b357c5e2e67df7ad`，`gzip -t` 通过）存 `/home/ubuntu/backups/account-pool-balancer/20261208T171332Z-vip-key-scope-eb4fa3b/`；**17:14:21.6** 宿主机首次健康（停机约 3.2 秒），**17:14:52** Docker healthy（0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在）。双内网别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；启动日志无 panic/fatal/corrupt。
+- 复制：先备份 `data/config.json.bak-vipcopy-20261208T171510Z`，经管理 API 按原名、Key、代理、优先级/权重/并发/RPM、邮箱创建 45 个 `mistral-vip` 账号，0 失败、逐字段比对 0 差异；revision 7229，账号 329→374，VIP 3→48（全部启用），原池 144 个（45 启用）不变。
+- 真实验证（临时 VIP/原池下游 Key `tmp-vipcopy-verify`，用后删除，下游 Key 回到 22）：VIP 池 GLM 5.4、DeepSeek 200，日志 provider/group 均为 `mistral-vip`、落到复制号 m3/m4；原池 3 次全部 200。VIP 有 1 次 503：先后落到 m5（402 API 预算用完）和 `studio-shellac-visitor.3@icloud.com`（402 欠费），VIP 每次请求最多试 2 个号，新复制的号还没有额度快照和冷却记录，等额度轮询跑过一轮后会排除。
+- 回退：删除 45 个复制的 VIP 账号即可（或从上述备份恢复 config 后 SIGHUP，会覆盖之后的配置写入）；代码回退把 override image 改回 `rollback-20261208T171332Z`。
+
 ## Mistral Chat 空 annotations 全模型清除（2026-12-08 15:42 UTC，b646fd7）
 
 - 背景：客户 12-06 用 GLM 5.4 报 422 `bad_response_status_code`。查 `6619ae8` 上线后（12-07 03:15 起）`zai-glm-5-4` 共 91 次：85 成功；2 次 422 是长会话历史里 assistant 文本块带 `annotations:[]`（`messages.168…198.assistant.content.[other].N.text.annotations` / `extra_forbidden`）；3 次本地 400（211 字节小请求，参数被本地明确拒绝，请求体未留存，原因无法还原）；1 次 503（Vibe Key 403/1912 正常冷却换号后，下一个号 402 `billing_payment_failure`）。临时 Key 实测空注解在 GLM 5.4/5.3/5.3 Flash、mistral-small/medium 全部 422，真实 url_citation 同样 422，是 Mistral Chat 文本块 schema 的通用限制；`thinking`/`store`/`reasoning_effort:none` 与 Responses 均已 200。
