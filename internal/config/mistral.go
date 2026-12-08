@@ -22,6 +22,16 @@ const (
 	MistralVIPGroup    = ProviderMistralVIP
 )
 
+// RuntimeKeyScope is the identity a runtime key must be unique under. The VIP
+// pool deliberately reuses the original pool's upstream keys, so one key may
+// sit once in each pool but never twice inside the same pool.
+func RuntimeKeyScope(provider, key string) string {
+	if provider == ProviderMistralVIP {
+		return ProviderMistralVIP + "\x00" + key
+	}
+	return key
+}
+
 // IsMistralFamily reports whether provider is served by the Mistral adapters.
 func IsMistralFamily(provider string) bool {
 	return provider == ProviderMistral || provider == ProviderMistralVIP

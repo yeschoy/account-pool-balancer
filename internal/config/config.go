@@ -1741,10 +1741,11 @@ func (c *Config) Normalize() error {
 			}
 			perchUserIDs[a.PerchUserID] = true
 		} else {
-			if runtimeKeys[a.RuntimeKey] {
+			scope := RuntimeKeyScope(a.Provider, a.RuntimeKey)
+			if runtimeKeys[scope] {
 				return fmt.Errorf("accounts[%s]: runtime key already used by another account", a.ID)
 			}
-			runtimeKeys[a.RuntimeKey] = true
+			runtimeKeys[scope] = true
 		}
 		// the key's prefix settles the provider when it names one, so a
 		// swapped key can never leave a stale provider behind; otherwise the

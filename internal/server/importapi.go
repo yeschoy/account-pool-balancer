@@ -528,7 +528,7 @@ func (s *Server) applyStaged(id, action, target string) (string, error) {
 			}
 			// the runtime key moves here, so no other account may keep it
 			for j := range c.Accounts {
-				if j != i && c.Accounts[j].RuntimeKey == st.RuntimeKey {
+				if j != i && config.RuntimeKeyScope(c.Accounts[j].Provider, c.Accounts[j].RuntimeKey) == config.RuntimeKeyScope(a.Provider, st.RuntimeKey) {
 					return errors.New("运行密钥已被账号 " + c.Accounts[j].Name + " 持有，请覆盖该账号")
 				}
 			}

@@ -127,3 +127,28 @@ func TestMistralVIPCacheRangeConfig(t *testing.T) {
 		t.Fatal("old config has no VIP defaults")
 	}
 }
+
+func TestMistralVIPSharesKeysWithMistralOnce(t *testing.T) {
+	const key = "mstrl_sharedexample1234"
+	c := Default()
+	c.Accounts = []Account{
+		{ID: "m", Provider: ProviderMistral, RuntimeKey: key, Enabled: true},
+		{ID: "v", Provider: ProviderMistralVIP, RuntimeKey: key, Enabled: true},
+	}
+	if err := c.Normalize(); err != nil {
+		t.Fatalf("the VIP pool must be able to reuse a Mistral key: %v", err)
+	}
+	if c.Accounts[0].Provider != ProviderMistral || c.Accounts[1].Provider != ProviderMistralVIP || c.Accounts[1].Group != MistralVIPGroup {
+		t.Fatalf("shared key moved pools: %+v", c.Accounts)
+	}
+	for _, p := range []string{ProviderMistral, ProviderMistralVIP} {
+		c.Accounts = []Account{{ID: "a", Provider: p, RuntimeKey: key, Enabled: true}, {ID: "b", Provider: p, RuntimeKey: key, Enabled: true}}
+		if err := c.Normalize(); err == nil {
+			t.Fatalf("a key twice inside %s was accepted", p)
+		}
+	}
+	c.Accounts = []Account{{ID: "a", RuntimeKey: key, Enabled: true}, {ID: "b", Provider: ProviderMistral, RuntimeKey: key, Enabled: true}}
+	if err := c.Normalize(); err == nil {
+		t.Fatal("an undeclared mstrl_ key resolves to Mistral and must still collide there")
+	}
+}
