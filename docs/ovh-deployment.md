@@ -38,6 +38,15 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral VIP「高于区间时下压」开关（2026-12-08 11:19 UTC，0588eca）
+
+- 内容：`mistralVip.cacheRange.lowerAbove`（默认关闭）。开启后窗口缓存率高于上限的会话把返回给客户端的 `cached_tokens` 压回上限附近（单次 ∈ [下限×提示, 上限×提示] 且 ≤ 真实值），低于/区间内行为不变；概览分开统计补贴与下压，请求日志显示带符号的调整量。提交前 `go vet ./...`、`go test ./...`、相关 `-race`、18 个 node web 测试通过；本地浏览器核对开关保存/刷新保留、只写 VIP 块、原 Mistral 池不显示。
+- 构建：`git archive 0588eca`（1012 文件，SHA256 校验）→ `/home/ubuntu/project/account-pool-balancer-releases/20261208T110558Z-0588eca/`；**11:06:27.7–11:06:35.5** 构建 `account-pool-balancer:release-0588eca-20261208T110558Z`（`sha256:e80c1640…`，OCI revision `0588eca`）。旧镜像保留为 `rollback-20261208T110558Z`（= `ee1cb84`）。新旧 Compose 有效配置只差 image 一行。
+- 切换：**11:19:16.0** 停旧实例，**11:19:18.9** 一致备份完成（`data.tgz` 91,971,873 字节，SHA256 前16位 `6f13fc5126c519d3`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`），存 `/home/ubuntu/backups/account-pool-balancer/20261208T110558Z-mistral-vip-lower-0588eca/`（0700）；**11:19:19.2** 新实例启动，**11:19:19.5** 宿主机首次健康（停机约 3.5 秒），**11:19:49** Docker healthy（0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在）。
+- 验收：`ai-internal` 双别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；线上 `/assets/app.js?v=a74ad0fd3d` 含 `lowerAbove`、页面含 `mvip-cr-lower`；revision 7166、329 账号、21 下游 Key、48 个启用 Mistral 号、12 条 Mistral 规则、`chatMetadata=chat-key` 保留；VIP 账号 0、`mistralVip.cacheRange` 未保存（区间与下压均为默认关闭）；启动日志无 panic/fatal。
+- 10 分钟观察（11:19:19–11:29:33，每分钟采样）：Mistral 22 次、Deploy 25 次全部 2xx，错误日志 0 条，全程 healthy、0 重启，CPU <9%，内存 395–534MiB。对照切换前 10 分钟：Mistral 10 次全 2xx、Deploy 28 次（1 次 499）。此时段流量明显低于上午；Deploy 缓存率 74.9%（切换前 81.9%）为小样本波动，本次改动不涉及 Deploy 路径。
+- 未完成：线上仍无 VIP 账号/下游 Key，下压与补贴均无生产样本。
+- 回退：把项目目录 `deploy-image.override.yml` 的 image 改回 `account-pool-balancer:rollback-20261208T110558Z`，`docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；旧版会忽略 `lowerAbove`。不自动用旧 data 覆盖上线后写入。
 ## Mistral VIP 独立号池 + 会话缓存率区间（2026-12-08 09:51 UTC，ee1cb84）
 
 - 内容：新增 `mistral-vip` 独立号池（账号/分组/下游 Key/设置/规则/额度/统计与原 Mistral 池隔离，复用 Mistral 适配器）、VIP 选号的真实缓存改进（新会话每号上限、降级掉缓存账号，只调顺序不拒绝）、会话缓存率区间（**默认关闭**，只抬高返回客户端的 `cached_tokens`，内部日志/统计/额度/费用保持真实）。契约见 `docs/mistral-vip.md` 与 `.trellis/spec/backend/mistral-vip.md`。提交前 `go vet ./...`、`go test ./...`、`-race`（server/pool/config/quota）、18 个 node web 测试通过，本地模拟上游 + 浏览器核对过 VIP 设置往返与原池隔离。
