@@ -50,17 +50,27 @@ Per request (`internal/server/mistral_cache_range.go`):
 2. The decision is taken once, on the first frame with final usage and
    `prompt > 0`; Responses streams only on `response.completed` /
    `response.incomplete`. Order: disabled → fallback identity (unless
-   `includeFallback`) → warmup (`seen < realRounds`) → min-requests (window
-   count `< minRequests`) → `cacheRangeTarget`.
-3. `cacheRangeTarget(sumP, sumRep, prompt, real, low, high, lowerAbove)`:
-   - `lowerAbove` and the window including this request is above `high`:
-     `want = floor64(high·(sumP+prompt) − sumRep)`, clamped to
-     `[ceil64(low·prompt), floor64(high·prompt)]`, then `min(real, ·)`
-     (reason `lowered`, `subsidy < 0`).
-   - else if the window already reaches `low`, report `real`
-     (`in-range` / `above-range`);
-   - else `need = ceil64(low·(sumP+prompt) − sumRep)`, capped at
-     `floor64(high·prompt)`, and never below `real` (`subsidized`).
+   `includeFallback`) → warmup (`seen < realRounds`) → `cacheRangeTarget`.
+   The target round is `max(minRequests, realRounds+1)`; `remaining =
+   target − seen` (≥ 1). Rates are the session total `Σreported / Σprompt`,
+   never a per-round average. A session idle ≥ `windowMin` minutes restarts
+   at round 1 (checked on plan and commit).
+3. `cacheRangeTarget(sumP, sumRep, prompt, real, low, high, lowerAbove, remaining)`
+   projects the remaining rounds as copies of this one
+   (`projP = sumP + remaining·prompt`, `projRep = sumRep + remaining·real`):
+   - session total including this request below `low`: extra
+     `= ceil((low·projP − projRep) / remaining)`, `want = ceil64(real + extra)`
+     capped at `floor64(high·(sumP+prompt) − sumRep)` and `floor64(prompt)`,
+     never below `real` (`ramping` before the target round, `subsidized` at or
+     after it);
+   - `lowerAbove` and above `high`: cut `= ceil((projRep − high·projP) /
+     remaining)`, `want = floor64(real − cut)` clamped to at least
+     `ceil64(low·(sumP+prompt) − sumRep)` and `ceil64(low·prompt)`, then
+     `min(real, ·)` (`lowered`, `subsidy < 0`);
+   - else report `real` (`in-range` / `above-range`).
+   With `remaining = 1` the step closes the whole gap. When even 100% per
+   round cannot reach `low` by the target round (low real rates in the real
+   rounds with equal prompts), it keeps raising afterwards.
    A repeated usage frame in the same request keeps the decided value.
 4. Only `cached_tokens` inside `prompt_tokens_details` / `input_tokens_details`
    (top-level usage or `response.usage`) is spliced; details are created if
@@ -71,20 +81,22 @@ Per request (`internal/server/mistral_cache_range.go`):
 
 Invariants (tests: `mistral_cache_range_test.go`):
 
-- With `lowerAbove` off (default): reported ≥ real, never decreased, never
-  above `high` of that prompt (unless real already is).
+- With `lowerAbove` off (default): reported ≥ real, never above the prompt,
+  and never pushes the session total above `high`. Rounds ≤ realRounds are
+  real; the session total climbs each round up to the target round and is in
+  `[low, high]` from it whenever reachable.
 - With `lowerAbove` on, only sessions above the range are lowered, each
-  response stays within `[low, high]` of its prompt and ≤ real; below/in-range
+  response stays ≥ `low` of its prompt and ≤ real; below/in-range
   behaviour is unchanged.
 - `requestLog.CachedTokens`, `InputTokens`, cost, stats, quota stay real.
-  `reportedCachedTokens` and `cacheRange{applied,reason,round,windowRequests,
+  `reportedCachedTokens` and `cacheRange{applied,reason,round,targetRound,
   rateBefore,rateAfter,realCached,reportedCached,subsidy,subsidyCost}` are added
   only when the range is enabled; `subsidyCost` is real cost − cost at the
   reported cached value from the pool price table.
-- The ledger is memory-only: 64 shards (maphash), LRU 20000 sessions, ≤512
-  events per session, running sums, amortized O(1) pruning. Restart resets
-  windows. Overview walks shards and is admin-only.
-- Overview `cacheRange` (only for `provider=mistral-vip`) exposes window
+- The ledger is memory-only: 64 shards (maphash), LRU 20000 sessions, each
+  session only running sums (no event list), O(1) per request. Idle
+  `windowMin` or a restart resets a session. Overview walks shards and is admin-only.
+- Overview `cacheRange` (only for `provider=mistral-vip`) exposes last-`windowMin`-minutes
   totals, subsidy tokens/cost (raises only), `lowered`/`loweredTokens`/
   `loweredCost`, sessions in/below/above range (session `subsidyTokens` is
   net and may be negative), deprioritized accounts

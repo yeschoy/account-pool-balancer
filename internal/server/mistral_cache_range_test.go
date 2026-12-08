@@ -20,21 +20,24 @@ func TestCacheRangeTarget(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string
 		sumP, sumRep, prompt, r int64
+		remaining               int
 		want                    int64
 	}{
-		{"first subsidized request reaches low", 0, 0, 10000, 1000, 8000},
-		{"rounded up to a block", 10000, 9000, 10000, 0, 7040},
-		{"already in range keeps real", 10000, 8000, 10000, 8000, 8000},
-		{"capped at high of this prompt", 100000, 0, 1000, 0, 832},
-		{"never below real", 100000, 0, 1000, 900, 900},
-		{"no prompt", 0, 0, 0, 0, 0},
+		{"first subsidized request reaches low", 0, 0, 10000, 1000, 1, 8000},
+		{"rounded up to a block", 10000, 9000, 10000, 0, 1, 7040},
+		{"already in range keeps real", 10000, 8000, 10000, 8000, 1, 8000},
+		{"capped at this prompt", 100000, 0, 1000, 0, 1, 960},
+		{"never below real", 100000, 0, 1000, 1000, 1, 1000},
+		{"no prompt", 0, 0, 0, 0, 1, 0},
+		// three rounds left: (80% of 50000 - 12000 - 3*6000) / 3 = 3334 extra
+		{"ramp spreads the gap over the rounds left", 20000, 12000, 10000, 6000, 3, 9344},
+		{"ramp still capped at this prompt", 10000, 0, 10000, 0, 2, 9984},
 	} {
-		if got := cacheRangeTarget(tc.sumP, tc.sumRep, tc.prompt, tc.r, 80, 85, false); got != tc.want {
+		if got := cacheRangeTarget(tc.sumP, tc.sumRep, tc.prompt, tc.r, 80, 85, false, tc.remaining); got != tc.want {
 			t.Errorf("%s: got %d want %d", tc.name, got, tc.want)
 		}
 	}
 }
-
 func TestCacheRangeTargetLowerAbove(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string
@@ -46,10 +49,10 @@ func TestCacheRangeTargetLowerAbove(t *testing.T) {
 		{"far above is lowered but not below low of this prompt", 40000, 38000, 10000, 9500, true, 8000},
 		{"near the edge lands at high, block aligned", 40000, 34000, 10000, 9500, true, 8448},
 		{"in range is untouched", 40000, 33000, 10000, 8400, true, 8400},
-		{"below range still raises", 40000, 0, 10000, 0, true, 8448},
+		{"below range still raises", 40000, 0, 10000, 0, true, 9984},
 		{"never above real", 40000, 38000, 10000, 8100, true, 8000},
 	} {
-		if got := cacheRangeTarget(tc.sumP, tc.sumRep, tc.prompt, tc.r, 80, 85, tc.lower); got != tc.want {
+		if got := cacheRangeTarget(tc.sumP, tc.sumRep, tc.prompt, tc.r, 80, 85, tc.lower, 1); got != tc.want {
 			t.Errorf("%s: got %d want %d", tc.name, got, tc.want)
 		}
 	}
@@ -69,8 +72,8 @@ func TestCacheRangeLedgerLowerAboveSettlesInRange(t *testing.T) {
 		if got > real || got < ceilBlock(prompt*80/100) {
 			t.Fatalf("round %d reported %d outside [80%%, real]", i+1, got)
 		}
-		if i < 5 && got != real {
-			t.Fatalf("round %d changed before warmup/min-requests: %d", i+1, got)
+		if i < 2 && got != real {
+			t.Fatalf("round %d changed during the real rounds: %d", i+1, got)
 		}
 		if q.log.Reason == "lowered" {
 			lowered++
@@ -82,15 +85,14 @@ func TestCacheRangeLedgerLowerAboveSettlesInRange(t *testing.T) {
 		now = now.Add(time.Minute)
 	}
 	if lowered == 0 || last.RateAfter == nil || *last.RateAfter < 0.80 || *last.RateAfter > 0.85 {
-		t.Fatalf("window did not settle in range: lowered=%d %+v", lowered, last)
+		t.Fatalf("session did not settle in range: lowered=%d %+v", lowered, last)
 	}
 	ov := c.overview(func() config.MistralCacheRange {
 		s := config.DefaultMistralCacheRange()
 		s.Enabled, s.LowerAbove = true, true
 		return s
 	}(), now)
-	// The window keeps sliding after the last decision, so allow a hair over.
-	if ov.Sessions != 1 || len(ov.Recent) != 1 || *ov.Recent[0].ReportedRate < 0.80 || *ov.Recent[0].ReportedRate > 0.86 || ov.Recent[0].SubsidyTokens >= 0 {
+	if ov.Sessions != 1 || len(ov.Recent) != 1 || *ov.Recent[0].ReportedRate < 0.80 || *ov.Recent[0].ReportedRate > 0.85 || ov.Recent[0].SubsidyTokens >= 0 {
 		t.Fatalf("session view: %+v", ov.Recent)
 	}
 }
@@ -100,32 +102,99 @@ func cacheRangeTestRequest(explicit bool) *cacheRangeRequest {
 	return &cacheRangeRequest{key: "session-key-0123456789", explicit: explicit, model: "m", settings: st}
 }
 
-func TestCacheRangeLedgerWarmupMinRequestsAndRange(t *testing.T) {
+func TestCacheRangeLedgerRampsSessionTotalIntoRange(t *testing.T) {
 	c := newMistralCacheRange()
 	now := time.Unix(1_800_000_000, 0)
-	const prompt, real = 10000, 2000
+	const prompt, real = 10000, 6000
 	var reasons []string
+	var reported []int64
+	var sumP, sumRe int64
+	prev := 0.0
 	var last *cacheRangeLog
 	for i := 0; i < 45; i++ {
 		q := cacheRangeTestRequest(true)
 		got := c.observe(q, prompt, real, now)
 		c.confirm(q, prompt, true, now)
-		if got < real || got > max(real, floorBlock(prompt*85/100)) {
-			t.Fatalf("round %d reported %d outside [real, 85%%]", i+1, got)
+		sumP, sumRe = sumP+prompt, sumRe+got
+		total := float64(sumRe) / float64(sumP)
+		if *q.log.RateAfter != total {
+			t.Fatalf("round %d rateAfter %v is not the session total %v", i+1, *q.log.RateAfter, total)
 		}
+		if i >= 2 && i < 5 && total <= prev {
+			t.Fatalf("round %d session total did not climb: %v -> %v", i+1, prev, total)
+		}
+		if i >= 4 && (total < 0.80 || total > 0.85) {
+			t.Fatalf("round %d session total %v outside [80%%, 85%%]", i+1, total)
+		}
+		prev = total
 		reasons = append(reasons, q.log.Reason)
+		reported = append(reported, got)
 		last = q.log
 		now = now.Add(time.Minute)
 	}
-	want := []string{"warmup", "warmup", "min-requests", "min-requests", "min-requests", "subsidized"}
-	if strings.Join(reasons[:6], ",") != strings.Join(want, ",") {
-		t.Fatalf("reasons %v", reasons[:6])
+	if want := "warmup,warmup,ramping,ramping,subsidized"; strings.Join(reasons[:5], ",") != want {
+		t.Fatalf("reasons %v", reasons[:5])
 	}
-	if last.RateAfter == nil || *last.RateAfter < 0.80 || *last.RateAfter > 0.85 || last.WindowRequests != 30 {
-		t.Fatalf("window did not settle in range: %+v rate=%v", last, *last.RateAfter)
+	if fmt.Sprint(reported[:5]) != "[6000 6000 9344 9344 9344]" {
+		t.Fatalf("reported %v", reported[:5])
+	}
+	// 45 one-minute rounds span more than the 30-minute idle limit; only a gap restarts.
+	if last.Round != 45 || last.TargetRound != 5 {
+		t.Fatalf("session restarted while active: %+v", last)
 	}
 }
 
+func TestCacheRangeLedgerGrowingPromptsReachRangeByTargetRound(t *testing.T) {
+	c := newMistralCacheRange()
+	now := time.Unix(1_800_000_000, 0)
+	// A cold first round, then the previous prompt cached each time.
+	prompts := []int64{20000, 22000, 24000, 26000, 28000, 30000}
+	var sumP, sumRe int64
+	for i, p := range prompts {
+		real := int64(0)
+		if i > 0 {
+			real = prompts[i-1]
+		}
+		q := cacheRangeTestRequest(true)
+		got := c.observe(q, p, real, now)
+		c.confirm(q, p, true, now)
+		if i < 2 && got != real {
+			t.Fatalf("round %d changed during the real rounds: %d", i+1, got)
+		}
+		sumP, sumRe = sumP+p, sumRe+got
+		if r := float64(sumRe) / float64(sumP); i >= 4 && (r < 0.80 || r > 0.85) {
+			t.Fatalf("round %d session total %v", i+1, r)
+		}
+		now = now.Add(2 * time.Minute)
+	}
+}
+
+func TestCacheRangeLedgerIdleRestart(t *testing.T) {
+	c := newMistralCacheRange()
+	now := time.Unix(1_800_000_000, 0)
+	run := func() *cacheRangeLog {
+		q := cacheRangeTestRequest(true)
+		c.observe(q, 10000, 1000, now)
+		c.confirm(q, 10000, true, now)
+		return q.log
+	}
+	for i := 0; i < 6; i++ {
+		run()
+		now = now.Add(29 * time.Minute)
+	}
+	if lg := run(); lg.Round != 7 || lg.Reason != "subsidized" {
+		t.Fatalf("29-minute gaps restarted the session: %+v", lg)
+	}
+	now = now.Add(31 * time.Minute)
+	lg := run()
+	if lg.Round != 1 || lg.Reason != "warmup" || lg.RateBefore != nil || lg.ReportedCached != 1000 {
+		t.Fatalf("idle session did not restart: %+v", lg)
+	}
+	sh := c.shard("session-key-0123456789")
+	if s := sh.sessions["session-key-0123456789"]; s.seen != 1 || s.sumP != 10000 || s.sumRe != 1000 {
+		t.Fatalf("restarted totals: %+v", s)
+	}
+}
 func TestCacheRangeDecisionCases(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	warm := func(c *mistralCacheRange, explicit bool, real int64) {
@@ -170,6 +239,8 @@ func TestCacheRangeDecisionCases(t *testing.T) {
 	}
 	// A failed rewrite must record the real value, not the planned subsidy.
 	q = cacheRangeTestRequest(true)
+	sh := c.shard(q.key)
+	before := *sh.sessions[q.key]
 	if got := c.observe(q, 10000, 0, now); got == 0 {
 		t.Fatal("expected a subsidy")
 	}
@@ -177,8 +248,7 @@ func TestCacheRangeDecisionCases(t *testing.T) {
 	if q.log.Reason != "rewrite-failed" || q.log.Subsidy != 0 || q.reported != 0 {
 		t.Fatalf("failed rewrite kept the subsidy: %+v", q.log)
 	}
-	sh := c.shard(q.key)
-	if s := sh.sessions[q.key]; s.events[len(s.events)-1].reported != 0 {
+	if s := sh.sessions[q.key]; s.sumRe != before.sumRe || s.sumP != before.sumP+10000 {
 		t.Fatal("ledger recorded an unsent subsidy")
 	}
 }
@@ -351,10 +421,10 @@ func TestMistralVIPCacheRangeEndToEnd(t *testing.T) {
 		want             int64
 	}{
 		{"chat json warmup", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, 1000},
-		{"chat json", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, 8448},
-		{"chat stream", "/v1/chat/completions", `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`, 8448},
-		{"responses json", "/v1/responses", `{"model":"m","input":"hi"}`, 8448},
-		{"responses stream", "/v1/responses", `{"model":"m","stream":true,"input":"hi"}`, 8448},
+		{"chat json", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, 9984},
+		{"chat stream", "/v1/chat/completions", `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`, 9984},
+		{"responses json", "/v1/responses", `{"model":"m","input":"hi"}`, 9984},
+		{"responses stream", "/v1/responses", `{"model":"m","stream":true,"input":"hi"}`, 9088},
 	}
 	for _, st := range steps {
 		code, body := e.post(t, st.path, st.body, vip)
@@ -379,7 +449,7 @@ func TestMistralVIPCacheRangeEndToEnd(t *testing.T) {
 		}
 		if rec.CacheRange.Applied {
 			applied++
-			if rec.ReportedCachedTokens == nil || *rec.ReportedCachedTokens != 8448 || rec.CacheRange.Subsidy != 7448 {
+			if rec.ReportedCachedTokens == nil || *rec.ReportedCachedTokens != 1000+rec.CacheRange.Subsidy || rec.CacheRange.Subsidy <= 0 {
 				t.Fatalf("subsidy not logged: %+v", rec.CacheRange)
 			}
 		} else if rec.ReportedCachedTokens != nil || rec.CacheRange.Reason != "warmup" {
@@ -398,7 +468,7 @@ func TestMistralVIPCacheRangeEndToEnd(t *testing.T) {
 		t.Fatalf("overview: %s", w.Body)
 	}
 	cr := ov.CacheRange
-	if cr.Requests != 5 || cr.Applied != 4 || cr.RealCached != 5000 || cr.ReportedCached != 1000+4*8448 || cr.SubsidyTokens != 4*7448 || cr.Sessions != 1 || len(cr.Recent) != 1 || len(cr.Recent[0].ID) != 12 || cr.Recent[0].AccountName != "v1" {
+	if cr.Requests != 5 || cr.Applied != 4 || cr.RealCached != 5000 || cr.ReportedCached != 1000+3*9984+9088 || cr.SubsidyTokens != 3*8984+8088 || cr.Sessions != 1 || len(cr.Recent) != 1 || len(cr.Recent[0].ID) != 12 || cr.Recent[0].AccountName != "v1" {
 		t.Fatalf("overview numbers: %+v", cr)
 	}
 	w = httptest.NewRecorder()
@@ -469,8 +539,8 @@ func TestMistralVIPCacheRangeLowerAboveEndToEnd(t *testing.T) {
 			}
 		}
 	})
-	t.Run("on pulls the window back to the range", func(t *testing.T) {
-		e := run(t, true, []int64{9500, 8000, 8000, 8448, 8448})
+	t.Run("on pulls the session total back to the range", func(t *testing.T) {
+		e := run(t, true, []int64{9500, 8000, 8000, 8448, 8512})
 		lowered := 0
 		for _, rec := range vipRequestLogs(t, e, config.ProviderMistralVIP) {
 			if rec.CacheRange.Reason == "lowered" {
@@ -492,7 +562,7 @@ func TestMistralVIPCacheRangeLowerAboveEndToEnd(t *testing.T) {
 			t.Fatalf("overview: %s", w.Body)
 		}
 		cr := ov.CacheRange
-		if cr.Lowered != 4 || cr.LoweredTokens != 1500+1500+1052+1052 || cr.Applied != 0 || cr.SubsidyTokens != 0 || cr.RealCached != 5*9500 || cr.InRange != 1 {
+		if cr.Lowered != 4 || cr.LoweredTokens != 1500+1500+1052+988 || cr.Applied != 0 || cr.SubsidyTokens != 0 || cr.RealCached != 5*9500 || cr.InRange != 1 {
 			t.Fatalf("overview numbers: %+v", cr)
 		}
 	})

@@ -1989,7 +1989,7 @@ $('#btn-save-settings').addEventListener('click', async () => {
       const n = (id) => Number($(id).value);
       const cacheRange = { enabled: $('#mvip-cr-enabled').checked, windowMin: n('#mvip-cr-window'), minRequests: n('#mvip-cr-min'), realRounds: n('#mvip-cr-real'), lowPercent: n('#mvip-cr-low'), highPercent: n('#mvip-cr-high'), includeFallback: $('#mvip-cr-fallback').checked, lowerAbove: $('#mvip-cr-lower').checked };
       if (!(cacheRange.lowPercent > 0 && cacheRange.lowPercent <= cacheRange.highPercent && cacheRange.highPercent < 100)) { toast('缓存率区间需满足 0 < 下限 ≤ 上限 < 100'); return; }
-      if (!Number.isInteger(cacheRange.windowMin) || cacheRange.windowMin < 1 || cacheRange.windowMin > 1440) { toast('统计窗口须为 1–1440 分钟'); return; }
+      if (!Number.isInteger(cacheRange.windowMin) || cacheRange.windowMin < 1 || cacheRange.windowMin > 1440) { toast('会话空闲重置须为 1–1440 分钟'); return; }
       const maxSessions = n('#mvip-max-sessions');
       if (!Number.isInteger(maxSessions) || maxSessions < 0) { toast('每账号会话上限须为非负整数（0 不限）'); return; }
       Object.assign(body.mistral, { cacheRange, maxSessionsPerAccount: maxSessions, deprioritizeDropping: $('#mvip-deprioritize').checked });
@@ -2056,7 +2056,7 @@ function cacheRangeCards(c) {
     ['VIP 客户端缓存率', pct(c.reportedRate), `${s.enabled ? '区间 ' + s.lowPercent + '%–' + s.highPercent + '%' + (s.lowerAbove ? '（高于上限下压）' : '') : '区间未开启'} · 近 ${num(c.windowMin)} 分钟 ${num(c.requests)} 次 · 补贴 ${num(c.applied)} 次${c.lowered ? ' · 下压 ' + num(c.lowered) + ' 次' : ''}`],
     ['VIP 真实缓存率', pct(c.realRate), `真实缓存 ${num(c.realCached)} / 提示 ${num(c.promptTokens)} token；日志、统计、额度与费用按真实值`],
     ['VIP 补贴缓存 Token', num(c.subsidyTokens), [c.subsidyCost ? `按本池价格表，客户端少计约 ${c.currency || ''} ${Number(c.subsidyCost).toFixed(4)}` : '无补贴或未配价格', c.loweredTokens ? `下压 ${num(c.loweredTokens)} token${c.loweredCost ? `，客户端多计约 ${c.currency || ''} ${Number(c.loweredCost).toFixed(4)}` : ''}` : ''].filter(Boolean).join(' · ')],
-    ['VIP 会话', `${num(c.sessionsInRange)} / ${num(c.sessions)}`, `区间内 / 窗口内活跃 · 低于下限 ${num(c.sessionsBelow)} · 高于上限 ${num(c.sessionsAbove || 0)} · 降级账号 ${num((c.deprioritizedAccounts || []).length)}`],
+    ['VIP 会话', `${num(c.sessionsInRange)} / ${num(c.sessions)}`, `区间内 / 活跃会话（会话总缓存率） · 低于下限 ${num(c.sessionsBelow)} · 高于上限 ${num(c.sessionsAbove || 0)} · 降级账号 ${num((c.deprioritizedAccounts || []).length)}`],
   ];
 }
 function renderCacheRange(o) {
@@ -2067,8 +2067,8 @@ function renderCacheRange(o) {
   $('#ov-cache-range-sub').textContent = `近 ${c.windowMin} 分钟 · 最近 ${c.recentSessions.length} 个会话；会话列为会话标识摘要前 12 位，不是原文`;
   $('#ov-cache-range tbody').innerHTML = c.recentSessions.map((s) => {
     const rep = s.reportedRate, low = (c.settings?.lowPercent || 0) / 100;
-    return `<tr><td><code>${esc(s.id)}</code></td><td>${esc(s.model || '—')}<div class="acc-sub">${esc(s.accountName || name(s.account) || '—')}</div></td><td class="num">${num(s.requests)} / ${num(s.rounds)}</td><td class="num">${pct(s.realRate)}</td><td class="num"><span class="badge ${rep == null ? '' : rep >= low ? 'ok' : 'warn'}">${pct(rep)}</span></td><td class="num">${num(s.subsidyTokens)}</td><td class="num">${esc(fmtTime(s.lastAt, true))}</td></tr>`;
-  }).join('') || '<tr><td colspan="7" class="empty">窗口内暂无会话</td></tr>';
+    return `<tr><td><code>${esc(s.id)}</code></td><td>${esc(s.model || '—')}<div class="acc-sub">${esc(s.accountName || name(s.account) || '—')}</div></td><td class="num">${num(s.rounds)}</td><td class="num">${pct(s.realRate)}</td><td class="num"><span class="badge ${rep == null ? '' : rep >= low ? 'ok' : 'warn'}">${pct(rep)}</span></td><td class="num">${num(s.subsidyTokens)}</td><td class="num">${esc(fmtTime(s.lastAt, true))}</td></tr>`;
+  }).join('') || '<tr><td colspan="7" class="empty">暂无活跃会话</td></tr>';
   const drops = c.deprioritizedAccounts || [];
   $('#ov-cache-range-drops').textContent = drops.length ? '近期多次在绑定会话上掉缓存、新会话暂时排后的账号：' + drops.map((id, i) => c.deprioritizedNames?.[i] || name(id)).join('、') : '近期没有因掉缓存被降级的账号。';
 }
@@ -2191,7 +2191,7 @@ function requestFirstCell(r) {
   const output = !Number.isFinite(us) ? '输出 —' : `${text <= tool ? '正文' : '工具'} ${num(Math.round(us / 1000))}ms`;
   return `${first}<div class="acc-sub" title="Balancer 首次成功刷新含非空白正文或工具调用的帧，取较早者；不含思考或客户端网络。详见首字分段。">${output}</div>`;
 }
-const CACHE_RANGE_REASON = { subsidized: '已补到区间', lowered: '已压回区间', 'in-range': '已在区间内', 'above-range': '高于上限，如实', warmup: '前几轮如实', 'min-requests': '样本不足，如实', 'fallback-identity': '推断会话，如实', 'rewrite-failed': '改写失败，如实', disabled: '未开启', 'no-prompt': '无提示数' };
+const CACHE_RANGE_REASON = { subsidized: '已补到区间', lowered: '已压回区间', 'in-range': '已在区间内', 'above-range': '高于上限，如实', warmup: '前几轮如实', ramping: '逐轮爬升', 'fallback-identity': '推断会话，如实', 'rewrite-failed': '改写失败，如实', disabled: '未开启', 'no-prompt': '无提示数' };
 // Only the VIP range writes these fields; every other number in the row is real.
 function cacheRangeLogCell(r) {
   if (!r.cacheRange) return '';

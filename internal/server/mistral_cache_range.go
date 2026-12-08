@@ -15,21 +15,23 @@ import (
 	"account-pool-balancer/internal/config"
 )
 
-// The VIP pool's per-session cache-rate range. Each session keeps a rolling
-// window of {prompt, real cached, reported cached}; once it has enough history
-// and its reported window rate is below the range, the final usage of the
-// next response reports more cached tokens (never fewer than the real ones,
-// never more than highPercent of that response's prompt). Above the range the
-// real value is reported, unless lowerAbove asks to pull it back down to
-// highPercent. Only the client's copy of cached_tokens changes; logs,
+// The VIP pool's per-session cache-rate range. The target is the whole
+// session's total rate, sum(reported cached) / sum(prompt), not a per-round
+// average. The first realRounds responses are always real; from the next one
+// the session total is moved toward the range a share of the remaining gap at
+// a time, so it reaches the range by round minRequests (the "target round")
+// and is held there afterwards. A response never reports fewer cached tokens
+// than it really had when raising, nor more than its prompt. Above the range
+// the real value stands unless lowerAbove asks to pull the total back down to
+// highPercent the same gradual way. A session idle for windowMin minutes
+// starts over. Only the client's copy of cached_tokens changes; logs,
 // statistics and quota stay real.
 //
 // The ledger is memory-only and sharded so concurrent sessions never share a
-// lock; each request costs one map lookup and amortized O(1) window pruning.
+// lock; each session is a few running sums, so every request is O(1).
 const (
 	cacheRangeShards      = 64
 	cacheRangeMaxSessions = 20000
-	cacheRangeMaxEvents   = 512
 	cacheRangeBlock       = 64
 	// A warm cache dropping to (almost) nothing on the same bound account.
 	cacheDropPrevRate  = 0.5
@@ -38,17 +40,10 @@ const (
 	cacheDropEvents    = 3
 )
 
-type cacheRangeEvent struct {
-	at                     int64
-	prompt, real, reported int64
-}
-
 type cacheRangeSession struct {
 	key                  string
 	el                   *list.Element
 	seen                 int
-	events               []cacheRangeEvent
-	head                 int
 	sumP, sumReal, sumRe int64
 	lastAt               int64
 	lastReal             float64 // -1 until a request with a prompt was seen
@@ -56,23 +51,23 @@ type cacheRangeSession struct {
 	model                string
 }
 
-func (s *cacheRangeSession) prune(cutoff int64) {
-	for s.head < len(s.events) && s.events[s.head].at < cutoff {
-		s.drop()
-	}
-	if s.head > 32 && s.head*2 > len(s.events) {
-		n := copy(s.events, s.events[s.head:])
-		s.events, s.head = s.events[:n], 0
-	}
+// live reports whether the session is still the same conversation at cutoff
+// (its last response is newer than the idle limit).
+func (s *cacheRangeSession) live(cutoff int64) bool { return s != nil && s.lastAt >= cutoff }
+
+func (s *cacheRangeSession) restart() {
+	s.seen, s.sumP, s.sumReal, s.sumRe, s.lastReal, s.lastAccount = 0, 0, 0, 0, -1, ""
 }
 
-func (s *cacheRangeSession) drop() {
-	e := s.events[s.head]
-	s.sumP, s.sumReal, s.sumRe = s.sumP-e.prompt, s.sumReal-e.real, s.sumRe-e.reported
-	s.head++
+func cacheRangeIdle(st config.MistralCacheRange) time.Duration {
+	return time.Duration(max(st.WindowMin, 1)) * time.Minute
 }
 
-func (s *cacheRangeSession) window() int { return len(s.events) - s.head }
+// cacheRangeTargetRound is the round by which the session total must be in
+// range; it is never earlier than the first round after the real ones.
+func cacheRangeTargetRound(st config.MistralCacheRange) int {
+	return max(st.MinRequests, st.RealRounds+1)
+}
 
 type cacheRangeShard struct {
 	mu       sync.Mutex
@@ -143,7 +138,7 @@ type cacheRangeLog struct {
 	Applied        bool     `json:"applied"`
 	Reason         string   `json:"reason"`
 	Round          int      `json:"round"`
-	WindowRequests int      `json:"windowRequests"`
+	TargetRound    int      `json:"targetRound"`
 	RateBefore     *float64 `json:"rateBefore,omitempty"`
 	RateAfter      *float64 `json:"rateAfter,omitempty"`
 	RealCached     int64    `json:"realCached"`
@@ -171,31 +166,40 @@ func ceilBlock(n int64) int64 {
 }
 
 // cacheRangeTarget is the pure decision: the cached tokens to report for one
-// response. Below the range it raises the value so the window reaches
-// lowPercent, capped at highPercent of this prompt and never below the real
-// value. Above the range it keeps the real value unless lowerAbove is set;
-// then it lowers it so the window returns to highPercent, keeping this
-// response within [lowPercent, highPercent] of its prompt and never above the
-// real value.
-func cacheRangeTarget(sumP, sumRep, prompt, real int64, low, high float64, lowerAbove bool) int64 {
+// response, given the session totals before it. remaining counts the rounds
+// left until the target round, this one included (1 at or after it). The
+// rounds left are assumed to look like this one, and the change needed to put
+// the session total on the range bound after all of them is spread evenly, so
+// the total climbs a step per round and lands in range on the target round
+// whenever a response can carry it. Raising never goes below the real value,
+// above this prompt, or past the session's high bound. Lowering (lowerAbove
+// only) never goes above the real value, below lowPercent of this prompt, or
+// below the session's low bound.
+func cacheRangeTarget(sumP, sumRep, prompt, real int64, low, high float64, lowerAbove bool, remaining int) int64 {
 	total := sumP + prompt
-	if total <= 0 {
+	if total <= 0 || prompt <= 0 {
 		return real
 	}
-	window := float64(sumRep + real)
-	if lowerAbove && window > high/100*float64(total) {
-		want := floorBlock(int64(high/100*float64(total)) - sumRep)
-		lo, hi := ceilBlock(int64(math.Ceil(low/100*float64(prompt)))), floorBlock(int64(high/100*float64(prompt)))
-		lo = min(lo, hi)
-		return min(real, min(max(want, lo), hi))
+	steps := int64(max(remaining, 1))
+	cur := sumRep + real
+	lowGoal := int64(math.Ceil(low / 100 * float64(total)))
+	highGoal := int64(high / 100 * float64(total))
+	projP, projRep := float64(sumP+steps*prompt), float64(sumRep+steps*real)
+	switch {
+	case cur < lowGoal:
+		need := int64(math.Ceil((low/100*projP - projRep) / float64(steps)))
+		want := ceilBlock(real + max(need, 0))
+		want = min(want, floorBlock(highGoal-sumRep), floorBlock(prompt))
+		return max(want, real)
+	case lowerAbove && cur > highGoal:
+		cut := int64(math.Ceil((projRep - high/100*projP) / float64(steps)))
+		want := floorBlock(real - max(cut, 0))
+		floor := max(ceilBlock(lowGoal-sumRep), ceilBlock(int64(math.Ceil(low/100*float64(prompt)))), 0)
+		return min(max(want, floor), real)
 	}
-	if window >= low/100*float64(total) {
-		return real
-	}
-	need := ceilBlock(int64(math.Ceil(low/100*float64(total))) - sumRep)
-	ceiling := floorBlock(int64(high / 100 * float64(prompt)))
-	return max(min(need, ceiling), real)
+	return real
 }
+
 func rate(cached, prompt int64) *float64 {
 	if prompt <= 0 {
 		return nil
@@ -210,14 +214,14 @@ func (c *mistralCacheRange) plan(q *cacheRangeRequest, prompt, real int64, now t
 	st := q.settings
 	sh := c.shard(q.key)
 	sh.mu.Lock()
-	var seen, n int
+	var seen int
 	var sumP, sumRe int64
-	if s := sh.sessions[q.key]; s != nil {
-		s.prune(now.Add(-time.Duration(st.WindowMin) * time.Minute).UnixNano())
-		seen, n, sumP, sumRe = s.seen, s.window(), s.sumP, s.sumRe
+	if s := sh.sessions[q.key]; s.live(now.Add(-cacheRangeIdle(st)).UnixNano()) {
+		seen, sumP, sumRe = s.seen, s.sumP, s.sumRe
 	}
 	sh.mu.Unlock()
-	lg.Round, lg.WindowRequests = seen+1, n
+	target := cacheRangeTargetRound(st)
+	lg.Round, lg.TargetRound = seen+1, target
 	lg.RateBefore = rate(sumRe, sumP)
 	reported := real
 	switch {
@@ -229,11 +233,11 @@ func (c *mistralCacheRange) plan(q *cacheRangeRequest, prompt, real int64, now t
 		lg.Reason = "no-prompt"
 	case seen < st.RealRounds:
 		lg.Reason = "warmup"
-	case n < st.MinRequests:
-		lg.Reason = "min-requests"
 	default:
-		reported = cacheRangeTarget(sumP, sumRe, prompt, real, st.LowPercent, st.HighPercent, st.LowerAbove)
+		reported = cacheRangeTarget(sumP, sumRe, prompt, real, st.LowPercent, st.HighPercent, st.LowerAbove, target-seen)
 		switch {
+		case reported > real && seen+1 < target:
+			lg.Reason, lg.Applied = "ramping", true
 		case reported > real:
 			lg.Reason, lg.Applied = "subsidized", true
 		case reported < real:
@@ -253,7 +257,6 @@ func (c *mistralCacheRange) plan(q *cacheRangeRequest, prompt, real int64, now t
 // signal for the account that served it.
 func (c *mistralCacheRange) commit(q *cacheRangeRequest, prompt, real, reported int64, now time.Time) {
 	at := now.UnixNano()
-	window := time.Duration(max(q.settings.WindowMin, 1)) * time.Minute
 	sh := c.shard(q.key)
 	sh.mu.Lock()
 	s := sh.sessions[q.key]
@@ -268,12 +271,10 @@ func (c *mistralCacheRange) commit(q *cacheRangeRequest, prompt, real, reported 
 		}
 	} else {
 		sh.lru.MoveToFront(s.el)
+		if !s.live(now.Add(-cacheRangeIdle(q.settings)).UnixNano()) {
+			s.restart()
+		}
 	}
-	s.prune(now.Add(-window).UnixNano())
-	if s.window() >= cacheRangeMaxEvents {
-		s.drop()
-	}
-	s.events = append(s.events, cacheRangeEvent{at: at, prompt: prompt, real: real, reported: reported})
 	s.sumP, s.sumReal, s.sumRe = s.sumP+prompt, s.sumReal+real, s.sumRe+reported
 	s.seen++
 	dropped := false
@@ -305,7 +306,7 @@ func (c *mistralCacheRange) observe(q *cacheRangeRequest, prompt, real int64, no
 }
 
 // confirm commits the decision; sent=false (the usage could not be rewritten)
-// records the real value instead, so the window never counts a subsidy the
+// records the real value instead, so the session never counts a subsidy the
 // client did not receive.
 func (c *mistralCacheRange) confirm(q *cacheRangeRequest, prompt int64, sent bool, now time.Time) {
 	if !sent && q.reported != q.real {
@@ -469,7 +470,6 @@ func (c *mistralCacheRange) overview(settings config.MistralCacheRange, now time
 			if s.lastAt < cutoff {
 				break // LRU order: everything behind is older
 			}
-			s.prune(cutoff)
 			out.Sessions++
 			if r := rate(s.sumRe, s.sumP); r != nil {
 				switch {
@@ -485,7 +485,7 @@ func (c *mistralCacheRange) overview(settings config.MistralCacheRange, now time
 			if len(id) > 12 {
 				id = id[:12]
 			}
-			out.Recent = append(out.Recent, cacheRangeSessionView{ID: id, Model: s.model, Account: s.lastAccount, Requests: s.window(), Rounds: s.seen,
+			out.Recent = append(out.Recent, cacheRangeSessionView{ID: id, Model: s.model, Account: s.lastAccount, Requests: s.seen, Rounds: s.seen,
 				RealRate: rate(s.sumReal, s.sumP), ReportedRate: rate(s.sumRe, s.sumP), LastAt: time.Unix(0, s.lastAt).UTC().Format(time.RFC3339),
 				SubsidyTokens: s.sumRe - s.sumReal, PromptTokens: s.sumP, ReportedTokens: s.sumRe})
 		}

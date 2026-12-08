@@ -83,8 +83,10 @@ type Mistral struct {
 	DeprioritizeDropping *bool `json:"deprioritizeDropping,omitempty"`
 }
 
-// MistralCacheRange keeps the cache rate a session reports to its client
-// within [LowPercent, HighPercent] over a rolling window. Only the reported
+// MistralCacheRange keeps the session-total cache rate a session reports to
+// its client within [LowPercent, HighPercent]: RealRounds real rounds, then a
+// ramp that reaches the range by round MinRequests. WindowMin is the idle
+// limit after which a session starts over. Only the reported
 // cached_tokens of the final usage change; the prompt/completion/total
 // numbers, internal statistics, quota and logs stay real. A reported value is
 // never below the real one unless LowerAbove is on.

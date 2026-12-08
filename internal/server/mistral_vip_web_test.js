@@ -107,6 +107,7 @@ vm.runInContext(source.slice(source.indexOf('async function loadSettings()'), so
   assert.equal(view.$('#ov-cache-range-panel').hidden, true, 'the original pool never shows the VIP panel');
   assert.match(view.cacheRangeLogCell({ reportedCachedTokens: 8448, cacheRange: { reason: 'subsidized', subsidy: 7448 } }), /客户端缓存 8448（\+7448） · 已补到区间/);
   assert.match(view.cacheRangeLogCell({ cacheRange: { reason: 'warmup', subsidy: 0 } }), /客户端缓存 = 真实 · 前几轮如实/);
+  assert.match(view.cacheRangeLogCell({ reportedCachedTokens: 9344, cacheRange: { reason: 'ramping', subsidy: 3344 } }), /客户端缓存 9344（\+3344） · 逐轮爬升/);
   assert.equal(view.cacheRangeLogCell({}), '');
   assert.match(view.cacheRangeLogCell({ reportedCachedTokens: 8000, cacheRange: { reason: 'lowered', subsidy: -1500 } }), /客户端缓存 8000（−1500） · 已压回区间/);
   const lowCards = view.cacheRangeCards({ ...ov, settings: { enabled: true, lowPercent: 80, highPercent: 85, lowerAbove: true }, applied: 0, lowered: 4, subsidyTokens: 0, subsidyCost: 0, loweredTokens: 5104, loweredCost: 0.002, sessionsAbove: 1 });
