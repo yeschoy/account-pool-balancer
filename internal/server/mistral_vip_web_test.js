@@ -8,8 +8,9 @@ const html = fs.readFileSync(path.join(__dirname, 'web/index.html'), 'utf8');
 // The VIP pool is its own tab, shares the Mistral pages except registration,
 // and keeps its cache-range settings out of the original Mistral block.
 assert.equal([...html.matchAll(/data-pool="mistral-vip" role="tab"/g)].length, 1);
-for (const id of ['mistral-vip-settings', 'mvip-cr-enabled', 'mvip-cr-window', 'mvip-cr-min', 'mvip-cr-real', 'mvip-cr-low', 'mvip-cr-high', 'mvip-cr-fallback', 'mvip-cr-lower', 'mvip-max-sessions', 'mvip-deprioritize', 'ov-cache-range-panel', 'ov-cache-range'])
+for (const id of ['mistral-vip-settings', 'mvip-cr-enabled', 'mvip-cr-window', 'mvip-cr-min', 'mvip-cr-real', 'mvip-cr-low', 'mvip-cr-high', 'mvip-cr-lower', 'mvip-max-sessions', 'mvip-deprioritize', 'ov-cache-range-panel', 'ov-cache-range'])
   assert.ok(html.includes(`id="${id}"`), id);
+assert.ok(!html.includes('mvip-cr-fallback'), 'inferred sessions are always covered, no toggle');
 
 const pools = { localStorage: { getItem() { return 'mistral-vip'; } } };
 vm.createContext(pools);
@@ -63,7 +64,7 @@ vm.runInContext(source.slice(source.indexOf('async function loadSettings()'), so
   await save();
   let put = calls.find(x => x.method === 'PUT');
   assert.equal(put.url, '/api/settings?provider=mistral-vip');
-  assert.deepEqual(put.body.mistral.cacheRange, { enabled: true, windowMin: 45, minRequests: 3, realRounds: 1, lowPercent: 82, highPercent: 88, includeFallback: false, lowerAbove: false, maxRoundPercent: 98 });
+  assert.deepEqual(put.body.mistral.cacheRange, { enabled: true, windowMin: 45, minRequests: 3, realRounds: 1, lowPercent: 82, highPercent: 88, lowerAbove: false, maxRoundPercent: 98 });
   assert.equal(put.body.mistral.maxSessionsPerAccount, 8);
   assert.equal(put.body.mistral.deprioritizeDropping, false);
 

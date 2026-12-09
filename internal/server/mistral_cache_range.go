@@ -23,7 +23,8 @@ import (
 // and is held there afterwards. A response never reports fewer cached tokens
 // than it really had when raising, nor more than maxRoundPercent of its prompt. Above the range
 // the real value stands unless lowerAbove asks to pull the total back down to
-// highPercent the same gradual way. A session idle for windowMin minutes
+// highPercent the same gradual way. Sessions inferred from the messages count
+// the same as explicit ones. A session idle for windowMin minutes
 // starts over. Only the client's copy of cached_tokens changes; logs,
 // statistics and quota stay real.
 //
@@ -119,7 +120,6 @@ func (c *mistralCacheRange) shard(key string) *cacheRangeShard {
 // cacheRangeRequest is one request's private state; nil for every other pool.
 type cacheRangeRequest struct {
 	key        string
-	explicit   bool
 	model      string
 	settings   config.MistralCacheRange
 	trackDrops bool
@@ -157,7 +157,20 @@ func newCacheRangeRequest(cfg *config.Config, provider, model string, ident Iden
 	if !settings.Enabled && !drops {
 		return nil
 	}
-	return &cacheRangeRequest{key: ident.Fingerprint, explicit: ident.Confidence == "explicit", model: model, settings: settings, trackDrops: drops}
+	return &cacheRangeRequest{key: ident.Fingerprint, model: model, settings: settings, trackDrops: drops}
+}
+
+// cacheRangeIdentity is the session the VIP range counts against. Without a
+// session header or body id it falls back to the first system/user messages,
+// so a header-less client still has rounds; routing keeps its own identity.
+func (s *Server) cacheRangeIdentity(scope, provider string, ident Identity, body map[string]any) Identity {
+	if ident.Fingerprint != "" || provider != config.ProviderMistralVIP {
+		return ident
+	}
+	if stable := stableConversation(routingHistory(body)); stable != "" {
+		return Identity{Source: "message_hmac", KeyType: "message_hmac", Confidence: "fallback", Fingerprint: s.fingerprint(scope, "messages", stable)}
+	}
+	return ident
 }
 
 func floorBlock(n int64) int64 { return n / cacheRangeBlock * cacheRangeBlock }
@@ -227,8 +240,6 @@ func (c *mistralCacheRange) plan(q *cacheRangeRequest, prompt, real int64, now t
 	switch {
 	case !st.Enabled:
 		lg.Reason = "disabled"
-	case !q.explicit && !st.IncludeFallback:
-		lg.Reason = "fallback-identity"
 	case prompt <= 0:
 		lg.Reason = "no-prompt"
 	case seen < st.RealRounds:

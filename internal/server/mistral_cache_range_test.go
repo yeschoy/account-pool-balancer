@@ -100,7 +100,8 @@ func TestCacheRangeLedgerLowerAboveSettlesInRange(t *testing.T) {
 func cacheRangeTestRequest(explicit bool) *cacheRangeRequest {
 	st := config.DefaultMistralCacheRange()
 	st.Enabled = true
-	return &cacheRangeRequest{key: "session-key-0123456789", explicit: explicit, model: "m", settings: st}
+	_ = explicit // the range treats inferred and explicit sessions alike
+	return &cacheRangeRequest{key: "session-key-0123456789", model: "m", settings: st}
 }
 
 func TestCacheRangeLedgerRampsSessionTotalIntoRange(t *testing.T) {
@@ -234,7 +235,6 @@ func TestCacheRangeDecisionCases(t *testing.T) {
 	warm := func(c *mistralCacheRange, explicit bool, real int64) {
 		for i := 0; i < 6; i++ {
 			q := cacheRangeTestRequest(explicit)
-			q.settings.IncludeFallback = false
 			c.observe(q, 10000, real, now)
 			c.confirm(q, 10000, true, now)
 		}
@@ -256,13 +256,8 @@ func TestCacheRangeDecisionCases(t *testing.T) {
 	c = newMistralCacheRange()
 	warm(c, false, 0)
 	q = cacheRangeTestRequest(false)
-	if got := c.observe(q, 10000, 0, now); got != 0 || q.log.Reason != "fallback-identity" {
-		t.Fatalf("fallback identity subsidized: %d %+v", got, q.log)
-	}
-	q = cacheRangeTestRequest(false)
-	q.settings.IncludeFallback = true
 	if got := c.observe(q, 10000, 0, now); got == 0 || !q.log.Applied {
-		t.Fatalf("includeFallback ignored: %d %+v", got, q.log)
+		t.Fatalf("inferred session not subsidized: %d %+v", got, q.log)
 	}
 	c = newMistralCacheRange()
 	warm(c, true, 0)
@@ -512,6 +507,61 @@ func TestMistralVIPCacheRangeEndToEnd(t *testing.T) {
 	}
 }
 
+// A VIP request without any session header is still one conversation when its
+// first system/user messages repeat: the first realRounds stay real (zero cache
+// included) and later rounds are raised. Routing identity is left untouched.
+func TestMistralVIPCacheRangeZeroCacheWithoutSessionHeader(t *testing.T) {
+	r := config.DefaultMistralCacheRange()
+	r.Enabled = true
+	e := newVIPEnv(t, &r)
+	if _, err := e.s.cfg.Update(-1, func(c *config.Config) error { c.Routing.FallbackHash = false; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	e.setHandler(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"reply","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10000,"completion_tokens":2,"total_tokens":10002,"prompt_tokens_details":{"cached_tokens":0}}}`)
+	})
+	vip := map[string]string{"Authorization": "Bearer vip-client"}
+	turn := func(first string, n int) string {
+		msgs := []map[string]string{{"role": "system", "content": "sys"}, {"role": "user", "content": first}}
+		for i := 1; i < n; i++ {
+			msgs = append(msgs, map[string]string{"role": "assistant", "content": "ok"}, map[string]string{"role": "user", "content": "more " + strconv.Itoa(i)})
+		}
+		b, _ := json.Marshal(map[string]any{"model": "m", "messages": msgs})
+		return string(b)
+	}
+	for i := 1; i <= 5; i++ {
+		code, body := e.post(t, "/v1/chat/completions", turn("task A", i), vip)
+		if code != 200 {
+			t.Fatalf("round %d: %d %s", i, code, body)
+		}
+		got := lastCached(t, body)
+		if i <= 2 && got != 0 || i > 2 && got == 0 {
+			t.Fatalf("round %d: client saw cached %d", i, got)
+		}
+	}
+	code, body := e.post(t, "/v1/chat/completions", turn("task B", 3), vip)
+	if code != 200 || lastCached(t, body) != 0 {
+		t.Fatalf("another conversation shared the session: %d %s", code, body)
+	}
+	logs := vipRequestLogs(t, e, config.ProviderMistralVIP)
+	if len(logs) != 6 {
+		t.Fatalf("%d VIP logs", len(logs))
+	}
+	reasons := map[string]int{}
+	for _, rec := range logs {
+		if rec.CacheRange == nil {
+			t.Fatalf("no cache-range decision: %+v", rec)
+		}
+		if rec.AffinityConfidence != "none" {
+			t.Fatalf("routing identity changed: %q", rec.AffinityConfidence)
+		}
+		reasons[rec.CacheRange.Reason]++
+	}
+	if reasons["warmup"] != 3 || reasons["ramping"] != 2 || reasons["subsidized"] != 1 {
+		t.Fatalf("reasons %v", reasons)
+	}
+}
 func TestMistralVIPCacheRangeLowerAboveEndToEnd(t *testing.T) {
 	high := func(e *mistralEnv) {
 		e.setHandler(func(w http.ResponseWriter, r *http.Request) {
@@ -658,7 +708,7 @@ func TestMistralVIPSettingsRoundTrip(t *testing.T) {
 	}
 	before := e.s.cfg.Get()
 	doc := get(config.ProviderMistralVIP)
-	cr := config.MistralCacheRange{Enabled: true, WindowMin: 45, MinRequests: 3, RealRounds: 1, LowPercent: 82, HighPercent: 86, IncludeFallback: true, LowerAbove: true, MaxRoundPercent: 97}
+	cr := config.MistralCacheRange{Enabled: true, WindowMin: 45, MinRequests: 3, RealRounds: 1, LowPercent: 82, HighPercent: 86, LowerAbove: true, MaxRoundPercent: 97}
 	sessions, deprioritize := 4, false
 	doc.Mistral.CacheRange, doc.Mistral.MaxSessionsPerAccount, doc.Mistral.DeprioritizeDropping = &cr, &sessions, &deprioritize
 	doc.Routing.ConcurrencyWaitMs = 12345

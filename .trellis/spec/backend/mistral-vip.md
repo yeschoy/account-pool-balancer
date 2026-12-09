@@ -38,20 +38,23 @@ polling budget, binding LRU and statistics.
 ## Session cache range ("reported cache")
 
 `mistralVip.cacheRange = {enabled, windowMin, minRequests, realRounds,
-lowPercent, highPercent, includeFallback, lowerAbove, maxRoundPercent}`; unsaved
-default is disabled 30/5/2/80/85/false/false/98; a saved `maxRoundPercent: 0`
+lowPercent, highPercent, lowerAbove, maxRoundPercent}`; unsaved
+default is disabled 30/5/2/80/85/false/98; a legacy `includeFallback` is
+accepted and ignored; a saved `maxRoundPercent: 0`
 (older configs) means 98 (`RoundCap()`), otherwise it must be low–100. Validation: windowMin 1–1440, minRequests 0–1000,
 realRounds 0–100, `0 < low ≤ high < 100`. Only the VIP save branch writes it.
 
 Per request (`internal/server/mistral_cache_range.go`):
 
 1. `newCacheRangeRequest` returns nil unless provider is VIP, a session
-   fingerprint exists and the range or drop tracking is on. Every other pool
+   fingerprint exists and the range or drop tracking is on. Without a routing
+   fingerprint, `cacheRangeIdentity` falls back to the message HMAC of the
+   first system/user text (range only; routing identity is unchanged), so a
+   header-less client still gets rounds. Every other pool
    pays one nil check per stream event (~4 ns, 0 alloc).
 2. The decision is taken once, on the first frame with final usage and
    `prompt > 0`; Responses streams only on `response.completed` /
-   `response.incomplete`. Order: disabled → fallback identity (unless
-   `includeFallback`) → warmup (`seen < realRounds`) → `cacheRangeTarget`.
+   `response.incomplete`. Order: disabled → warmup (`seen < realRounds`) → `cacheRangeTarget`.
    The target round is `max(minRequests, realRounds+1)`; `remaining =
    target − seen` (≥ 1). Rates are the session total `Σreported / Σprompt`,
    never a per-round average. A session idle ≥ `windowMin` minutes restarts

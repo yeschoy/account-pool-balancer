@@ -97,9 +97,9 @@ type MistralCacheRange struct {
 	RealRounds  int     `json:"realRounds"`
 	LowPercent  float64 `json:"lowPercent"`
 	HighPercent float64 `json:"highPercent"`
-	// IncludeFallback also covers sessions identified only by the message
-	// fingerprint, not an explicit session id / prompt_cache_key.
-	IncludeFallback bool `json:"includeFallback"`
+	// IncludeFallback is ignored: inferred sessions are always covered. Kept
+	// so configs saved with it still round-trip.
+	IncludeFallback bool `json:"includeFallback,omitempty"`
 	// LowerAbove pulls a session whose cache is above the range back down to
 	// HighPercent (each response stays at least LowPercent of its prompt).
 	// Off by default: above the range the real value is reported.

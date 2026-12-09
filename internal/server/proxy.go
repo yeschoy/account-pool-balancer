@@ -949,7 +949,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rec.SessionSource, rec.AffinityKeyType, rec.AffinityConfidence = ident.Source, ident.KeyType, ident.Confidence
-	rec.cacheRange = newCacheRangeRequest(cfg, rec.Provider, rec.Model, ident)
+	rec.cacheRange = newCacheRangeRequest(cfg, rec.Provider, rec.Model, s.cacheRangeIdentity(identityScope, rec.Provider, ident, obj))
 	if config.IsMistralFamily(rec.Provider) {
 		cacheKey, cacheSource := mistralRequestCacheKey(cfg, r.Header, ident)
 		originalMistralBody := body
