@@ -255,8 +255,8 @@ class ProtocolClient:
             cmd += ["-X", method]
 
         # 导航请求用 document/navigate 那套头；XHR 用 empty/cors 那套。
-        # 用 XHR 头去打 /self-service/*/browser 这种导航端点，
-        # 是"非浏览器客户端"的最短判定路径。
+        # 注意 Kratos 的 /self-service/*/browser 要拿 flow JSON 必须用 XHR 头
+        # （Accept: application/json），导航头会被 303 到 v2.auth 的 HTML 页。
         base = self.sess.nav_headers if (nav and self.sess.nav_headers) else self.sess.headers
         hdrs = dict(base)
         if headers:
@@ -306,8 +306,9 @@ class ProtocolClient:
             h["x-csrftoken"] = c
         return h
 
-    def get(self, url, params=None, headers=None, nav: bool = False, **kw):
-        h = {} if nav else self._apply_csrf(url)
+    def get(self, url, params=None, headers=None, nav: bool = False,
+            csrf: bool = True, **kw):
+        h = self._apply_csrf(url) if (csrf and not nav) else {}
         if headers:
             h.update(headers)
         st, body = self._run("GET", url, h, None, params, nav=nav)
@@ -382,6 +383,23 @@ class KratosProtocol:
                 return a["value"]
         raise RuntimeError("no csrf_token in flow")
 
+    def _init_flow(self, kind: str, params: dict | None = None) -> dict:
+        # Kratos only returns the flow JSON when the request accepts JSON; an
+        # HTML navigation Accept gets redirected to the v2.auth UI page. The
+        # v2.auth SPA itself creates flows via fetch, so XHR headers match it.
+        r = self.c.get(f"{AUTH}/self-service/{kind}/browser", params=params,
+                       csrf=False)
+        try:
+            flow = r.json()
+        except ValueError:
+            head = " ".join(r.text[:160].split())
+            raise RuntimeError(
+                f"{kind} flow returned non-JSON (HTTP {r.status_code}): {head}")
+        if not isinstance(flow, dict) or not flow.get("id"):
+            raise RuntimeError(
+                f"{kind} flow missing id (HTTP {r.status_code}): {str(flow)[:160]}")
+        return flow
+
     def probe(self, email: str) -> dict:
         """
         探测账号是否存在。
@@ -391,9 +409,7 @@ class KratosProtocol:
           账号【不存在】 -> 400，state 不变，nodes 里出现 4000037 错误消息
         所以不能只看状态码，要看 nodes 结构与 4000037。
         """
-        r = self.c.get(f"{AUTH}/self-service/login/browser",
-                       params={"return_to": RETURN_TO}, nav=True)
-        flow = r.json()
+        flow = self._init_flow("login", {"return_to": RETURN_TO})
         body = {"csrf_token": self._csrf(flow), "identifier": email,
                 "method": "identifier_first", "transient_payload": {}}
         resp = self.c.post(f"{AUTH}/self-service/login",
@@ -431,10 +447,9 @@ class KratosProtocol:
 
     def register(self, email: str, password: str,
                  first: str = "", last: str = "") -> dict:
-        r = self.c.get(f"{AUTH}/self-service/registration/browser",
-                       params={"return_to": RETURN_TO,
-                               "after_verification_return_to": RETURN_TO}, nav=True)
-        flow = r.json()
+        flow = self._init_flow("registration", {
+            "return_to": RETURN_TO,
+            "after_verification_return_to": RETURN_TO})
         body = {
             "csrf_token": self._csrf(flow),
             "method": "password",
@@ -473,8 +488,7 @@ class KratosProtocol:
              - 再 GET 一次会重置 flow -> choose_method
              - 用旧 csrf 会 400 (4010006 Could not find a strategy)
         """
-        r = self.c.get(f"{AUTH}/self-service/verification/browser", nav=True)
-        flow = r.json()
+        flow = self._init_flow("verification")
         body = {"csrf_token": self._csrf(flow), "email": email,
                 "method": "code", "transient_payload": {}}
         resp = self.c.post(f"{AUTH}/self-service/verification",
