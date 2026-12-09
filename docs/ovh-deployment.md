@@ -38,6 +38,14 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral 注册机：worker 输出合同 + Kratos flow 用 JSON 头（2026-12-09 07:55 / 08:02 UTC，d2cab63 → c8cb639）
+
+- 背景：候选 `chosen.villas-8u@icloud.com` 注册一直失败，页面只显示 Go 侧 JSON 解析错误。原因一：worker 的进度 `print` 写进 stdout，破坏「stdout 一行 JSON 结果」合同，真实错误被吞。原因二：`KratosProtocol` 用导航头（`Accept: text/html`）请求 `/self-service/{registration,login,verification}/browser`，Kratos 303 到 `v2.auth.mistral.ai` 的 HTML 页，`r.json()` 报 `JSONDecodeError`（容器内 curl 对比：HTML Accept → 200 HTML 登录页；`Accept: application/json` → 200 flow JSON）。
+- `d2cab63`：worker 进度改走 stderr、stdout 只输出一行结果；Go `parseMistralWorkerOutput` 取最后一行 JSON；新增 `mistral_worker_output_test.go`。`c8cb639`：新增 `KratosProtocol._init_flow`，三处 flow 初始化改用 XHR 头且不带 `x-csrftoken`，非 JSON/无 id 时抛出带状态码和正文开头的明确错误；新增 `tools/mistral/test_protocol_flow.py`。Go 全量测试、`tools/mistral` pytest 51 个通过；容器内实测 registration/login/verification 三个 flow 均拿到 id 与 csrf。
+- 部署 d2cab63：镜像 `account-pool-balancer:release-d2cab63-20261209T075441Z`，回退 `rollback-20261209T075441Z`（= `89ea326`），备份 `/home/ubuntu/backups/account-pool-balancer/20261209T075441Z-mistral-signup-stdout-d2cab63/`（`data.tgz` 83,110,714 字节，SHA256 前16位 `1786f5cb241240b9`），停机约 3.6 秒，验收全部通过。
+- 部署 c8cb639：`git archive` gzip 上传 SHA256 一致（`3485ab2067a2dacf…`）→ `/home/ubuntu/project/account-pool-balancer-releases/20261209T080138Z-c8cb639/`；**08:02:00.1–08:02:31.8** 构建 `account-pool-balancer:release-c8cb639-20261209T080138Z`（`sha256:955d8cd8…`，revision `c8cb639`），回退 `rollback-20261209T080138Z`（= `d2cab63`）。**08:02:44.6** 停旧，**08:02:47.1** 备份完成（`data.tgz` 83,118,066 字节，SHA256 前16位 `d7e09fb926493a29`，`gzip -t` 通过）存 `/home/ubuntu/backups/account-pool-balancer/20261209T080138Z-mistral-kratos-flow-c8cb639/`，**08:02:47.6** 启动，**08:02:47.8** 宿主机首次健康（停机约 3.2 秒），约 30 秒后 Docker healthy；0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在，`ai-internal` 双别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`，启动日志无 panic/fatal/corrupt。
+- 重跑注册：flow 已正常创建，但提交注册返回 `400 UI:error:4000038:Captcha verification failed`。当前注册 flow 带 Cloudflare Turnstile 节点（`transient_payload.captcha_turnstile_response`，action `registration`），Mistral 已对注册强制人机验证，纯协议注册无法完成。未做验证码绕过。
+- 回退：override image 改回 `account-pool-balancer:rollback-20261209T080138Z` 后 `up -d --no-build --no-deps account-pool-balancer`。
 ## Mistral 概览剩余额度排除不可调度账号 + 注册机「排队中」可开始（2026-12-09 05:04 UTC，89ea326）
 
 - 背景：12-09 03:29–03:50 UTC `zai-glm-5-4` 50 次本地 429 `pool_cooling_down`：45 个启用号里 29 个硬隔离（27 个 402）、24 个该模型 403/1912 冷却、剩下的余额用完（11:27 北京时间 m3 等 402）。同时概览「Mistral 总额度剩余」显示 USD 3,702.18，其中约 3,000 来自 402 硬隔离号（zxg-02～15、11.19-02）的 vibe_budget 读数。注册机候选 `chosen.villas-8u@icloud.com` 自 11-24 起一直「排队中」：新增候选存为 `queued`，页面把 `queued` 当运行中只给「取消」，后端也不会自动开始。
