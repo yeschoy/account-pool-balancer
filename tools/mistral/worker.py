@@ -144,17 +144,26 @@ def stop_display():
 
 
 def main() -> int:
+    # stdout carries exactly one JSON result line. Libraries used below
+    # (runner debug log, pacer, browser) print progress with print(), so
+    # route everything to stderr and keep the real stdout for the result.
+    result_out = sys.stdout
+    sys.stdout = sys.stderr
+
+    def emit_result(obj: dict):
+        print(json.dumps(obj, ensure_ascii=False), file=result_out, flush=True)
+
     try:
         raw = sys.stdin.read()
         req = json.loads(raw) if raw.strip() else {}
     except Exception as e:
-        print(json.dumps({"ok": False, "error": f"bad input: {e}"}))
+        emit_result({"ok": False, "error": f"bad input: {e}"})
         return 2
 
     email = (req.get("email") or "").strip()
     mailbox_url = (req.get("mailbox_url") or "").strip()
     if not email or not mailbox_url:
-        print(json.dumps({"ok": False, "error": "email and mailbox_url are required"}))
+        emit_result({"ok": False, "error": "email and mailbox_url are required"})
         return 2
 
     try:
@@ -264,17 +273,17 @@ def main() -> int:
             "card_masked": card.masked() if card else "",
             "card_expiry": card.expiry if card else "",
         }
-        print(json.dumps(out, ensure_ascii=False))
+        emit_result(out)
         return 0 if out["ok"] else 1
 
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
-        print(json.dumps({
+        emit_result({
             "ok": False,
             "email": email,
             "status": "failed",
             "error": f"{type(e).__name__}: {e}",
-        }, ensure_ascii=False))
+        })
         return 1
 
 

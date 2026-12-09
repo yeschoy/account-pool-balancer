@@ -444,25 +444,25 @@ func (s *Server) runMistralWorker(ctx context.Context, c mistralsignupstore.Cand
 	cmd.Stderr = &stderr
 
 	runErr := cmd.Run()
+	parsed, perr := parseMistralWorkerOutput(stdout.Bytes())
 	if runErr != nil {
 		// worker 可能已经把有意义的 JSON 写到 stdout
-		if jerr := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &out); jerr == nil {
+		if perr == nil {
+			out = parsed
 			if out.Error == "" {
 				out.Error = runErr.Error()
 			}
 			out.Status = "failed"
 			return out, fmt.Errorf("%s", out.Error)
 		}
-		detail := tailLines(stderr.String(), 20)
-		if detail == "" {
-			detail = runErr.Error()
-		}
-		return out, errors.New("mistral worker failed: " + detail)
+		detail := strings.TrimSpace(strings.Join([]string{runErr.Error(), tailLines(stderr.String(), 20), tailLines(stdout.String(), 10)}, "\n"))
+		return out, errors.New("mistral worker failed: " + redactSecrets(s.cfg.Get(), detail))
 	}
 
-	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &out); err != nil {
-		return out, fmt.Errorf("worker returned invalid json: %v (stderr: %s)", err, tailLines(stderr.String(), 5))
+	if perr != nil {
+		return out, fmt.Errorf("worker returned no JSON result (stderr: %s; stdout: %s)", tailLines(stderr.String(), 5), redactSecrets(s.cfg.Get(), tailLines(stdout.String(), 5)))
 	}
+	out = parsed
 	if !out.OK {
 		if out.Error == "" {
 			out.Error = "registration failed"
@@ -508,6 +508,24 @@ func mistralErrDetail(r mistralWorkerResult) string {
 		return r.Error
 	}
 	return ""
+}
+
+// parseMistralWorkerOutput reads the worker's result: the last stdout line
+// that is a JSON object. Libraries the worker calls print progress to stdout,
+// so the whole stream is not guaranteed to be one JSON document.
+func parseMistralWorkerOutput(stdout []byte) (mistralWorkerResult, error) {
+	var out mistralWorkerResult
+	lines := strings.Split(strings.TrimSpace(string(stdout)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		if err := json.Unmarshal([]byte(line), &out); err == nil {
+			return out, nil
+		}
+	}
+	return out, errors.New("no JSON result line")
 }
 
 func tailLines(s string, n int) string {
