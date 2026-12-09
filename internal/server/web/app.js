@@ -573,7 +573,7 @@ async function loadOverview() {
     ...(isMistral() ? mistralOverviewCards(o) : []),
     ...(isMistralVIP() ? cacheRangeCards(o.cacheRange) : []),
     ['24h 请求', num(st.r), `成功率 ${okRate === null ? '—' : pct(okRate)} · 近 1h ${num(o.stats.lastHour.r)}`],
-    ['24h ' + (pool === 'opencode-go' ? '价格表估算' : '费用'), costSum(st), pool === 'opencode-go' ? '不是 Go 订阅账单或额外扣费金额' : isTokenHarbor() ? '按手动价格估算；未配价/含缓存写入的不计，不是上游账单' : '按模型价格估算，未配价格的不计'],
+    ['24h ' + (pool === 'opencode-go' ? '价格表估算' : '费用'), costSum(st), pool === 'opencode-go' ? '不是 Go 订阅账单或额外扣费金额' : (`近 1h ${costSum(o.stats.lastHour)} · `) + (isTokenHarbor() ? '按手动价格估算；未配价/含缓存写入的不计，不是上游账单' : isMistral() ? '按本池价格表估算（设置 → 模型价格），未配价格的不计，非上游账单' : '按模型价格估算，未配价格的不计')],
     ['24h ' + (pool === 'opencode-go' ? '缓存 Token 读取占比' : '缓存命中率'), hitRate(st) === null ? '—' : pct(hitRate(st)), `已测缓存 ${num(st.ck || 0)} / 提示 ${num(st.cp || 0)} token · 样本 ${num(st.ckr || 0)} 次` + (pool === 'opencode-go' ? `；24h 写入 ${st.cwkr ? num(st.cw || 0) : '未知'}` : isTokenHarbor() ? `；24h 写入 ${num(st.kw || 0)}` : '')],
     ...(pool === 'opencode-go' ? goOverviewCards(o) : []),
     ...(isFactory() ? [['Factory 身份', `${num(o.factory?.identityFresh || 0)} / ${num(o.accounts)}`, '新鲜身份 / 总账号；身份有效不代表模型推理授权'], ['Factory 额度', `${num(o.factory?.quotaFresh || 0)} 个新鲜`, 'Standard / Core 百分比逐账号展示；多Key共享，不累加'], ['累计官方价估算', usdCost(o.factoryUsage), factoryUsageSub(o.factoryUsage)]] : []),
@@ -2158,7 +2158,14 @@ function accountCacheRateHTML(b) {
   const rate = hitRate(b);
   return `<span title="缓存读取 Token / 同批已测提示 Token；不是命中请求占比。清空后重新累计，最长24小时。">${rate === null ? '—' : pct(rate)}</span><div class="acc-sub">已测缓存 ${num(b.ck || 0)} / 提示 ${num(b.cp || 0)}</div><div class="acc-sub">样本 ${num(b.ckr || 0)} 次</div>`;
 }
-function costCell(r) { return r.cost === undefined || r.cost === null ? '—' : esc(money(r.cost, r.currency)); }
+function costCell(r) {
+  if (r.cost === undefined || r.cost === null) {
+    const used = r.inputTokens != null || r.outputTokens != null;
+    return used ? '<span title="该模型在本号池价格表里没有价格（设置 → 模型价格）">未配价</span>' : '<span title="没有上游用量，不计费">—</span>';
+  }
+  if (r.costEstimated) return `<span title="记录时本池未配该模型价格，按当前价格表补算；仅估算，非上游账单">≈${esc(money(r.cost, r.currency))}</span>`;
+  return `<span title="按模型价格表估算，非上游账单">${esc(money(r.cost, r.currency))}</span>`;
+}
 function upstreamTPSCell(r) {
   const average = typeof r.averageTps === 'number' && Number.isFinite(r.averageTps)
     ? `<span class="acc-sub" title="真实输出 token / useTimeSec；按NewAPI相同的Unix整秒差公式，含本网关排队、首响应等待和重试。两层计时起点不同，不保证数值完全相等。">全程平均 ${num(Math.round(r.averageTps))} tok/s</span>`

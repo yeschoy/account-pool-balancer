@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"account-pool-balancer/internal/pricing"
 	"account-pool-balancer/internal/rules"
 )
 
@@ -81,6 +82,8 @@ type Mistral struct {
 	// DeprioritizeDropping moves accounts that recently dropped a warm cache
 	// to the end of a new session's order; nil means on.
 	DeprioritizeDropping *bool `json:"deprioritizeDropping,omitempty"`
+	// Pricing is this pool's own price table; nil uses DefaultMistralPricing.
+	Pricing *pricing.Config `json:"pricing,omitempty"`
 }
 
 // MistralCacheRange keeps the session-total cache rate a session reports to
@@ -250,6 +253,27 @@ func (m Mistral) EffectivePerformance() MistralPerformance {
 
 func DefaultMistral() Mistral { return Mistral{BaseURL: "https://api.mistral.ai/v1"} }
 
+// DefaultMistralPricing is what an unsaved Mistral-family pool prices with.
+// Mistral serves Z.ai models under its own ids, so the global Z.ai rows
+// (glm-5.x) never match these requests.
+func DefaultMistralPricing() pricing.Config {
+	const note = "Mistral 官方价格（2026-12-09），仅估算，非账单"
+	return pricing.Config{Models: []pricing.Entry{
+		{Model: "zai-glm-5-4", Currency: "USD", Input: 1.40, CachedInput: 0.14, Output: 4.40, Note: note},
+		{Model: "zai-glm-5-3", Currency: "USD", Input: 1.40, CachedInput: 0.14, Output: 4.40, Note: "Mistral 公布 GLM 5.4 与 GLM 5.3 同价（2026-12-09），仅估算，非账单"},
+		{Model: "zai-glm-5-3-flash", Currency: "USD", Input: 0.15, CachedInput: 0.03, Output: 0.50, Note: note},
+		{Model: "deepseek-v4-1-flash-1017", Currency: "USD", Input: 0.30, CachedInput: 0.007, Output: 1.20, Note: "未在 Mistral 官方页核对，数值来自第三方价格站（2026-11-30），请核对"},
+	}, Holidays: []string{}}
+}
+
+// EffectivePricing is the pool's saved price table, or the Mistral defaults.
+func (m Mistral) EffectivePricing() pricing.Config {
+	if m.Pricing != nil {
+		return *m.Pricing
+	}
+	return DefaultMistralPricing()
+}
+
 // DefaultWorkspaceQuotaTTLSec is how long one workspace's successful budget
 // read is reused by its other keys when nothing is configured.
 const DefaultWorkspaceQuotaTTLSec = 600
@@ -305,6 +329,11 @@ func normalizeMistralBlock(name string, m *Mistral) error {
 	}
 	if err := cacheRangeError(name, m.CacheRange); err != nil {
 		return err
+	}
+	if m.Pricing != nil {
+		if err := m.Pricing.Normalize(); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
 	}
 	if c := m.ChatMetadata; c != nil {
 		c.Mode = strings.TrimSpace(c.Mode)

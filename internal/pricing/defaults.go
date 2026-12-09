@@ -55,6 +55,8 @@ func Defaults() []Entry {
 		{Model: "hy4-preview", Currency: cny, Input: 6, CachedInput: 0.3, Output: 18},
 
 		// Z.ai. https://docs.z.ai/guides/overview/pricing
+		{Model: "glm-5.4", Currency: usd, Input: 1.4, CachedInput: 0.26, Output: 4.4},
+		{Model: "glm-5.3", Currency: usd, Input: 1.4, CachedInput: 0.26, Output: 4.4},
 		{Model: "glm-5.2", Currency: usd, Input: 1.4, CachedInput: 0.26, Output: 4.4},
 		{Model: "glm-5.3-flash", Currency: usd, Input: 0.15, CachedInput: 0.03, Output: 0.5},
 		{Model: "glm-5.3-flashx", Currency: usd, Input: 0.37, CachedInput: 0.075, Output: 1.25},

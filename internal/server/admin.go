@@ -1685,6 +1685,9 @@ func (s *Server) apiSettings(w http.ResponseWriter, r *http.Request) {
 	if prov == config.ProviderDeploy {
 		defaultPrices = config.DefaultDeployPricing().Models
 	}
+	if config.IsMistralFamily(prov) {
+		defaultPrices = config.DefaultMistralPricing().Models
+	}
 	defaults := map[string]any{"errorRules": defErr, "retryRules": config.DefaultRetryRulesFor(prov), "pricing": defaultPrices, "mistralPerformance": config.DefaultMistral().EffectivePerformance()}
 	if prov == config.ProviderFactory {
 		// The console can fill the captured reference routes without
@@ -1712,7 +1715,10 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 		independent := config.NativeGateway(prov) || prov == config.ProviderALTAPI
 		if !independent {
 			c.Upstream, c.Logs = in.Upstream, in.Logs
-			c.Pricing = in.Pricing
+			// Mistral-family pools show and save their own price table.
+			if !config.IsMistralFamily(prov) {
+				c.Pricing = in.Pricing
+			}
 		}
 		if !config.IsMistralFamily(prov) && prov != config.ProviderModelStudio && !independent {
 			c.Quota = in.Quota
@@ -1836,6 +1842,7 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			m.Quota = &in.Quota
 			m.Routing = &in.Routing
+			m.Pricing = &in.Pricing
 			*errR, *retR = in.ErrorRules, in.RetryRules
 		case config.ProviderTokenHarbor:
 			c.TokenHarbor.Routing = &in.Routing
@@ -1984,7 +1991,57 @@ func (s *Server) apiLogs(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, err)
 		return
 	}
+	if kind == "requests" {
+		estimateLogCosts(s.cfg.Get(), page.Items)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": page.Items, "nextCursor": page.NextCursor, "dropped": s.logs.Dropped()})
+}
+
+// estimateLogCosts prices request records that were written without a cost
+// (their pool had no price for the model yet) from the pool's current table.
+// They are marked costEstimated so they can be told apart from records priced
+// when they were served. Records without usage stay unpriced.
+func estimateLogCosts(cfg *config.Config, items []json.RawMessage) {
+	tables := map[string]pricing.Config{}
+	for i, raw := range items {
+		var r struct {
+			TS                  time.Time `json:"ts"`
+			Provider            string    `json:"provider"`
+			Model               string    `json:"model"`
+			InboundProtocol     string    `json:"inboundProtocol"`
+			InputTokens         *int64    `json:"inputTokens"`
+			CachedTokens        *int64    `json:"cachedTokens"`
+			OutputTokens        *int64    `json:"outputTokens"`
+			CacheCreationTokens *int64    `json:"cacheCreationTokens"`
+			Cost                *float64  `json:"cost"`
+		}
+		if json.Unmarshal(raw, &r) != nil || r.Cost != nil || r.InputTokens == nil && r.OutputTokens == nil {
+			continue
+		}
+		// Same rule as the live path: the table has no cache-write price.
+		if r.Provider == config.ProviderTokenHarbor && r.CacheCreationTokens != nil && *r.CacheCreationTokens > 0 {
+			continue
+		}
+		table, ok := tables[r.Provider]
+		if !ok {
+			table = cfg.ForProvider(r.Provider).Pricing
+			tables[r.Provider] = table
+		}
+		cost, cur, ok := table.Cost(r.Model, r.TS, r.InputTokens, r.CachedTokens, r.OutputTokens, r.InboundProtocol == "anthropic")
+		if !ok {
+			continue
+		}
+		var m map[string]json.RawMessage
+		if json.Unmarshal(raw, &m) != nil {
+			continue
+		}
+		m["cost"], _ = json.Marshal(cost)
+		m["currency"], _ = json.Marshal(cur)
+		m["costEstimated"] = json.RawMessage("true")
+		if out, err := json.Marshal(m); err == nil {
+			items[i] = out
+		}
+	}
 }
 
 func (s *Server) apiClearLogs(w http.ResponseWriter, r *http.Request) {

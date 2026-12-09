@@ -228,6 +228,7 @@ func (c *Config) ForProvider(provider string) *Config {
 		if c.Mistral.Quota != nil {
 			out.Quota = *c.Mistral.Quota
 		}
+		out.Pricing = c.Mistral.EffectivePricing()
 		return &out
 	case ProviderMistralVIP:
 		// Until saved, the VIP pool keeps sessions on their account longer and
@@ -251,6 +252,7 @@ func (c *Config) ForProvider(provider string) *Config {
 		if c.MistralVIP.Quota != nil {
 			out.Quota = *c.MistralVIP.Quota
 		}
+		out.Pricing = c.MistralVIP.EffectivePricing()
 		return &out
 	case ProviderModelStudio:
 		// Model Studio has its own routing and quota blocks. Until the
