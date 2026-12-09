@@ -38,6 +38,15 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral / Mistral VIP 按本池价格表计费，请求日志与概览显示费用（2026-12-09 19:45 UTC，95d8caf）
+
+- 需求：按 GLM 5.4、GLM 5.3 Flash 官网价格同步，每条请求日志和概览都要有费用。
+- 发现：Mistral 两个池用全局价格表，全局 Z.ai 行名为 `glm-5.x`，Mistral 实际模型是 `zai-glm-*`，线上 Mistral 请求日志全部无费用、概览费用为「—」。
+- `95d8caf`：`mistral.pricing` / `mistralVip.pricing` 独立价格表（未保存用默认）：`zai-glm-5-4`、`zai-glm-5-3` 输入 $1.40 / 缓存 $0.14 / 输出 $4.40，`zai-glm-5-3-flash` $0.15 / $0.03 / $0.50（Mistral 官方价）；`deepseek-v4-1-flash-1017` $0.30 / $0.007 / $1.20 标注为第三方数值待核对。保存 Mistral 池设置只写本池价格表，不再覆盖全局表。请求日志读取时对无费用但有用量的旧记录按当前价格表补算并标 `costEstimated`（显示「≈」），有用量无价格显示「未配价」；概览 24h 费用卡增加近 1h。全局 Z.ai 默认增加 `glm-5.4`、`glm-5.3`（线上全局表已自定义，不自动生效）。新增 `mistral_pricing_test.go`；`go vet ./...`、`go test ./...`、18 个 node web 测试通过；本地浏览器验证日志/概览/设置往返。
+- 构建：`git archive 95d8caf` gzip 上传 SHA256 一致（`75881dd1…`）→ `/home/ubuntu/project/account-pool-balancer-releases/20261209T194443Z-95d8caf/`；构建约 8 秒，镜像 `account-pool-balancer:release-95d8caf-20261209T194443Z`（`sha256:a86e0497…`，19:45:25 创建，revision `95d8caf`），回退 `rollback-20261209T194443Z`（= `9cb3091`）。Compose 有效配置只差 image 一行。
+- 切换：停旧 → 备份约 2 秒（`data.tgz` 84,014,916 字节，SHA256 前16位 `9c7cc100b97de5b0`，`gzip -t` 通过）存 `/home/ubuntu/backups/account-pool-balancer/20261209T194443Z-mistral-pricing-95d8caf/`，19:45:44.6 启动，从停旧到宿主机首次健康约 3 秒；Docker healthy，0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在。
+- 验收：`ai-internal` 双别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；`/assets/app.js` 含新文案；日志无 panic/fatal/corrupt。上线后真实 Mistral 请求已计费（如 deepseek 445,751 输入 / 241 输出 = $0.1340145，与手算一致）。线上未保存过 Mistral 价格表，用默认表。概览 24h 费用只累计上线后的请求，24 小时后完整。
+- 回退：override image 改回 `account-pool-balancer:rollback-20261209T194443Z` 后 `up -d --no-build --no-deps account-pool-balancer`；若已在 Mistral 设置保存过价格表，旧版不认识 `mistral.pricing` 会拒绝加载，需先用本次 `config.json` 备份或删掉该字段。
 ## 子账号可授权只读「概览 / 账号列表 / 号池启停状态」+ VIP 补偿关闭时不再算会话指纹（2026-12-09 19:01 UTC，9cb3091）
 
 - 需求：用户反馈子账号「看不到号池」，确认要开放 概览、账号列表（隐藏密钥/代理）、号池启停状态，均只读、按子账号单独授权；同时问补偿策略是否进日志、能否关闭、需注意性能。
