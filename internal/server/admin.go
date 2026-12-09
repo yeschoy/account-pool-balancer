@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -100,6 +101,8 @@ func (s *Server) registerAdmin(mux *http.ServeMux) {
 	a("POST /api/viewers", s.apiCreateViewer)
 	a("PUT /api/viewers/{id}", s.apiUpdateViewer)
 	a("DELETE /api/viewers/{id}", s.apiDeleteViewer)
+	a("GET /api/login-bans", s.apiLoginBans)
+	a("DELETE /api/login-bans/{ip}", s.apiUnbanLogin)
 	a("GET /api/viewer/accounts", s.apiViewerAccounts)
 	a("GET /api/pools", s.apiPools)
 	a("PUT /api/pools/{provider}", s.apiSetPool)
@@ -242,9 +245,15 @@ func (s *Server) apiSetup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	// Behind cloudflared the TCP peer is the proxy; limits and bans must use
+	// the real client or one bad actor would lock everyone out.
+	ip, _ := requestIP(r)
 	if !sameOrigin(r) {
 		apiError(w, http.StatusForbidden, errors.New("origin mismatch"))
+		return
+	}
+	if s.admin.banned(ip) {
+		apiError(w, http.StatusForbidden, errLoginBanned)
 		return
 	}
 	if s.admin.limited(ip) {
@@ -271,7 +280,11 @@ func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if hash == "" || !checkPassword(hash, in.Password) {
-		s.admin.fail(ip)
+		if s.admin.fail(ip) {
+			log.Printf("login: banned %s after %d failed logins within %s", ip, loginBanFailures, loginBanWindow)
+			apiError(w, http.StatusForbidden, errLoginBanned)
+			return
+		}
 		apiError(w, http.StatusUnauthorized, errors.New("用户名或密码错误"))
 		return
 	}

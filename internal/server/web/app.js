@@ -2352,6 +2352,7 @@ async function loadUsers() {
   const d = await api('GET', '/api/viewers');
   viewerOptions = { pools: d.pools, pages: d.pages };
   viewersCache = d.viewers;
+  loadBans().catch((e) => toast(e.message));
   $('#users-table tbody').innerHTML = d.viewers.map((v) => `<tr><td>${esc(v.username)}</td><td><span class="badge ${v.enabled ? 'ok' : ''}">${v.enabled ? '启用' : '停用'}</span></td><td>${esc(v.pools.map((p) => POOL_LABEL[p] || p).join('、') || '—')}</td><td>${esc(v.pages.map((p) => VIEWER_PAGE_LABEL[p] || p).join('、') || '—')}</td><td class="num">${esc(fmtTime(v.createdAt))}</td><td class="act"><button type="button" class="btn small" data-user-edit="${esc(v.id)}">编辑</button> <button type="button" class="btn small danger" data-user-del="${esc(v.id)}">删除</button></td></tr>`).join('') || '<tr><td colspan="6" class="empty">还没有子账号</td></tr>';
 }
 function editUser(v) {
@@ -2374,6 +2375,18 @@ function editUser(v) {
     } }],
   });
 }
+async function loadBans() {
+  const d = await api('GET', '/api/login-bans');
+  $('#bans-rule').textContent = `同一 IP 在 ${d.windowMin} 分钟内控制台登录失败 ${d.failures} 次即永久封禁，只禁止登录，不影响已登录会话和推理请求；本机、内网和容器网络地址不封禁。需管理员手动解封。`;
+  $('#bans-table tbody').innerHTML = d.bans.map((b) => `<tr><td><code>${esc(b.ip)}</code></td><td class="num">${esc(fmtTime(b.bannedAt))}</td><td class="num">${b.failures}</td><td class="act"><button type="button" class="btn small" data-unban="${esc(b.ip)}">解封</button></td></tr>`).join('') || '<tr><td colspan="4" class="empty">没有被封禁的 IP</td></tr>';
+}
+$('#bans-table').addEventListener('click', async (ev) => {
+  const b = ev.target.closest('[data-unban]');
+  if (!b) return;
+  const ip = b.dataset.unban;
+  if (await modal({ title: '解封 IP', body: `<p>确定解封 <code>${esc(ip)}</code>？它的失败计数会一并清零。</p>`, buttons: [{ label: '取消', value: 'c' }, { label: '解封', value: 'x', primary: true }] }) !== 'x') return;
+  try { await api('DELETE', '/api/login-bans/' + encodeURIComponent(ip)); toast('已解封'); loadBans(); } catch (e) { toast(e.message); }
+});
 $('#btn-add-user').addEventListener('click', () => editUser(null));
 $('#users-table').addEventListener('click', async (ev) => {
   const ed = ev.target.closest('[data-user-edit]');

@@ -100,6 +100,8 @@
       <header class="page-head"><h1>子账号权限</h1><div class="actions"><button type="button" class="btn primary" id="btn-add-user">新建子账号</button></div></header>
       <div class="panel"><p>子账号用自己的用户名和密码登录，只能查看勾选号池的勾选页面（请求日志 / 错误日志），全部只读。看不到概览、账号、密钥、路由策略、设置和注册机，也不能删除或清空日志。权限由服务端逐个请求校验，修改后即时生效。</p>
       <div class="table-wrap"><table class="table" id="users-table"><thead><tr><th>用户名</th><th>状态</th><th>号池</th><th>页面</th><th>创建时间</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
+      <div class="panel"><h2>登录封禁 IP</h2><p class="muted small" id="bans-rule">同一 IP 在 1 小时内控制台登录失败 15 次即永久封禁，只禁止登录，不影响已登录会话和推理请求；本机、内网和容器网络地址不封禁。需管理员手动解封。</p>
+      <div class="table-wrap"><table class="table" id="bans-table"><thead><tr><th>IP</th><th>封禁时间</th><th>触发时失败次数</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
     </section>
     <section id="page-noaccess" class="page hidden">
       <header class="page-head"><h1>暂无可查看内容</h1></header>

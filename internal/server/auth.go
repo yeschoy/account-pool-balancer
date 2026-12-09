@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,14 +66,20 @@ type adminSession struct {
 type adminAuth struct {
 	mu       sync.Mutex
 	sessions map[string]*adminSession // by sha256 of the cookie token, so the file never holds a usable token
-	fails    map[string][]time.Time
-	path     string // sessions file; empty: sessions live in memory only
+	fails    map[string][]time.Time   // failed logins per client IP, last loginBanWindow
+	path     string                   // sessions file; empty: sessions live in memory only
+	bans     map[string]loginBan
+	banPath  string // ip-bans.json next to the sessions file
 }
 
 // newAdminAuth makes the login state; with a path, sessions survive restarts
 // (a redeploy would otherwise log everyone out).
 func newAdminAuth(path string) *adminAuth {
 	a := &adminAuth{sessions: map[string]*adminSession{}, fails: map[string][]time.Time{}, path: path}
+	if path != "" {
+		a.banPath = filepath.Join(filepath.Dir(path), "ip-bans.json")
+	}
+	a.loadBans()
 	if path == "" {
 		return a
 	}
@@ -151,25 +158,50 @@ func requestIP(r *http.Request) (ip, peer string) {
 	return peer, ""
 }
 
+// recentFails drops failures older than loginBanWindow (caller holds the lock).
+func (a *adminAuth) recentFails(ip string, now time.Time) []time.Time {
+	kept := a.fails[ip][:0]
+	for _, t := range a.fails[ip] {
+		if now.Sub(t) < loginBanWindow {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) == 0 {
+		delete(a.fails, ip)
+		return nil
+	}
+	a.fails[ip] = kept
+	return kept
+}
+
 // limited: 5 failed logins per IP per 60 s.
 func (a *adminAuth) limited(ip string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
-	kept := a.fails[ip][:0]
-	for _, t := range a.fails[ip] {
+	n := 0
+	for _, t := range a.recentFails(ip, now) {
 		if now.Sub(t) < time.Minute {
-			kept = append(kept, t)
+			n++
 		}
 	}
-	a.fails[ip] = kept
-	return len(kept) >= 5
+	return n >= 5
 }
 
-func (a *adminAuth) fail(ip string) {
+// fail records a failed login and reports whether it got the address banned.
+func (a *adminAuth) fail(ip string) bool {
 	a.mu.Lock()
-	a.fails[ip] = append(a.fails[ip], time.Now())
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	fails := append(a.recentFails(ip, now), now)
+	a.fails[ip] = fails
+	if len(fails) < loginBanFailures || !bannableIP(ip) {
+		return false
+	}
+	a.bans[ip] = loginBan{IP: ip, BannedAt: now.UTC(), Failures: len(fails)}
+	delete(a.fails, ip)
+	a.saveBans()
+	return true
 }
 
 func (a *adminAuth) create(w http.ResponseWriter, r *http.Request) *adminSession {
