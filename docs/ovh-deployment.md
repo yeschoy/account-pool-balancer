@@ -38,6 +38,14 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## 子账号可授权只读「概览 / 账号列表 / 号池启停状态」+ VIP 补偿关闭时不再算会话指纹（2026-12-09 19:01 UTC，9cb3091）
+
+- 需求：用户反馈子账号「看不到号池」，确认要开放 概览、账号列表（隐藏密钥/代理）、号池启停状态，均只读、按子账号单独授权；同时问补偿策略是否进日志、能否关闭、需注意性能。
+- `9cb3091`：`config.ViewerPages` 新增 `overview`、`accounts`、`pools`；`viewerGate` 放行 `GET /api/overview`、`GET /api/accounts`（需对应页面 + 号池授权，`provider` 必填）。子账号拿到的账号行是白名单副本：不含运行/控制密钥、代理、出口 IP、UA、邮箱/UserID/备注、上游错误原文及 Factory/ALTapi 身份字段；概览去掉各出口统计、Factory 账号邮箱和 VIP 缓存区间（策略与会话）。前端对子账号隐藏全部操作按钮（导入/添加/批量/菜单/复制 Key/暂存区/清空缓存率/启停号池）。VIP 缓存区间关闭时不再为无会话头请求计算首条消息 HMAC（约 49µs → 13ns/请求），请求日志新增 `cacheRange.sessionInferred`，日志行显示「第 N 轮 · 推断会话」。新增测试：子账号账号/概览接口不含密钥/代理/邮箱/备注（先确认管理员视图含这些值）、未授权路由与写操作 403；`go vet ./...`、`go test ./...`、18 个 node web 测试通过；本地浏览器以子账号验证三页可见、无操作按钮、接口无泄漏。
+- 构建：`git archive 9cb3091` gzip 上传（首次 scp 卡住，rsync 续传）SHA256 一致（`fe0aea2a…`）→ `/home/ubuntu/project/account-pool-balancer-releases/20261209T185701Z-9cb3091/`；**19:01:01.5–19:01:09.3** 构建 `account-pool-balancer:release-9cb3091-20261209T185701Z`（`sha256:63061c32…`，revision `9cb3091`），回退 `rollback-20261209T185701Z`（= `ffc5993`）。Compose 有效配置只差 image 一行。
+- 切换：**19:01:09.4** 停旧，**19:01:11.6** 备份完成（`data.tgz` 84,006,080 字节，SHA256 前16位 `9588847f89b0adde`，`gzip -t` 通过）存 `/home/ubuntu/backups/account-pool-balancer/20261209T185701Z-viewer-pages-9cb3091/`，**19:01:11.9** 启动，**19:01:12.1** 宿主机首次健康（停机约 2.7 秒），19:01:42 Docker healthy；0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在。
+- 验收：`ai-internal` 双别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；`/assets/app.js?v=325935c9a0` 含新页面标签；`/api/overview` 未登录 401；启动日志无 panic/fatal/corrupt。线上已有子账号的授权未改（仍只有请求/错误日志），需管理员在「子账号权限」编辑勾选新页面。
+- 回退：override image 改回 `account-pool-balancer:rollback-20261209T185701Z` 后 `up -d --no-build --no-deps account-pool-balancer`；旧版不认识新页面名，若已给子账号勾选新页面，旧版加载配置会报 unknown page，回退前需先取消勾选（或用本次 `config.json` 备份）。
 ## 控制台登录：同一 IP 1 小时失败 15 次永久封禁（2026-12-09 18:17 UTC，ffc5993）
 
 - 需求：同一 IP 1 小时内控制台登录失败 15 次即封禁；用户确认只算控制台登录失败、永久封禁需管理员手动解封、只禁止登录（不影响已登录会话和推理请求）。
