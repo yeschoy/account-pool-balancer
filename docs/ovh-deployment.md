@@ -38,6 +38,16 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral 概览剩余额度排除不可调度账号 + 注册机「排队中」可开始（2026-12-09 05:04 UTC，89ea326）
+
+- 背景：12-09 03:29–03:50 UTC `zai-glm-5-4` 50 次本地 429 `pool_cooling_down`：45 个启用号里 29 个硬隔离（27 个 402）、24 个该模型 403/1912 冷却、剩下的余额用完（11:27 北京时间 m3 等 402）。同时概览「Mistral 总额度剩余」显示 USD 3,702.18，其中约 3,000 来自 402 硬隔离号（zxg-02～15、11.19-02）的 vibe_budget 读数。注册机候选 `chosen.villas-8u@icloud.com` 自 11-24 起一直「排队中」：新增候选存为 `queued`，页面把 `queued` 当运行中只给「取消」，后端也不会自动开始。
+- `89ea326`：`mistralOverviewForPool` 跳过停用/硬隔离账号，新增 `excludedAccounts`（临时冷却仍计入）；卡片写明「其中 N 个停用/隔离不计入」，「额度数据」分母改为可调度账号。`GET /api/mistral/candidates` 新增 `active`（真正启动了 worker 的候选），页面对未启动的 `queued` 显示「待开始」+「开始」；排在串行闸门后的候选取消后变为「已取消」。新增 Go 测试 2 个与 web 断言；`go vet ./...`、`go test ./...`、18 个 node web 测试通过。
+- SSH：`ovh-server` 私钥改为 `~/.ssh/ovh_ed25519_12_8server`（本机 `~/.ssh/config`，旧文件备份 `config.bak-20261209`）。
+- 构建：`git archive 89ea326` gzip 上传、SHA256 一致 → `/home/ubuntu/project/account-pool-balancer-releases/20261209T050335Z-89ea326/`；**05:03:56.5–05:04:04.8** 构建 `account-pool-balancer:release-89ea326-20261209T050335Z`（`sha256:499b4eb7…`，revision `89ea326`）。旧镜像保留为 `rollback-20261209T050335Z`（= `4d05b6d`）。Compose 有效配置只差 image 一行。
+- 切换：**05:04:26.5** 停旧，**05:04:28.7** 备份完成（`data.tgz` 82,778,231 字节，SHA256 前16位 `20378de229b7740a`，`gzip -t` 通过），**05:04:29.1** 启动，**05:04:29.3** 宿主机首次健康（停机约 2.8 秒），05:04:59 前 Docker healthy；0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在。备份 `/home/ubuntu/backups/account-pool-balancer/20261209T050335Z-mistral-overview-registrar-89ea326/`。
+- 验收：`ai-internal` 双别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；`/assets/app.js?v=0c939809f3` 含 `excludedAccounts`/`待开始`；启动日志无 panic/fatal/corrupt。管理 API：Mistral 144 账号、排除 128、新鲜 16，剩余 USD 1,662.38 / 2,440（12 工作区）；候选列表 `active=[]`，该候选页面应显示「开始」（未代为点击，开始即真实注册）。
+- 未处理：可调度号里也有 vibe_budget 有余但 `zai-glm-5-4` 仍 402 的情况，剩余额度不代表每个模型都可用；Mistral VIP 48 个号额度读数均为未知（与本次无关）。
+- 回退：override image 改回 `account-pool-balancer:rollback-20261209T050335Z` 后 `up -d --no-build --no-deps account-pool-balancer`。
 ## Mistral VIP 补贴单轮上限 98%（2026-12-08 19:32 UTC，4d05b6d）
 
 - 背景：用户要求单轮缓存率最多 98%，并确认只限制补贴（真实缓存本来更高的轮次照实返回），做成设置。
