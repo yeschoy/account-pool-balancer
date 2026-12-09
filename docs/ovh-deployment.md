@@ -38,7 +38,14 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
-## Mistral VIP 爬升期改为逐轮递增本轮缓存率（2026-12-09 13:15 UTC，f60d159）
+## 控制台登录：同一 IP 1 小时失败 15 次永久封禁（2026-12-09 18:17 UTC，ffc5993）
+
+- 需求：同一 IP 1 小时内控制台登录失败 15 次即封禁；用户确认只算控制台登录失败、永久封禁需管理员手动解封、只禁止登录（不影响已登录会话和推理请求）。
+- 发现：原有「60 秒 5 次」限流按 TCP 对端计，线上经 `cloudflared` 走 Docker 网络，对端是代理地址，所有访客共用一个计数。`ffc5993` 改用 `requestIP`（私网对端时取 `CF-Connecting-IP` 等）；失败记录保留 1 小时，满 15 次写入 `data/ip-bans.json`（首次封禁时创建），登录返回 403「该 IP 登录失败次数过多，已被封禁，请联系管理员解封」。本机/私网/链路本地地址永不封禁（缺客户端头时不会把所有人锁在外面）。管理 API `GET /api/login-bans`、`DELETE /api/login-bans/{ip}`（子账号 403）；「子账号权限」页新增「登录封禁 IP」列表与解封。新增 `login_ban_test.go`（代理后按真实 IP、超 1 小时不计、私网不封、重启保留、子账号不可见、解封后可登录）；`go vet ./...`、`go test ./...`、18 个 node web 测试通过；本地浏览器验证列表与解封。
+- 构建：`git archive ffc5993` gzip 上传、SHA256 一致（`f9b6fd64…`）→ `/home/ubuntu/project/account-pool-balancer-releases/20261209T181724Z-ffc5993/`；**18:17:45.7–18:17:53.5** 构建 `account-pool-balancer:release-ffc5993-20261209T181724Z`（`sha256:22cad93c…`，revision `ffc5993`），回退 `rollback-20261209T181724Z`（= `f60d159`）。Compose 有效配置只差 image 一行。
+- 切换：**18:17:53.5** 停旧，**18:17:55.6** 备份完成（`data.tgz` 83,978,015 字节，SHA256 前16位 `75747d06a429cc29`，`gzip -t` 通过）存 `/home/ubuntu/backups/account-pool-balancer/20261209T181724Z-login-ban-ffc5993/`，**18:17:56.1** 启动，**18:17:56.3** 宿主机首次健康（停机约 2.8 秒），18:18:26 Docker healthy；0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在。
+- 验收：`ai-internal` 双别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；`/api/login-bans` 未登录 401（本机与公网）；`/assets/app.js?v=a4ed3472dd` 与首页含封禁列表；启动日志无 panic/fatal/corrupt。线上未做真实封禁演练（会占用真实 IP 计数）。
+- 回退：override image 改回 `account-pool-balancer:rollback-20261209T181724Z` 后 `up -d --no-build --no-deps account-pool-balancer`；旧版忽略 `ip-bans.json`，封禁失效。## Mistral VIP 爬升期改为逐轮递增本轮缓存率（2026-12-09 13:15 UTC，f60d159）
 
 - 背景：线上区间已由用户改为 95%–98%（revision 7268，单轮上限 99）。用户要求前 5 轮慢慢递增、不硬性要求会话总量达标、第 1 轮如实。旧爬升把会话总量差距平均分摊，前几轮低时第一轮爬升就顶到单轮上限，不是递增。
 - `f60d159`：新增 `cacheRangeRamp`，爬升期每轮本轮缓存率从上一轮报告值出发、按剩余轮数平分到下限，第「第几轮达标」轮正好到下限；之后仍按会话总量以单轮上限追赶、进入区间后保持；`lowerAbove` 不变。会话新增 `lastRep`。测试、`docs/mistral-vip.md`、spec、控制台说明同步。`go vet ./...`、`go test ./...`、18 个 node web 测试通过。
