@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"account-pool-balancer/internal/stats"
 )
 
 type consoleClient struct {
@@ -115,6 +117,7 @@ func TestViewerScopedReadOnlyAccess(t *testing.T) {
 		{"GET", "/api/accounts?provider=mistral", 403},
 		{"GET", "/api/settings?provider=mistral", 403},
 		{"GET", "/api/overview?provider=mistral", 403},
+		{"GET", "/api/accounts?provider=river", 403},
 		{"GET", "/api/client-keys", 403},
 		{"GET", "/api/viewers", 403},
 		{"PUT", "/api/settings?provider=mistral", 403},
@@ -182,5 +185,95 @@ func TestViewerScopedReadOnlyAccess(t *testing.T) {
 	}
 	if len(e.s.cfg.Get().Viewers) != 0 {
 		t.Fatal("viewer not removed")
+	}
+}
+
+func TestViewerOverviewAndAccountsAreRedacted(t *testing.T) {
+	e := newMistralEnv(t)
+	h := e.s.Handler()
+	admin := &consoleClient{t: t, h: h}
+	login := httptest.NewRecorder()
+	admin.csrf = e.s.admin.create(login, httptest.NewRequest("POST", "/api/login", nil)).csrf
+	admin.cookies = login.Result().Cookies()
+
+	secrets := []string{"sk-viewer-secret-0123456789", "proxy-user", "proxy-pass", "proxy.example", "owner@example.com", "private note"}
+	w := admin.do("POST", "/api/accounts", `{"provider":"mistral","name":"visible-acct","runtimeKey":"sk-viewer-secret-0123456789","proxyUrl":"http://proxy-user:proxy-pass@proxy.example:8080","email":"owner@example.com","note":"private note"}`)
+	if w.Code != 200 {
+		t.Fatalf("create account %d %s", w.Code, w.Body.String())
+	}
+	adminView := admin.do("GET", "/api/accounts?provider=mistral", "").Body.String()
+	for _, s := range secrets {
+		if !strings.Contains(adminView, s) {
+			t.Fatalf("admin account view lacks %q, so the redaction check proves nothing: %s", s, adminView)
+		}
+	}
+	if w := admin.do("POST", "/api/viewers", `{"username":"ops","password":"viewer-pass-1","pools":["mistral"],"pages":["overview","accounts","pools"]}`); w.Code != 200 {
+		t.Fatalf("create viewer %d %s", w.Code, w.Body.String())
+	}
+	v := &consoleClient{t: t, h: h}
+	if code := v.login("ops", "viewer-pass-1"); code != 200 {
+		t.Fatalf("viewer login %d", code)
+	}
+
+	w = v.do("GET", "/api/accounts?provider=mistral", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "visible-acct") {
+		t.Fatalf("viewer accounts %d %s", w.Code, w.Body.String())
+	}
+	for _, s := range secrets {
+		if strings.Contains(w.Body.String(), s) {
+			t.Errorf("viewer account list leaks %q: %s", s, w.Body.String())
+		}
+	}
+	w = v.do("GET", "/api/overview?provider=mistral", "")
+	if w.Code != 200 {
+		t.Fatalf("viewer overview %d %s", w.Code, w.Body.String())
+	}
+	for _, s := range secrets {
+		if strings.Contains(w.Body.String(), s) {
+			t.Errorf("viewer overview leaks %q", s)
+		}
+	}
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{"GET", "/api/pools", 200},
+		{"GET", "/api/accounts", 403},
+		{"GET", "/api/accounts?provider=river", 403},
+		{"GET", "/api/overview?provider=river", 403},
+		{"GET", "/api/overview", 403},
+		{"GET", "/api/logs/requests?provider=mistral", 403},
+		{"GET", "/api/staging?provider=mistral", 403},
+		{"GET", "/api/accounts/x/keys", 403},
+		{"POST", "/api/accounts", 403},
+		{"POST", "/api/accounts/x/refresh-quota", 403},
+		{"PUT", "/api/pools/mistral", 403},
+		{"POST", "/api/stats/reset-cache-rate?provider=mistral", 403},
+	} {
+		body := ""
+		if tc.method != "GET" {
+			body = "{}"
+		}
+		if w := v.do(tc.method, tc.path, body); w.Code != tc.want {
+			t.Errorf("%s %s = %d, want %d", tc.method, tc.path, w.Code, tc.want)
+		}
+	}
+}
+
+func TestViewerOverviewDropsEgressAndCacheRange(t *testing.T) {
+	o := map[string]any{
+		"stats":        stats.Summary{Proxies: map[string]stats.Bucket{"http://proxy.example:8080": {}}},
+		"factoryUsage": factoryUsageTotals{Accounts: []factoryUsageAccount{{AccountID: "a", Email: "owner@example.com"}}},
+		"cacheRange":   &cacheRangeOverview{Requests: 3},
+	}
+	viewerOverview(o)
+	b, _ := json.Marshal(o)
+	for _, s := range []string{"proxy.example", "owner@example.com"} {
+		if strings.Contains(string(b), s) {
+			t.Errorf("viewer overview keeps %q: %s", s, b)
+		}
+	}
+	if o["cacheRange"] != nil {
+		t.Errorf("cache range kept: %v", o["cacheRange"])
 	}
 }

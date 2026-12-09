@@ -636,13 +636,17 @@ type Admin struct {
 }
 
 // Viewer pages a sub-account can be granted. They are read-only views; no
-// grant reaches routing, settings, keys, accounts or registration machines.
+// grant reaches routing, settings, keys, proxies or registration machines.
+// The overview and account pages are served in a reduced form to viewers.
 const (
+	ViewerPageOverview = "overview"
+	ViewerPageAccounts = "accounts"
+	ViewerPagePools    = "pools"
 	ViewerPageRequests = "requests"
 	ViewerPageErrors   = "errors"
 )
 
-var ViewerPages = []string{ViewerPageRequests, ViewerPageErrors}
+var ViewerPages = []string{ViewerPageOverview, ViewerPageAccounts, ViewerPagePools, ViewerPageRequests, ViewerPageErrors}
 
 // ViewerPools are the pools a sub-account can be granted: every managed pool
 // that writes request/error logs (Telnyx is a registration machine only).

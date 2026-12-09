@@ -125,6 +125,7 @@ type cacheRangeRequest struct {
 	model      string
 	settings   config.MistralCacheRange
 	trackDrops bool
+	inferred   bool // session keyed by the first messages, no session id sent
 	// set per attempt before it runs
 	account    string
 	bindingHit bool
@@ -148,10 +149,17 @@ type cacheRangeLog struct {
 	Subsidy        int64    `json:"subsidy"`
 	SubsidyCost    *float64 `json:"subsidyCost,omitempty"`
 	Currency       string   `json:"currency,omitempty"`
+	// SessionInferred: the client sent no session id; the session was keyed
+	// by its first system/user messages.
+	SessionInferred bool `json:"sessionInferred,omitempty"`
 }
 
-func newCacheRangeRequest(cfg *config.Config, provider, model string, ident Identity) *cacheRangeRequest {
-	if provider != config.ProviderMistralVIP || ident.Fingerprint == "" {
+// newCacheRangeRequest is nil for every other pool and when both the range
+// and drop tracking are off. Without a session header or body id the session
+// falls back to the first system/user messages, so a header-less client still
+// has rounds; routing keeps its own identity.
+func (s *Server) newCacheRangeRequest(cfg *config.Config, provider, model, scope string, ident Identity, body map[string]any) *cacheRangeRequest {
+	if provider != config.ProviderMistralVIP {
 		return nil
 	}
 	m := cfg.MistralFor(provider)
@@ -159,20 +167,20 @@ func newCacheRangeRequest(cfg *config.Config, provider, model string, ident Iden
 	if !settings.Enabled && !drops {
 		return nil
 	}
-	return &cacheRangeRequest{key: ident.Fingerprint, model: model, settings: settings, trackDrops: drops}
-}
-
-// cacheRangeIdentity is the session the VIP range counts against. Without a
-// session header or body id it falls back to the first system/user messages,
-// so a header-less client still has rounds; routing keeps its own identity.
-func (s *Server) cacheRangeIdentity(scope, provider string, ident Identity, body map[string]any) Identity {
-	if ident.Fingerprint != "" || provider != config.ProviderMistralVIP {
-		return ident
+	key, inferred := ident.Fingerprint, false
+	if key == "" {
+		// Drop tracking needs a bound account, which a header-less request
+		// never has, so only the range itself pays for the message hash.
+		if !settings.Enabled {
+			return nil
+		}
+		stable := stableConversation(routingHistory(body))
+		if stable == "" {
+			return nil
+		}
+		key, inferred = s.fingerprint(scope, "messages", stable), true
 	}
-	if stable := stableConversation(routingHistory(body)); stable != "" {
-		return Identity{Source: "message_hmac", KeyType: "message_hmac", Confidence: "fallback", Fingerprint: s.fingerprint(scope, "messages", stable)}
-	}
-	return ident
+	return &cacheRangeRequest{key: key, model: model, settings: settings, trackDrops: drops, inferred: inferred}
 }
 
 func floorBlock(n int64) int64 { return n / cacheRangeBlock * cacheRangeBlock }
@@ -244,7 +252,7 @@ func rate(cached, prompt int64) *float64 {
 
 // plan decides the value to report without recording it.
 func (c *mistralCacheRange) plan(q *cacheRangeRequest, prompt, real int64, now time.Time) (int64, *cacheRangeLog) {
-	lg := &cacheRangeLog{RealCached: real, ReportedCached: real}
+	lg := &cacheRangeLog{RealCached: real, ReportedCached: real, SessionInferred: q.inferred}
 	st := q.settings
 	sh := c.shard(q.key)
 	sh.mu.Lock()

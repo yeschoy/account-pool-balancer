@@ -576,6 +576,16 @@ func (s *Server) apiAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		views = kept
 	}
+	if _, viewer := s.sessionViewer(r); viewer {
+		out := []accountView{}
+		if providerParam(r) != "" {
+			for _, v := range views {
+				out = append(out, viewerAccount(v))
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"accounts": out})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"revision": cfg.Revision, "accounts": views})
 }
 
@@ -2224,7 +2234,7 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 			cacheRangeView.DeprioritizedNames = append(cacheRangeView.DeprioritizedNames, name(id))
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"go":                      goView,
 		"mistral":                 mistralView,
 		"cacheRange":              cacheRangeView,
@@ -2259,7 +2269,11 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 		"provider":                want,
 		"uptimeSec":               int64(time.Since(s.started).Seconds()),
 		"strategy":                strategy,
-	})
+	}
+	if _, viewer := s.sessionViewer(r); viewer {
+		viewerOverview(out)
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // apiResetCacheRate deliberately requires an explicit pool: a missing or

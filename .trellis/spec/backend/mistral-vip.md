@@ -46,11 +46,14 @@ realRounds 0–100, `0 < low ≤ high < 100`. Only the VIP save branch writes it
 
 Per request (`internal/server/mistral_cache_range.go`):
 
-1. `newCacheRangeRequest` returns nil unless provider is VIP, a session
-   fingerprint exists and the range or drop tracking is on. Without a routing
-   fingerprint, `cacheRangeIdentity` falls back to the message HMAC of the
-   first system/user text (range only; routing identity is unchanged), so a
-   header-less client still gets rounds. Every other pool
+1. `newCacheRangeRequest` returns nil unless provider is VIP and the range
+   or drop tracking is on. Without a routing fingerprint it keys the session
+   by the message HMAC of the first system/user text (range only; routing
+   identity is unchanged; `cacheRange.sessionInferred` in the request log),
+   so a header-less client still gets rounds. That hash (~50 µs for 12 KB of
+   first messages) is computed only when the range is enabled: drop tracking
+   needs a bound account, which a header-less request never has. Disabled
+   range on a header-less request: ~13 ns, 0 alloc. Every other pool
    pays one nil check per stream event (~4 ns, 0 alloc).
 2. The decision is taken once, on the first frame with final usage and
    `prompt > 0`; Responses streams only on `response.completed` /

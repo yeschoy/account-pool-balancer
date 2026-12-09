@@ -510,7 +510,7 @@ func TestMistralVIPCacheRangeEndToEnd(t *testing.T) {
 	}
 	applied := 0
 	for _, rec := range logs {
-		if rec.CachedTokens == nil || *rec.CachedTokens != 1000 || rec.InputTokens == nil || *rec.InputTokens != 10000 || rec.CacheRange == nil {
+		if rec.CachedTokens == nil || *rec.CachedTokens != 1000 || rec.InputTokens == nil || *rec.InputTokens != 10000 || rec.CacheRange == nil || rec.CacheRange.SessionInferred {
 			t.Fatalf("log not real: %+v", rec)
 		}
 		if rec.CacheRange.Applied {
@@ -592,6 +592,9 @@ func TestMistralVIPCacheRangeZeroCacheWithoutSessionHeader(t *testing.T) {
 		}
 		if rec.AffinityConfidence != "none" {
 			t.Fatalf("routing identity changed: %q", rec.AffinityConfidence)
+		}
+		if !rec.CacheRange.SessionInferred {
+			t.Fatalf("inferred session not marked: %+v", rec.CacheRange)
 		}
 		reasons[rec.CacheRange.Reason]++
 	}

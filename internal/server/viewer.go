@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"account-pool-balancer/internal/config"
+	"account-pool-balancer/internal/stats"
 )
 
 // Sub-accounts ("viewers") are read-only console logins. Their sessions go
@@ -29,9 +30,15 @@ func (s *Server) viewerGate(w http.ResponseWriter, r *http.Request, user string,
 	case "GET /api/pools", "POST /api/password":
 		h(w, r)
 		return
-	case "GET /api/logs/{kind}", "GET /api/viewer/accounts":
-		kind := r.PathValue("kind")
-		if r.Pattern == "GET /api/viewer/accounts" || v.CanPage(kind) {
+	case "GET /api/logs/{kind}", "GET /api/viewer/accounts", "GET /api/overview", "GET /api/accounts":
+		page := r.PathValue("kind")
+		switch r.Pattern {
+		case "GET /api/overview":
+			page = config.ViewerPageOverview
+		case "GET /api/accounts":
+			page = config.ViewerPageAccounts
+		}
+		if r.Pattern == "GET /api/viewer/accounts" || v.CanPage(page) {
 			if p := r.URL.Query().Get("provider"); p != "" && v.CanPool(p) {
 				h(w, r)
 				return
@@ -61,6 +68,74 @@ func (s *Server) apiViewerAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"accounts": out})
+}
+
+// viewerAccount is the account row a sub-account sees. It is an allowlist:
+// keys, proxies, egress addresses, user agents, contact details, notes and
+// upstream error texts (which can name a proxy) are left out, and a field
+// added to accountView later stays hidden until it is copied here.
+func viewerAccount(a accountView) accountView {
+	v := accountView{ID: a.ID, Provider: a.Provider, Name: a.Name, Group: a.Group, Enabled: a.Enabled,
+		MaxConcurrent: a.MaxConcurrent, MaxRPM: a.MaxRPM, Weight: a.Weight, Priority: a.Priority,
+		CreatedAt: a.CreatedAt, Runtime: a.Runtime, QuotaFresh: a.QuotaFresh, MistralBudgetWindow: a.MistralBudgetWindow,
+		RoutableModels: a.RoutableModels, SharedWith: a.SharedWith, TokenIncomplete: a.TokenIncomplete, Usage24h: a.Usage24h,
+		ModelStudioPlan: a.ModelStudioPlan, ModelStudioQuotaState: a.ModelStudioQuotaState, ModelStudioQuotaNote: a.ModelStudioQuotaNote}
+	if a.Diagnosis != nil {
+		d := *a.Diagnosis
+		d.Detail = ""
+		v.Diagnosis = &d
+	}
+	if a.Deploy != nil {
+		d := *a.Deploy
+		d.CatalogError = ""
+		v.Deploy = &d
+	}
+	if a.Factory != nil {
+		f := *a.Factory
+		f.UserID, f.OrgID, f.QuotaError = "", "", ""
+		v.Factory = &f
+	}
+	if a.Quota != nil {
+		q := *a.Quota
+		q.WorkspaceMemberID, q.LastError, q.CatalogError, q.PerchError = "", "", "", ""
+		if q.Factory != nil {
+			f := *q.Factory
+			f.UserID, f.OrgID, f.QuotaError = "", "", ""
+			q.Factory = &f
+		}
+		if q.ALTAPI != nil {
+			alt := *q.ALTAPI
+			alt.UserID, alt.Username, alt.BalanceSource = 0, "", ""
+			q.ALTAPI = &alt
+		}
+		v.Quota = &q
+	}
+	if a.FactoryUsage != nil {
+		fu := *a.FactoryUsage
+		fu.Email = ""
+		v.FactoryUsage = &fu
+	}
+	return v
+}
+
+// viewerOverview strips what a sub-account may not see from an overview:
+// per-egress statistics (keyed by proxy), account e-mails and the VIP
+// cache-range strategy and its sessions.
+func viewerOverview(o map[string]any) {
+	if st, ok := o["stats"].(stats.Summary); ok {
+		st.Proxies = map[string]stats.Bucket{}
+		o["stats"] = st
+	}
+	if fu, ok := o["factoryUsage"].(factoryUsageTotals); ok {
+		accounts := make([]factoryUsageAccount, len(fu.Accounts))
+		for i, a := range fu.Accounts {
+			a.Email = ""
+			accounts[i] = a
+		}
+		fu.Accounts = accounts
+		o["factoryUsage"] = fu
+	}
+	o["cacheRange"] = nil
 }
 
 type viewerView struct {

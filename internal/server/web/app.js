@@ -320,10 +320,12 @@ const pages = { pools: loadPools, users: () => loadUsers(), noaccess: async () =
   };
 // viewerPages are the pages a sub-account may open on the current pool.
 function viewerPages() {
-  if (!poolEnabled(pool)) return [];
   const granted = me.pages || [];
-  if (pool === 'perch') return granted.includes('requests') ? ['prequests'] : [];
-  return ['requests', 'errors'].filter((p) => granted.includes(p));
+  const pools = granted.includes('pools') ? ['pools'] : [];
+  if (!poolEnabled(pool)) return pools;
+  // Perch has its own overview/account pages, which read admin-only endpoints.
+  if (pool === 'perch') return [...(granted.includes('requests') ? ['prequests'] : []), ...pools];
+  return ['overview', 'accounts', 'requests', 'errors', 'pools'].filter((p) => granted.includes(p));
 }
 // goViewer is go() for a sub-account: only granted log pages, and none of the
 // pool initializers, which read admin-only endpoints.
@@ -336,6 +338,9 @@ function goViewer(page) {
   $$('.page').forEach((p) => p.classList.toggle('hidden', p.id !== 'page-' + page));
   clearInterval(refreshTimer);
   pages[page]().catch((e) => toast(e.message));
+  if (page === 'overview' || page === 'accounts') {
+    refreshTimer = setInterval(() => { if (!document.hidden && !$('#modal').open) pages[currentPage]().catch(() => {}); }, 15000);
+  }
 }
 function go(page) {
   if (isViewer()) { goViewer(page); return; }
@@ -457,6 +462,11 @@ function renderPoolTabs() {
     'opencode-zen': '添加 Zen API Key；独立分组，不会推断或混入 Go 池。请先在设置启用 OpenCode。',
     'opencode-go': '添加 Go API Key；额度是订阅共享百分比，不对多个 Key 求和。请先在设置启用 OpenCode。',
   }[pool] || '还没有账号。点「设备授权添加」，在已登录该账号的浏览器里批准即可。';
+  if (viewer) {
+    for (const id of ['#btn-reset-cache-rate', '#x50-pool-proxy', '#btn-import', '#btn-add-manual', '#btn-factory-login', '#btn-add-device', '#oc-batch', '#stg-panel']) $(id).classList.toggle('hidden', true);
+    $('#acc-empty').textContent = '当前号池还没有账号。';
+  }
+  $('#pools-table th:last-child').classList.toggle('hidden', viewer);
 }
 $('#pool-tabs').addEventListener('click', (ev) => {
   const b = ev.target.closest('.pool-tab');
@@ -494,7 +504,7 @@ async function readPoolStates() {
 async function loadPools() {
   const data = await readPoolStates();
   renderPoolTabs();
-  $('#pools-table tbody').innerHTML = data.pools.map((p) => `<tr><td>${esc(POOL_LABEL[p.provider] || p.provider)}</td><td>${num(p.accounts)}</td><td><span class="badge ${p.enabled ? 'ok' : ''}">${p.enabled ? '已开启' : '已关闭'}</span></td><td><button class="btn small ${p.enabled ? '' : 'primary'}" data-pool-toggle="${esc(p.provider)}" data-enabled="${p.enabled ? 'false' : 'true'}">${p.enabled ? '关闭号池' : '开启号池'}</button></td></tr>`).join('');
+  $('#pools-table tbody').innerHTML = data.pools.map((p) => `<tr><td>${esc(POOL_LABEL[p.provider] || p.provider)}</td><td>${num(p.accounts)}</td><td><span class="badge ${p.enabled ? 'ok' : ''}">${p.enabled ? '已开启' : '已关闭'}</span></td>${isViewer() ? '' : `<td><button class="btn small ${p.enabled ? '' : 'primary'}" data-pool-toggle="${esc(p.provider)}" data-enabled="${p.enabled ? 'false' : 'true'}">${p.enabled ? '关闭号池' : '开启号池'}</button></td>`}</tr>`).join('');
   $('#pools-table').dataset.revision = data.revision;
 }
 $('#pools-table').addEventListener('click', async (ev) => {
@@ -576,7 +586,7 @@ async function loadOverview() {
   $('#ov-cards').innerHTML = cards.map(([l, v, s]) => `<div class="card"><div class="label">${esc(l)}</div><div class="value">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join('');
   // ALTapi 的卡片需要异步取快照：先渲染占位，拿到数据后由 syncALTOverviewCards
   // 就地替换。loadOverview 是同步拼 cards 的，不能在这里 await。
-  if (isALTapi() && window.POOL_ALTAPI) window.POOL_ALTAPI.altPrefetchStatus();
+  if (!isViewer()) { if (isALTapi() && window.POOL_ALTAPI) window.POOL_ALTAPI.altPrefetchStatus(); }
   const models = Object.entries(o.stats.models || {}).sort((a, b) => b[1].r - a[1].r);
   const ttftByModel = {};
   for (const m of (o.factoryUsage?.models || [])) if (m.ttftP50Ms) ttftByModel[m.model] = m;
@@ -1056,7 +1066,7 @@ function accountRow(a) {
   const tier = q && (q.tier || q.membershipTier) ? `<span class="badge accent">${esc(q.tier || q.membershipTier)}</span>` : '';
   const shared = a.sharedWorkspaceWith && a.sharedWorkspaceWith.length ? `<span class="badge warn" title="与其他账号同一工作区，额度共享">共享工作区</span>` : '';
   return `<tr data-id="${esc(a.id)}">
-    <td><div class="acc-name">${managedKeyPool() ? `<input type="checkbox" data-oc-select="${esc(a.id)}" aria-label="选择 ${esc(a.name)}" ${ocSelected.has(a.id) ? 'checked' : ''}> ` : ''}${esc(a.name)}</div><div class="acc-sub">${esc(a.email || a.id)}</div>${accountCredentialHTML(a)}
+    <td><div class="acc-name">${managedKeyPool() && !isViewer() ? `<input type="checkbox" data-oc-select="${esc(a.id)}" aria-label="选择 ${esc(a.name)}" ${ocSelected.has(a.id) ? 'checked' : ''}> ` : ''}${esc(a.name)}</div><div class="acc-sub">${esc(a.email || a.id)}</div>${accountCredentialHTML(a)}
       <div class="chips"><span class="badge">${esc(a.group)}</span>${tier}${a.factoryOAuth ? '<span class="badge accent" title="WorkOS 设备授权；访问令牌自动续期，Refresh Token 不展示">OAuth 授权</span>' : ''}${a.userAgent ? '<span class="badge" title="' + esc(a.userAgent) + '">UA</span>' : ''}${a.provider === 'factory' && !a.hasProxy ? '<span class="badge bad" title="未配置出站代理：Factory/WorkOS 会看到本机出口 IP；浏览器授权页仍使用本机浏览器 IP">直连出口</span>' : ''}${a.hasProxy ? '<span class="badge" title="' + esc(a.proxyUrl) + '">代理</span>' : ''}${a.priority !== 50 ? '<span class="badge">优先级 ' + a.priority + '</span>' : ''}${shared}</div></td>
     <td>${status}</td>
     <td>${windowsHTML(a)}</td>
@@ -1066,7 +1076,7 @@ function accountRow(a) {
     <td class="num">${r.rpm} / ${effLimit(a.maxRpm, st.learnedRpm)}</td>
     <td class="num">${r.health === null || r.health === undefined ? '<span class="muted">—</span>' : pct(r.health)}<div class="acc-sub">${r.samples} 样本</div></td>
     <td class="num">${num(r.selections)} / ${num(r.bindings)}${pool === 'opencode-go' ? `<div class="acc-sub" title="当前分钟及前59分钟的网关已发送推理次数，包含会话命中；不含额度/诊断。分钟级窗口，新版本升级前的历史不回填。">近1h 已发 ${num(r.recentRequests1h ?? 0)} 次 · 待发 ${num(r.pendingRequests ?? 0)}</div>` : ''}</td>
-    <td>${a.provider === 'tokenharbor' ? `<button class="btn small" data-account-copy-key="${esc(a.id)}">复制 Key</button>` : ''}<div class="menu"><button class="btn small" data-menu>操作 ▾</button></div></td>
+    <td>${isViewer() ? '' : `${a.provider === 'tokenharbor' ? `<button class="btn small" data-account-copy-key="${esc(a.id)}">复制 Key</button>` : ''}<div class="menu"><button class="btn small" data-menu>操作 ▾</button></div>`}</td>
   </tr>`;
 }
 
@@ -1179,7 +1189,7 @@ async function loadAccounts() {
   $('#acc-table tbody').innerHTML = rows.map(accountRow).join('');
   $('#acc-empty').classList.toggle('hidden', d.accounts.length > 0);
   applyWidths($('#acc-table'));
-  await loadStaging();
+  if (!isViewer()) await loadStaging();
 }
 
 // ---- staging: open-endpoint imports that collide with an account ----
@@ -2235,7 +2245,7 @@ function cacheRangeLogCell(r) {
   if (!r.cacheRange) return '';
   const c = r.cacheRange;
   const shown = r.reportedCachedTokens != null ? `客户端缓存 ${num(r.reportedCachedTokens)}（${c.subsidy < 0 ? '−' + num(-c.subsidy) : '+' + num(c.subsidy)}）` : '客户端缓存 = 真实';
-  return `<div class="acc-sub" title="VIP 会话缓存率区间：只改返回给客户端的 cached_tokens；输入/输出/费用/统计均为真实值">${esc(shown)} · ${esc(CACHE_RANGE_REASON[c.reason] || c.reason)}</div>`;
+  return `<div class="acc-sub" title="VIP 会话缓存率区间：只改返回给客户端的 cached_tokens；输入/输出/费用/统计均为真实值">${esc(shown)} · ${esc(CACHE_RANGE_REASON[c.reason] || c.reason)} · 第 ${num(c.round)} 轮${c.sessionInferred ? ' · 推断会话' : ''}</div>`;
 }
 function requestRow(r) {
   const tok = [r.inputTokens, r.outputTokens, r.cachedTokens].map((v) => v === null || v === undefined ? '—' : num(v)).join(' / ');
@@ -2345,7 +2355,7 @@ for (const [kind, p] of Object.entries(LOG_PREFIX)) {
 }
 
 // ---- sub-accounts (admin only) ----
-const VIEWER_PAGE_LABEL = { requests: '请求日志', errors: '错误日志' };
+const VIEWER_PAGE_LABEL = { overview: '概览', accounts: '账号列表（只读，不含密钥/代理）', pools: '号池启停状态（只读）', requests: '请求日志', errors: '错误日志' };
 let viewerOptions = { pools: [], pages: [] };
 let viewersCache = [];
 async function loadUsers() {
