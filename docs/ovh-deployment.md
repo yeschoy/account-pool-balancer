@@ -38,7 +38,14 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
-## Mistral 注册机：worker 输出合同 + Kratos flow 用 JSON 头（2026-12-09 07:55 / 08:02 UTC，d2cab63 → c8cb639）
+## 控制台只读子账号（按号池 + 页面授权）（2026-12-09 10:45 UTC，8f5e269）
+
+- 功能：管理员在「子账号权限」页创建子账号（用户名 + 密码），勾选可见号池（`config.Providers`，含 `mistral-vip`）与可见页面（仅「请求日志」「错误日志」）。子账号只读：不能看/改策略、设置、账号，不能删除或清空日志，详细日志不开放。服务端 `viewerGate` 白名单兜底，停用/删除子账号立即使其会话失效。配置字段 `viewers`，会话持久化增加 `user`。
+- 测试：`go vet`、`go test ./internal/server ./internal/config` 通过，18 个 node web 测试通过。
+- 构建：`git archive 8f5e269` gzip 上传、SHA256 一致（`79b4563f…`）→ `/home/ubuntu/project/account-pool-balancer-releases/20261209T104512Z-8f5e269/`；**10:45:32.2–10:45:40.0** 构建 `account-pool-balancer:release-8f5e269-20261209T104512Z`（`sha256:2ca6d2a5…`，revision `8f5e269`），回退 `rollback-20261209T104512Z`（= `c8cb639`）。Compose 有效配置只差 image 一行。
+- 切换：**10:45:53.6** 停旧，**10:45:55.8** 备份完成（`data.tgz` 83,266,310 字节，SHA256 前16位 `128cefb6ce23f5b5`，`gzip -t` 通过）存 `/home/ubuntu/backups/account-pool-balancer/20261209T104512Z-viewer-accounts-8f5e269/`，**10:45:56.3** 启动，**10:45:56.5** 宿主机首次健康（停机约 2.9 秒），10:46:27 Docker healthy；0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在。
+- 验收：`ai-internal` 双别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；`/assets/app.js?v=3962421056` 含子账号代码，首页含用户名输入框与「子账号权限」页；`/api/viewers` 未登录 401（路由已注册）；启动日志无 panic/fatal/corrupt。未在线上创建子账号做登录实测（无管理员凭据）。
+- 回退：override image 改回 `account-pool-balancer:rollback-20261209T104512Z` 后 `up -d --no-build --no-deps account-pool-balancer`；旧版不认识 `viewers` 字段，子账号无法登录。## Mistral 注册机：worker 输出合同 + Kratos flow 用 JSON 头（2026-12-09 07:55 / 08:02 UTC，d2cab63 → c8cb639）
 
 - 背景：候选 `chosen.villas-8u@icloud.com` 注册一直失败，页面只显示 Go 侧 JSON 解析错误。原因一：worker 的进度 `print` 写进 stdout，破坏「stdout 一行 JSON 结果」合同，真实错误被吞。原因二：`KratosProtocol` 用导航头（`Accept: text/html`）请求 `/self-service/{registration,login,verification}/browser`，Kratos 303 到 `v2.auth.mistral.ai` 的 HTML 页，`r.json()` 报 `JSONDecodeError`（容器内 curl 对比：HTML Accept → 200 HTML 登录页；`Accept: application/json` → 200 flow JSON）。
 - `d2cab63`：worker 进度改走 stderr、stdout 只输出一行结果；Go `parseMistralWorkerOutput` 取最后一行 JSON；新增 `mistral_worker_output_test.go`。`c8cb639`：新增 `KratosProtocol._init_flow`，三处 flow 初始化改用 XHR 头且不带 `x-csrftoken`，非 JSON/无 id 时抛出带状态码和正文开头的明确错误；新增 `tools/mistral/test_protocol_flow.py`。Go 全量测试、`tools/mistral` pytest 51 个通过；容器内实测 registration/login/verification 三个 flow 均拿到 id 与 csrf。
