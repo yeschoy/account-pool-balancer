@@ -54,12 +54,20 @@ Per request (`internal/server/mistral_cache_range.go`):
    pays one nil check per stream event (~4 ns, 0 alloc).
 2. The decision is taken once, on the first frame with final usage and
    `prompt > 0`; Responses streams only on `response.completed` /
-   `response.incomplete`. Order: disabled → warmup (`seen < realRounds`) → `cacheRangeTarget`.
+   `response.incomplete`. Order: disabled → warmup (`seen < realRounds`) →
+   ramp (`seen+1 ≤ target`, unless `lowerAbove` applies) → `cacheRangeTarget`.
    The target round is `max(minRequests, realRounds+1)`; `remaining =
-   target − seen` (≥ 1). Rates are the session total `Σreported / Σprompt`,
+   target − seen` (≥ 1).
+   Ramp (`cacheRangeRamp`): the per-round rate steps from the previous round's
+   reported rate (`session.lastRep`, 0 for round 1, clamped to `low`) by
+   `(low − prev) / remaining`, so round `target` reports `low` of its prompt;
+   `want = ceil64(rate·prompt)` capped at `floor64(high·(sumP+prompt) − sumRep)`
+   and `floor64(roundCap·prompt)`, never below `real`. The session total is not
+   required to be in range during the ramp. Rates are the session total `Σreported / Σprompt`,
    never a per-round average. A session idle ≥ `windowMin` minutes restarts
    at round 1 (checked on plan and commit).
 3. `cacheRangeTarget(sumP, sumRep, prompt, real, low, high, roundCap, lowerAbove, remaining)`
+   (raising only after the target round, so `remaining = 1`; lowering also during the ramp)
    projects the remaining rounds as copies of this one
    (`projP = sumP + remaining·prompt`, `projRep = sumRep + remaining·real`):
    - session total including this request below `low`: extra
@@ -87,8 +95,10 @@ Invariants (tests: `mistral_cache_range_test.go`):
 
 - With `lowerAbove` off (default): reported ≥ real, a raise never above `roundCap` of the prompt (a higher real value stands),
   and never pushes the session total above `high`. Rounds ≤ realRounds are
-  real; the session total climbs each round up to the target round and is in
-  `[low, high]` from it whenever reachable.
+  real; ramp rounds raise each response's own rate monotonically to `low`
+  at the target round; after it the session total climbs at up to `roundCap`
+  per round and stays in `[low, high]` once reached (above `high` only from
+  real values).
 - With `lowerAbove` on, only sessions above the range are lowered, each
   response stays ≥ `low` of its prompt and ≤ real; below/in-range
   behaviour is unchanged.

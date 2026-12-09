@@ -18,9 +18,10 @@ import (
 // The VIP pool's per-session cache-rate range. The target is the whole
 // session's total rate, sum(reported cached) / sum(prompt), not a per-round
 // average. The first realRounds responses are always real; from the next one
-// the session total is moved toward the range a share of the remaining gap at
-// a time, so it reaches the range by round minRequests (the "target round")
-// and is held there afterwards. A response never reports fewer cached tokens
+// each response's own rate climbs a step at a time from the previous round to
+// lowPercent by round minRequests (the "target round"), and from then on the
+// session total is pulled into the range as fast as the round cap allows and
+// held there. A response never reports fewer cached tokens
 // than it really had when raising, nor more than maxRoundPercent of its prompt. Above the range
 // the real value stands unless lowerAbove asks to pull the total back down to
 // highPercent the same gradual way. Sessions inferred from the messages count
@@ -48,6 +49,7 @@ type cacheRangeSession struct {
 	sumP, sumReal, sumRe int64
 	lastAt               int64
 	lastReal             float64 // -1 until a request with a prompt was seen
+	lastRep              float64 // reported rate of the last round with a prompt
 	lastAccount          string
 	model                string
 }
@@ -57,7 +59,7 @@ type cacheRangeSession struct {
 func (s *cacheRangeSession) live(cutoff int64) bool { return s != nil && s.lastAt >= cutoff }
 
 func (s *cacheRangeSession) restart() {
-	s.seen, s.sumP, s.sumReal, s.sumRe, s.lastReal, s.lastAccount = 0, 0, 0, 0, -1, ""
+	s.seen, s.sumP, s.sumReal, s.sumRe, s.lastReal, s.lastRep, s.lastAccount = 0, 0, 0, 0, -1, 0, ""
 }
 
 func cacheRangeIdle(st config.MistralCacheRange) time.Duration {
@@ -213,6 +215,25 @@ func cacheRangeTarget(sumP, sumRep, prompt, real int64, low, high, roundCap floa
 	return real
 }
 
+// cacheRangeRamp is the per-round climb up to the target round: each response
+// reports a rate a share of the way from the previous round's reported rate
+// to low, landing on low at the target round, so the client sees the cache
+// warm up gradually instead of jumping to the cap. The session total is not
+// required to be in range yet; rounds after the target close the gap through
+// cacheRangeTarget. Never below real, above roundCap of this prompt, or past
+// the session's high bound.
+func cacheRangeRamp(sumP, sumRep, prompt, real int64, prevRate, low, high, roundCap float64, remaining int) int64 {
+	if prompt <= 0 {
+		return real
+	}
+	prevRate = min(max(prevRate, 0), low/100)
+	r := prevRate + (low/100-prevRate)/float64(max(remaining, 1))
+	want := ceilBlock(int64(math.Ceil(r * float64(prompt))))
+	highGoal := int64(high / 100 * float64(sumP+prompt))
+	want = min(want, floorBlock(highGoal-sumRep), floorBlock(int64(roundCap/100*float64(prompt))))
+	return max(want, real)
+}
+
 func rate(cached, prompt int64) *float64 {
 	if prompt <= 0 {
 		return nil
@@ -229,8 +250,9 @@ func (c *mistralCacheRange) plan(q *cacheRangeRequest, prompt, real int64, now t
 	sh.mu.Lock()
 	var seen int
 	var sumP, sumRe int64
+	var prevRate float64
 	if s := sh.sessions[q.key]; s.live(now.Add(-cacheRangeIdle(st)).UnixNano()) {
-		seen, sumP, sumRe = s.seen, s.sumP, s.sumRe
+		seen, sumP, sumRe, prevRate = s.seen, s.sumP, s.sumRe, s.lastRep
 	}
 	sh.mu.Unlock()
 	target := cacheRangeTargetRound(st)
@@ -245,7 +267,12 @@ func (c *mistralCacheRange) plan(q *cacheRangeRequest, prompt, real int64, now t
 	case seen < st.RealRounds:
 		lg.Reason = "warmup"
 	default:
-		reported = cacheRangeTarget(sumP, sumRe, prompt, real, st.LowPercent, st.HighPercent, st.RoundCap(), st.LowerAbove, target-seen)
+		lowerNow := st.LowerAbove && float64(sumRe+real) > st.HighPercent/100*float64(sumP+prompt)
+		if seen+1 <= target && !lowerNow {
+			reported = cacheRangeRamp(sumP, sumRe, prompt, real, prevRate, st.LowPercent, st.HighPercent, st.RoundCap(), target-seen)
+		} else {
+			reported = cacheRangeTarget(sumP, sumRe, prompt, real, st.LowPercent, st.HighPercent, st.RoundCap(), st.LowerAbove, target-seen)
+		}
 		switch {
 		case reported > real && seen+1 < target:
 			lg.Reason, lg.Applied = "ramping", true
@@ -293,7 +320,7 @@ func (c *mistralCacheRange) commit(q *cacheRangeRequest, prompt, real, reported 
 		now := float64(real) / float64(prompt)
 		dropped = q.trackDrops && q.bindingHit && q.account != "" && s.lastAccount == q.account &&
 			s.lastReal >= cacheDropPrevRate && now < cacheDropNowRate && prompt >= cacheDropMinPrompt
-		s.lastReal = now
+		s.lastReal, s.lastRep = now, float64(reported)/float64(prompt)
 	}
 	s.lastAt, s.lastAccount, s.model = at, q.account, q.model
 	sh.mu.Unlock()

@@ -122,10 +122,10 @@ func TestCacheRangeLedgerRampsSessionTotalIntoRange(t *testing.T) {
 		if *q.log.RateAfter != total {
 			t.Fatalf("round %d rateAfter %v is not the session total %v", i+1, *q.log.RateAfter, total)
 		}
-		if i >= 2 && i < 5 && total <= prev {
+		if i >= 2 && i < 8 && total <= prev {
 			t.Fatalf("round %d session total did not climb: %v -> %v", i+1, prev, total)
 		}
-		if i >= 4 && (total < 0.80 || total > 0.85) {
+		if i >= 8 && (total < 0.80 || total > 0.85) {
 			t.Fatalf("round %d session total %v outside [80%%, 85%%]", i+1, total)
 		}
 		prev = total
@@ -137,8 +137,10 @@ func TestCacheRangeLedgerRampsSessionTotalIntoRange(t *testing.T) {
 	if want := "warmup,warmup,ramping,ramping,subsidized"; strings.Join(reasons[:5], ",") != want {
 		t.Fatalf("reasons %v", reasons[:5])
 	}
-	if fmt.Sprint(reported[:5]) != "[6000 6000 9344 9344 9344]" {
-		t.Fatalf("reported %v", reported[:5])
+	// Rounds 3-5 step the per-round rate 60% -> 80% in thirds (66.7%, 73.6%,
+	// 80%, block aligned); later rounds close the session gap at the 98% cap.
+	if fmt.Sprint(reported[:9]) != "[6000 6000 6720 7360 8000 9792 9792 9792 8576]" {
+		t.Fatalf("reported %v", reported[:9])
 	}
 	// 45 one-minute rounds span more than the 30-minute idle limit; only a gap restarts.
 	if last.Round != 45 || last.TargetRound != 5 {
@@ -146,16 +148,43 @@ func TestCacheRangeLedgerRampsSessionTotalIntoRange(t *testing.T) {
 	}
 }
 
-func TestCacheRangeLedgerGrowingPromptsReachRangeByTargetRound(t *testing.T) {
+func TestCacheRangeLedgerRampClimbsEachRound(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		realRounds int
+		want       string
+	}{
+		// low 95, target round 5, real cache always 0
+		{"first round real", 1, "[0 2432 4800 7168 9536]"},
+		{"two real rounds", 2, "[0 0 3200 6400 9536]"},
+	} {
+		c := newMistralCacheRange()
+		now := time.Unix(1_800_000_000, 0)
+		var got []int64
+		for i := 0; i < 5; i++ {
+			q := cacheRangeTestRequest(true)
+			q.settings.LowPercent, q.settings.HighPercent, q.settings.RealRounds, q.settings.MaxRoundPercent = 95, 98, tc.realRounds, 99
+			got = append(got, c.observe(q, 10000, 0, now))
+			c.confirm(q, 10000, true, now)
+			now = now.Add(time.Minute)
+		}
+		if fmt.Sprint(got) != tc.want {
+			t.Errorf("%s: reported %v want %s", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestCacheRangeLedgerGrowingPromptsReachRangeAfterRamp(t *testing.T) {
 	c := newMistralCacheRange()
 	now := time.Unix(1_800_000_000, 0)
 	// A cold first round, then the previous prompt cached each time.
-	prompts := []int64{20000, 22000, 24000, 26000, 28000, 30000}
-	var sumP, sumRe int64
-	for i, p := range prompts {
+	var sumP, sumRe, prevRep int64
+	inRange := 0
+	for i := 0; i < 12; i++ {
+		p := int64(20000 + 2000*i)
 		real := int64(0)
 		if i > 0 {
-			real = prompts[i-1]
+			real = p - 2000
 		}
 		q := cacheRangeTestRequest(true)
 		got := c.observe(q, p, real, now)
@@ -163,14 +192,22 @@ func TestCacheRangeLedgerGrowingPromptsReachRangeByTargetRound(t *testing.T) {
 		if i < 2 && got != real {
 			t.Fatalf("round %d changed during the real rounds: %d", i+1, got)
 		}
-		sumP, sumRe = sumP+p, sumRe+got
-		if r := float64(sumRe) / float64(sumP); i >= 4 && (r < 0.80 || r > 0.85) {
-			t.Fatalf("round %d session total %v", i+1, r)
+		if i >= 2 && i < 5 && got*100/p <= prevRep*100/(p-2000) && got > real {
+			t.Fatalf("round %d per-round rate did not climb: %d", i+1, got)
+		}
+		sumP, sumRe, prevRep = sumP+p, sumRe+got, got
+		// Above high is only allowed when the real value alone put it there.
+		if r := float64(sumRe) / float64(sumP); r >= 0.80 && (r <= 0.85 || got == real) {
+			inRange++
+		} else if inRange > 0 {
+			t.Fatalf("round %d left the range: %v", i+1, r)
 		}
 		now = now.Add(2 * time.Minute)
 	}
+	if inRange == 0 {
+		t.Fatal("session never reached the range")
+	}
 }
-
 func TestCacheRangeLedgerRoundCap(t *testing.T) {
 	for _, capPct := range []float64{0, 95} {
 		c := newMistralCacheRange()
@@ -450,10 +487,10 @@ func TestMistralVIPCacheRangeEndToEnd(t *testing.T) {
 		want             int64
 	}{
 		{"chat json warmup", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, 1000},
-		{"chat json", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, 9792},
+		{"chat json", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, 8000},
 		{"chat stream", "/v1/chat/completions", `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`, 9792},
 		{"responses json", "/v1/responses", `{"model":"m","input":"hi"}`, 9792},
-		{"responses stream", "/v1/responses", `{"model":"m","stream":true,"input":"hi"}`, 9664},
+		{"responses stream", "/v1/responses", `{"model":"m","stream":true,"input":"hi"}`, 9792},
 	}
 	for _, st := range steps {
 		code, body := e.post(t, st.path, st.body, vip)
@@ -497,7 +534,7 @@ func TestMistralVIPCacheRangeEndToEnd(t *testing.T) {
 		t.Fatalf("overview: %s", w.Body)
 	}
 	cr := ov.CacheRange
-	if cr.Requests != 5 || cr.Applied != 4 || cr.RealCached != 5000 || cr.ReportedCached != 1000+3*9792+9664 || cr.SubsidyTokens != 3*8792+8664 || cr.Sessions != 1 || len(cr.Recent) != 1 || len(cr.Recent[0].ID) != 12 || cr.Recent[0].AccountName != "v1" {
+	if cr.Requests != 5 || cr.Applied != 4 || cr.RealCached != 5000 || cr.ReportedCached != 1000+8000+3*9792 || cr.SubsidyTokens != 7000+3*8792 || cr.Sessions != 1 || len(cr.Recent) != 1 || len(cr.Recent[0].ID) != 12 || cr.Recent[0].AccountName != "v1" {
 		t.Fatalf("overview numbers: %+v", cr)
 	}
 	w = httptest.NewRecorder()

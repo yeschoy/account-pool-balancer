@@ -1371,11 +1371,11 @@
           <label for="mistral-chat-metadata-client">client_name 值</label><input id="mistral-chat-metadata-client" placeholder="留空则不发送" autocomplete="off"><span></span><span class="hint">可选，仅接受 <code>vibe_programmatic</code>，用于同时模拟官方客户端的 client_name；留空只发 call_source。报告记录单独发 client_name 无效，但两者同时存在与官方一致。</span></div>
         <div class="hidden" id="mistral-vip-settings">
           <h3>VIP 会话缓存率区间</h3>
-          <p class="muted small">仅 Mistral VIP 池，默认关闭。按会话（客户端固定传入的 X-Session-Id / prompt_cache_key 等）统计<b>返回给客户端</b>的会话总缓存率（Σ客户端缓存 / Σ提示，不是每轮平均）。前几轮如实返回，之后逐轮调高该次响应最终 usage 里的 cached_tokens，使会话总缓存率在「第几轮达标」那一轮进入区间并保持。报告值不低于真实值、补贴时不超过本次提示 × 单轮最高缓存率（默认 98%）；提示/输出/总 Token 不变；真实缓存率高于上限时默认如实返回，只有打开「高于区间时下压」才会往下改。日志、统计、额度与费用仍按真实值，补贴量在概览与请求日志里单独标出。多段 data 的 SSE 事件不改写，按真实值记录。</p>
+          <p class="muted small">仅 Mistral VIP 池，默认关闭。按会话（客户端固定传入的 X-Session-Id / prompt_cache_key 等）统计<b>返回给客户端</b>的会话总缓存率（Σ客户端缓存 / Σ提示，不是每轮平均）。前几轮如实返回，之后每轮返回的缓存率从上一轮逐步爬升，到「第几轮达标」那一轮升到下限；再之后按会话总缓存率补，尽快进入区间并保持。只改该次响应最终 usage 里的 cached_tokens。报告值不低于真实值、补贴时不超过本次提示 × 单轮最高缓存率（默认 98%）；提示/输出/总 Token 不变；真实缓存率高于上限时默认如实返回，只有打开「高于区间时下压」才会往下改。日志、统计、额度与费用仍按真实值，补贴量在概览与请求日志里单独标出。多段 data 的 SSE 事件不改写，按真实值记录。</p>
           <div class="form">
             <label for="mvip-cr-enabled">启用区间</label><label class="check"><input type="checkbox" id="mvip-cr-enabled">开启</label>
             <label for="mvip-cr-window">会话空闲重置（分钟）</label><input id="mvip-cr-window" type="number" min="1" max="1440" step="1"><span></span><span class="hint">默认30；1–1440。会话超过这么久没有请求，下一次请求按新会话从第 1 轮重新统计。只在内存中，重启后重新累计；概览也统计这段时间。</span>
-            <label for="mvip-cr-min">第几轮达标</label><input id="mvip-cr-min" type="number" min="0" max="1000" step="1"><span></span><span class="hint">默认5；如实轮之后逐轮爬升，到这一轮会话总缓存率进入区间（不早于如实轮之后的第一轮）。前几轮真实缓存太低、单轮补到「单轮最高缓存率」也追不上时，之后继续补直到进入区间。</span>
+            <label for="mvip-cr-min">第几轮达标</label><input id="mvip-cr-min" type="number" min="0" max="1000" step="1"><span></span><span class="hint">默认5；如实轮之后每轮返回的缓存率逐步爬升，到这一轮升到下限（不早于如实轮之后的第一轮）。爬升期不要求会话总缓存率达标，之后每轮最多补到「单轮最高缓存率」，直到会话总量进入区间。</span>
             <label for="mvip-cr-real">前几轮如实</label><input id="mvip-cr-real" type="number" min="0" max="100" step="1"><span></span><span class="hint">默认2；每个会话的前几次请求总是返回真实缓存。</span>
             <label for="mvip-cr-low">区间下限（%）</label><input id="mvip-cr-low" type="number" min="0.1" max="99.9" step="0.1">
             <label for="mvip-cr-high">区间上限（%）</label><input id="mvip-cr-high" type="number" min="0.1" max="99.9" step="0.1"><span></span><span class="hint">默认80%–85%；需 0 &lt; 下限 ≤ 上限 &lt; 100。</span>
