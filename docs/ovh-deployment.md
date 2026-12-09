@@ -38,7 +38,14 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
-## 控制台只读子账号（按号池 + 页面授权）（2026-12-09 10:45 UTC，8f5e269）
+## Mistral VIP 无会话标识的请求也按会话补偿（含 0 缓存）（2026-12-09 11:20 UTC，5d7950a）
+
+- 背景：用户要求 0 缓存也补偿。线上近两天 VIP 日志：会话第 3 轮起的 0 缓存已在补（2 次 `ramping`）；前 2 轮如实（8 次 `warmup`）；另有 100 个成功请求（69 个为 0 缓存）没带会话标识，VIP 路由的消息指纹回退关闭（全局 `routing.fallbackHash=false`），因而完全不进入缓存补偿。用户确认：不管带不带会话标识，只要识别为同一会话，前两轮不补，之后都补。
+- `5d7950a`：没有会话指纹时，缓存补偿按首条 system 与首条 user 消息的 HMAC 识别会话（只用于补偿，路由身份不变）；推断会话与显式会话同等处理，去掉「包含推断会话」开关（`includeFallback` 字段仍可读入，忽略）。新增端到端测试：无请求头、上游 0 缓存，前 2 轮 0，第 3–5 轮补偿，另一首条消息的对话从第 1 轮重新计。`go vet ./...`、`go test ./...`、18 个 node web 测试通过。
+- 构建：`git archive 5d7950a` gzip 上传、SHA256 一致（`801c0523…`）→ `/home/ubuntu/project/account-pool-balancer-releases/20261209T112017Z-5d7950a/`；**11:20:40.8–11:20:48.9** 构建 `account-pool-balancer:release-5d7950a-20261209T112017Z`（`sha256:3de79a97…`，revision `5d7950a`），回退 `rollback-20261209T112017Z`（= `8f5e269`）。Compose 有效配置只差 image 一行。
+- 切换：**11:20:48.9** 停旧，**11:20:51.0** 备份完成（`data.tgz` 83,304,435 字节，SHA256 前16位 `c8fe40bde6dae5fd`，`gzip -t` 通过）存 `/home/ubuntu/backups/account-pool-balancer/20261209T112017Z-vip-headerless-5d7950a/`，**11:20:51.5** 启动，**11:20:51.7** 宿主机首次健康（停机约 2.8 秒），11:21:21 Docker healthy；0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在。
+- 验收：`ai-internal` 双别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；`/assets/app.js?v=dcea63f151`（服务器本机取，公网下载过慢超时）已无 `mvip-cr-fallback`；启动日志无 panic/fatal/corrupt。部署后暂无 VIP 流量，线上补偿效果待真实请求确认。
+- 回退：override image 改回 `account-pool-balancer:rollback-20261209T112017Z` 后 `up -d --no-build --no-deps account-pool-balancer`。## 控制台只读子账号（按号池 + 页面授权）（2026-12-09 10:45 UTC，8f5e269）
 
 - 功能：管理员在「子账号权限」页创建子账号（用户名 + 密码），勾选可见号池（`config.Providers`，含 `mistral-vip`）与可见页面（仅「请求日志」「错误日志」）。子账号只读：不能看/改策略、设置、账号，不能删除或清空日志，详细日志不开放。服务端 `viewerGate` 白名单兜底，停用/删除子账号立即使其会话失效。配置字段 `viewers`，会话持久化增加 `user`。
 - 测试：`go vet`、`go test ./internal/server ./internal/config` 通过，18 个 node web 测试通过。
