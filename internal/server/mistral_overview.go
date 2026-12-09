@@ -30,6 +30,10 @@ type mistralOverview struct {
 	// budget read is still usable right now.
 	FreshAccounts   int `json:"freshAccounts"`
 	UnknownAccounts int `json:"unknownAccounts"`
+	// ExcludedAccounts are disabled or hard-quarantined: their last budget
+	// read can still show money, but the pool will not send them a request
+	// until an operator acts, so that money is not something it can spend.
+	ExcludedAccounts int `json:"excludedAccounts"`
 	// Workspaces lists the deduplicated organizations that reported a budget.
 	Workspaces []mistralWorkspaceView `json:"workspaces"`
 	// Groups are the per-currency sums over those workspaces. Different
@@ -90,7 +94,14 @@ type mistralCurrencyTotal struct {
 	Accounts   int     `json:"accounts"`
 }
 
-const mistralUnknownRule = "只汇总本服务读取成功且未过期的预算；同一组织多个 Key 共享同一份 api_budget，已按工作区去重。读取失败、过期或重置时间已过的 Key 计为未知，不按 0 计入，也不按 Key 重复累加。合计与排序只用 api_budget：号池调用 /v1/chat/completions 的用量按 Mistral 规定只扣 api_budget，vibe_budget 仅限官方产品，不参与合计。"
+const mistralUnknownRule = "只汇总本服务读取成功且未过期的预算；同一组织多个 Key 共享同一份 api_budget，已按工作区去重。读取失败、过期或重置时间已过的 Key 计为未知，不按 0 计入，也不按 Key 重复累加。已停用或被硬隔离（需人工处理）的账号即使读得到预算也不计入，号池不会再给它们发请求。合计与排序只用 api_budget：号池调用 /v1/chat/completions 的用量按 Mistral 规定只扣 api_budget，vibe_budget 仅限官方产品，不参与合计。"
+
+// mistralSchedulable is whether the pool can still pick this account without
+// an operator stepping in. Temporary cooldowns still count: they end on their
+// own and the budget is spendable again.
+func mistralSchedulable(v accountView) bool {
+	return v.Enabled && (v.Runtime.State == nil || !v.Runtime.State.HardQuarantined)
+}
 
 func mistralOverviewFor(views []accountView, now time.Time, planKeyForVibe bool) *mistralOverview {
 	return mistralOverviewForPool(views, config.ProviderMistral, now, planKeyForVibe)
@@ -115,6 +126,10 @@ func mistralOverviewForPool(views []accountView, provider string, now time.Time,
 			continue
 		}
 		out.Accounts++
+		if !mistralSchedulable(v) {
+			out.ExcludedAccounts++
+			continue
+		}
 		// QuotaFresh already applies this pool's staleSec and the reset time;
 		// a measured budget also needs a currency and a positive total before
 		// it may join a sum.

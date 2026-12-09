@@ -22,7 +22,7 @@ func chatView(t *testing.T, id, workspace, currency string, apiTotal, apiUsed fl
 	if vibeTotal > 0 {
 		m.VibeBudget = &quota.MistralBudget{Total: vibeTotal, UsedPercent: vibeUsed, Remaining: vibeTotal * math.Max(0, 1-vibeUsed/100), Currency: currency, ResetsAt: now.Add(resetIn)}
 	}
-	return accountView{ID: id, Provider: config.ProviderMistral, Quota: &quota.Snapshot{WorkspaceID: workspace, Mistral: m}, QuotaFresh: fresh}
+	return accountView{ID: id, Provider: config.ProviderMistral, Enabled: true, Quota: &quota.Snapshot{WorkspaceID: workspace, Mistral: m}, QuotaFresh: fresh}
 }
 
 // TestMistralOverviewTotalsApiBudgetOnly: the overview's totals are what this

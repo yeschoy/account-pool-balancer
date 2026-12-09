@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"account-pool-balancer/internal/config"
+	"account-pool-balancer/internal/pool"
 	"account-pool-balancer/internal/quota"
 )
 
@@ -21,7 +22,7 @@ func mistralView(t *testing.T, id, workspace, kind, plan, currency string, total
 		Budget: &quota.MistralBudget{Total: total, Remaining: remaining, UsedPercent: used, Currency: currency, ResetsAt: now.Add(resetIn)},
 		At:     now,
 	}}
-	return accountView{ID: id, Provider: config.ProviderMistral, Quota: snap, QuotaFresh: fresh}
+	return accountView{ID: id, Provider: config.ProviderMistral, Enabled: true, Quota: snap, QuotaFresh: fresh}
 }
 
 func TestMistralOverviewDedupesWorkspaces(t *testing.T) {
@@ -32,7 +33,7 @@ func TestMistralOverviewDedupesWorkspaces(t *testing.T) {
 		// another organization, other currency
 		mistralView(t, "c", "ws-2", "CHAT", "Pro", "EUR", 300, 270, 10, true, 48*time.Hour),
 		// an unreadable key must not become zero
-		{ID: "d", Provider: config.ProviderMistral, Quota: nil, QuotaFresh: false},
+		{ID: "d", Provider: config.ProviderMistral, Enabled: true, Quota: nil, QuotaFresh: false},
 	}
 	o := mistralOverviewFor(views, time.Now(), false)
 	if o.Accounts != 4 || o.FreshAccounts != 3 || o.UnknownAccounts != 1 {
@@ -66,7 +67,7 @@ func TestMistralOverviewDedupesWorkspaces(t *testing.T) {
 
 func TestMistralOverviewExcludesStaleAndUnknownKeys(t *testing.T) {
 	stale := mistralView(t, "a", "ws-1", "API", "", "USD", 100, 100, 0, false, 24*time.Hour)
-	nobudget := accountView{ID: "b", Provider: config.ProviderMistral, QuotaFresh: true, Quota: &quota.Snapshot{Mistral: &quota.MistralState{KeyType: "API"}}}
+	nobudget := accountView{ID: "b", Provider: config.ProviderMistral, Enabled: true, QuotaFresh: true, Quota: &quota.Snapshot{Mistral: &quota.MistralState{KeyType: "API"}}}
 	other := accountView{ID: "c", Provider: config.ProviderModal, QuotaFresh: true}
 	o := mistralOverviewFor([]accountView{stale, nobudget, other}, time.Now(), false)
 	if o.Accounts != 2 || o.FreshAccounts != 0 || o.UnknownAccounts != 2 {
@@ -95,4 +96,27 @@ func TestMistralOverviewIsNilForOtherPools(t *testing.T) {
 		t.Fatalf("empty pool must render as empty, not null: %+v", o)
 	}
 	_ = views
+}
+
+// TestMistralOverviewSkipsUnschedulableAccounts: a disabled or hard-quarantined
+// key whose last read still shows money must not inflate the pool's balance,
+// while a temporary cooldown still counts because it ends on its own.
+func TestMistralOverviewSkipsUnschedulableAccounts(t *testing.T) {
+	live := mistralView(t, "a", "ws-live", "API", "", "USD", 10, 10, 0, true, 24*time.Hour)
+	cooling := mistralView(t, "b", "ws-cool", "API", "", "USD", 30, 20, 33, true, 24*time.Hour)
+	cooling.Runtime.State = &pool.AccountState{CooldownUntil: time.Now().Add(time.Hour), StatusCode: 402}
+	quarantined := mistralView(t, "c", "ws-q", "CHAT", "Pro", "USD", 300, 300, 0, true, 24*time.Hour)
+	quarantined.Runtime.State = &pool.AccountState{HardQuarantined: true, StatusCode: 402}
+	disabled := mistralView(t, "d", "ws-off", "CHAT", "Pro", "USD", 300, 299, 0, true, 24*time.Hour)
+	disabled.Enabled = false
+	o := mistralOverviewFor([]accountView{live, cooling, quarantined, disabled}, time.Now(), false)
+	if o.Accounts != 4 || o.ExcludedAccounts != 2 || o.FreshAccounts != 2 || o.UnknownAccounts != 0 {
+		t.Fatalf("counts = %d total / %d excluded / %d fresh / %d unknown", o.Accounts, o.ExcludedAccounts, o.FreshAccounts, o.UnknownAccounts)
+	}
+	if len(o.Workspaces) != 2 || len(o.Groups) != 1 {
+		t.Fatalf("shape = %+v / %+v", o.Workspaces, o.Groups)
+	}
+	if g := o.Groups[0]; math.Abs(g.Remaining-30) > 1e-9 || math.Abs(g.Total-40) > 1e-9 || g.Accounts != 2 {
+		t.Fatalf("group = %+v, want only the live and cooling keys", g)
+	}
 }

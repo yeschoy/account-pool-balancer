@@ -2092,8 +2092,8 @@ function mistralOverviewCards(o) {
   const totals = (m.groups || []).map((g) => mistralAmount(g.total, g.currency)).join(' + ');
   const used = (m.groups || []).map((g) => `${g.currency} ${g.total ? ((g.used / g.total) * 100).toFixed(1) : '0.0'}%`).join(' · ');
   return [
-    ['Mistral 总额度剩余', remaining || '未知', `按「实际扣费的那本账」计：计划键关闭时为 api_budget，开启后 Vibe Key 走 vibe_budget。总额 ${totals || '—'} · ${num((m.groups || []).reduce((s, g) => s + g.workspaces, 0))} 个工作区去重（${num(m.accounts)} 个账号）· 已用 ${used || '—'}`],
-    ['Mistral 额度数据', `${num(m.freshAccounts)} / ${num(m.accounts)}`, `新鲜 / 账号总数 · 未知 ${num(m.unknownAccounts)}；未知不计 0，也不按 Key 重复累加`],
+    ['Mistral 总额度剩余', remaining || '未知', `按「实际扣费的那本账」计：计划键关闭时为 api_budget，开启后 Vibe Key 走 vibe_budget。总额 ${totals || '—'} · ${num((m.groups || []).reduce((s, g) => s + g.workspaces, 0))} 个工作区去重（${num(m.accounts)} 个账号，其中 ${num(m.excludedAccounts || 0)} 个停用/隔离不计入）· 已用 ${used || '—'}`],
+    ['Mistral 额度数据', `${num(m.freshAccounts)} / ${num(m.accounts - (m.excludedAccounts || 0))}`, `新鲜 / 可调度账号 · 未知 ${num(m.unknownAccounts)} · 停用/隔离 ${num(m.excludedAccounts || 0)} 不计；未知不计 0，也不按 Key 重复累加`],
   ];
 }
 function money(v, cur) { return (CUR[cur] || '') + (v >= 1 ? v.toFixed(2) : v >= 0.01 ? v.toFixed(4) : v.toFixed(6)); }
@@ -2376,14 +2376,16 @@ async function loadMistralCandidates() {
   try {
     const d = await api('GET', '/api/mistral/candidates');
     const rows = d.candidates || [];
+    const active = new Set(d.active || []);
     if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="4" class="muted">暂无任务。</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无任务。</td></tr>';
       if (errEl) errEl.textContent = '';
       return;
     }
     tbody.innerHTML = rows.map((c) => {
-      const label = MR_STATUS_LABEL[c.status] || c.status;
-      const busy = c.status === 'running' || c.status === 'queued';
+      // A stored "queued" row is only waiting if a worker was started for it.
+      const busy = c.status === 'running' || active.has(c.id);
+      const label = c.status === 'queued' && !busy ? '待开始' : (MR_STATUS_LABEL[c.status] || c.status);
       const act = busy
         ? `<button type="button" class="btn small" data-mr-cancel="${c.id}">取消</button>`
         : `<button type="button" class="btn small primary" data-mr-run="${c.id}">开始</button>`;

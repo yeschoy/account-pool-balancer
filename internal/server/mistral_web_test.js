@@ -81,6 +81,11 @@ const overviewCards = context.mistralOverviewCards({ mistral: { accounts: 2, fre
   groups: [{ currency: 'USD', total: 30, remaining: 22.5, used: 7.5, workspaces: 1, accounts: 2 }], workspaces: [] } });
 assert.equal(overviewCards[0][1], 'USD 22.50', 'the headline is remaining only');
 assert.match(overviewCards[0][2], /总额 USD 30\.00/);
+const excludedCards = context.mistralOverviewCards({ mistral: { accounts: 5, freshAccounts: 2, unknownAccounts: 1, excludedAccounts: 2,
+  groups: [{ currency: 'USD', total: 30, remaining: 22.5, used: 7.5, workspaces: 1, accounts: 2 }], workspaces: [] } });
+assert.match(excludedCards[0][2], /5 个账号，其中 2 个停用\/隔离不计入/);
+assert.equal(excludedCards[1][1], '2 / 3', 'fresh accounts are counted against schedulable accounts');
+assert.match(excludedCards[1][2], /停用\/隔离 2 不计/);
 assert.match(budgetOverview, /1 个工作区 · 2 个账号共享/);
 assert.match(budgetOverview, /只汇总本服务读取成功且未过期的预算/);
 // A workspace that also reported a Vibe budget shows it marked display-only,

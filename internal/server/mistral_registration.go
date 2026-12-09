@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -86,7 +87,17 @@ func (s *Server) apiMistralCandidates(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"candidates": m.store.List()})
+	// "queued" in the store only means not finished yet; whether a worker was
+	// actually started for a row is known only here, and the page needs it to
+	// offer "start" for a row nobody has started.
+	m.mu.Lock()
+	active := make([]string, 0, len(m.running))
+	for id := range m.running {
+		active = append(active, id)
+	}
+	m.mu.Unlock()
+	sort.Strings(active)
+	writeJSON(w, http.StatusOK, map[string]any{"candidates": m.store.List(), "active": active})
 }
 
 func (s *Server) apiMistralCandidateAdd(w http.ResponseWriter, r *http.Request) {
@@ -314,7 +325,8 @@ func (s *Server) apiMistralCandidateCancel(w http.ResponseWriter, r *http.Reques
 		cancel()
 	}
 	_, _ = m.store.Update(id, func(x *mistralsignupstore.Candidate) error {
-		if x.Status == mistralsignupstore.Running {
+		// A started row still waiting behind the serial gate is "queued".
+		if x.Status == mistralsignupstore.Running || (ok && x.Status == mistralsignupstore.Queued) {
 			x.Status = mistralsignupstore.Cancelled
 		}
 		return nil
