@@ -38,6 +38,15 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral VIP 爬升期改为逐轮递增本轮缓存率（2026-12-09 13:15 UTC，f60d159）
+
+- 背景：线上区间已由用户改为 95%–98%（revision 7268，单轮上限 99）。用户要求前 5 轮慢慢递增、不硬性要求会话总量达标、第 1 轮如实。旧爬升把会话总量差距平均分摊，前几轮低时第一轮爬升就顶到单轮上限，不是递增。
+- `f60d159`：新增 `cacheRangeRamp`，爬升期每轮本轮缓存率从上一轮报告值出发、按剩余轮数平分到下限，第「第几轮达标」轮正好到下限；之后仍按会话总量以单轮上限追赶、进入区间后保持；`lowerAbove` 不变。会话新增 `lastRep`。测试、`docs/mistral-vip.md`、spec、控制台说明同步。`go vet ./...`、`go test ./...`、18 个 node web 测试通过。
+- 构建：`git archive f60d159` gzip 上传 SHA256 一致 → `/home/ubuntu/project/account-pool-balancer-releases/20261209T131426Z-f60d159/`；**13:14:46.6–13:14:54.2** 构建 `account-pool-balancer:release-f60d159-20261209T131426Z`（`sha256:7d5a7549…`，revision `f60d159`），回退 `rollback-20261209T131426Z`（= `5d7950a`）。Compose 有效配置只差 image 一行。
+- 切换：**13:15:11.1** 停旧，**13:15:13.3** 备份完成（`data.tgz` 83,520,176 字节，SHA256 前16位 `43de0a3bb1443a64`，`gzip -t` 通过）存 `/home/ubuntu/backups/account-pool-balancer/20261209T131426Z-vip-gradual-ramp-f60d159/`，**13:15:13.6** 启动，**13:15:13.8** 宿主机首次健康（停机约 2.7 秒），13:15:45 前 Docker healthy；0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在。
+- 验收：`ai-internal` 双别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；首页含新说明「逐步爬升」；启动日志无 panic/fatal/corrupt。
+- 配置：按用户确认把 `mistralVip.cacheRange.realRounds` 2→1（逐键比对仅此一项），备份 `data/config.json.bak-vip-realrounds-20261209T131602Z`，SIGHUP 后 `config reloaded`，0 重启。当前 95/98、如实 1 轮、第 5 轮达标、单轮上限 99、空闲 30 分钟。部署后暂无 VIP 流量，未做真实推理验证。
+- 回退：override image 改回 `account-pool-balancer:rollback-20261209T131426Z` 后 `up -d --no-build --no-deps account-pool-balancer`；配置回退用上述 config 备份后 SIGHUP。
 ## Mistral VIP 无会话标识的请求也按会话补偿（含 0 缓存）（2026-12-09 11:20 UTC，5d7950a）
 
 - 背景：用户要求 0 缓存也补偿。线上近两天 VIP 日志：会话第 3 轮起的 0 缓存已在补（2 次 `ramping`）；前 2 轮如实（8 次 `warmup`）；另有 100 个成功请求（69 个为 0 缓存）没带会话标识，VIP 路由的消息指纹回退关闭（全局 `routing.fallbackHash=false`），因而完全不进入缓存补偿。用户确认：不管带不带会话标识，只要识别为同一会话，前两轮不补，之后都补。
