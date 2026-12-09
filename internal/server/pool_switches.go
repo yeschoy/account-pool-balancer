@@ -55,7 +55,11 @@ func (s *Server) poolJobContext(parent context.Context, p string) (context.Conte
 func (s *Server) apiPools(w http.ResponseWriter, r *http.Request) {
 	c := s.cfg.Get()
 	pools := []map[string]any{}
+	viewer, isViewer := s.sessionViewer(r)
 	for _, p := range config.ManagedPools() {
+		if isViewer && !viewer.CanPool(p) {
+			continue
+		}
 		n := 0
 		for _, a := range c.Accounts {
 			if a.Provider == p {

@@ -13,7 +13,11 @@ let refreshTimer = null;
 const POOLS = ['opendesign', 'river', 'ollama', 'modal', 'mistral', 'mistral-vip', 'tokenharbor', 'modelstudio', 'deploy', 'factory', 'perch', 'opencode-zen', 'opencode-go', 'x50', 'telnyx', 'altapi'];
 let pool = POOLS.includes(localStorage.getItem('odb-pool')) ? localStorage.getItem('odb-pool') : 'opendesign';
 let poolStates = {};
-const poolEnabled = (provider) => poolStates[provider] !== false;
+// me is the logged-in console identity from /api/session; a viewer is a
+// read-only sub-account whose /api/pools lists only its granted pools.
+let me = { role: 'admin' };
+const isViewer = () => me.role === 'viewer';
+const poolEnabled = (provider) => isViewer() ? poolStates[provider] === true : poolStates[provider] !== false;
 const POOL_LABEL = { opendesign: 'OpenDesign', river: 'River', ollama: 'Ollama', modal: 'Modal', mistral: 'Mistral', 'mistral-vip': 'Mistral VIP', tokenharbor: 'Token Harbor', modelstudio: '百炼 Model Studio', deploy: 'Deploy', factory: 'Factory AI', perch: 'Perch', 'opencode-zen': 'OpenCode Zen', 'opencode-go': 'OpenCode Go', x50: '50X AI', telnyx: 'Telnyx', altapi: 'ALTapi' };
 // the default group of each pool, and what its keys look like
 const POOL_GROUP = { opendesign: 'default', river: 'river', ollama: 'ollama', modal: 'modal', mistral: 'mistral', 'mistral-vip': 'mistral-vip', tokenharbor: 'tokenharbor', modelstudio: 'modelstudio', deploy: 'deploy', factory: 'factory', perch: 'perch', 'opencode-zen': 'opencode-zen', 'opencode-go': 'opencode-go', x50: 'x50', telnyx: 'telnyx', altapi: 'altapi' };
@@ -213,7 +217,7 @@ let authMode = 'login';
 async function boot() {
   let s;
   try { s = await api('GET', '/api/session'); } catch (e) { toast(e.message); return; }
-  if (s.authenticated) { csrf = s.csrf; showApp(); return; }
+  if (s.authenticated) { csrf = s.csrf; me = s; showApp(); return; }
   authMode = s.initialized ? 'login' : 'setup';
   showAuth();
 }
@@ -227,7 +231,8 @@ function showAuth() {
   $('#app').classList.add('hidden');
   $('#auth').classList.remove('hidden');
   const setup = authMode === 'setup';
-  $('#auth-hint').textContent = setup ? '首次使用：设置管理员密码（至少 8 位）。' : '请输入管理员密码。';
+  $('#auth-hint').textContent = setup ? '首次使用：设置管理员密码（至少 8 位）。' : '管理员只填密码；子账号填用户名和密码。';
+  $('#auth-username').classList.toggle('hidden', setup);
   $('#auth-password2').classList.toggle('hidden', !setup);
   $('#auth-password2').required = setup;
   $('#auth-password').autocomplete = setup ? 'new-password' : 'current-password';
@@ -240,16 +245,17 @@ $('#auth-form').addEventListener('submit', async (ev) => {
   const pw = $('#auth-password').value;
   if (authMode === 'setup' && pw !== $('#auth-password2').value) { $('#auth-error').textContent = '两次输入不一致'; return; }
   try {
-    const r = await api('POST', authMode === 'setup' ? '/api/setup' : '/api/login', { password: pw });
+    const r = await api('POST', authMode === 'setup' ? '/api/setup' : '/api/login', authMode === 'setup' ? { password: pw } : { username: $('#auth-username').value.trim(), password: pw });
     csrf = r.csrf;
+    me = await api('GET', '/api/session');
     $('#auth-password').value = $('#auth-password2').value = '';
     showApp();
   } catch (e) { $('#auth-error').textContent = e.message; }
 });
-$('#btn-logout').addEventListener('click', async () => { await api('POST', '/api/logout').catch(() => {}); csrf = ''; authMode = 'login'; showAuth(); });
+$('#btn-logout').addEventListener('click', async () => { await api('POST', '/api/logout').catch(() => {}); csrf = ''; me = { role: 'admin' }; authMode = 'login'; showAuth(); });
 $('#btn-password').addEventListener('click', () => {
   modal({
-    title: '修改管理员密码',
+    title: isViewer() ? '修改我的密码' : '修改管理员密码',
     body: `<div class="form"><label>原密码</label><input id="pw-old" type="password"><label>新密码</label><input id="pw-new" type="password" minlength="8"></div>`,
     buttons: [{ label: '取消', value: 'c' }, { label: '保存', value: 'ok', primary: true, action: async () => {
       const r = await api('POST', '/api/password', { old: $('#pw-old').value, new: $('#pw-new').value });
@@ -302,7 +308,7 @@ const ALTAPI_PAGES = [...PROXY_PAGES, 'altreg', 'altsettings'];
 // 只属于注册机、不与通用页重名的那两个（切换池子后若无有效页时用 altreg 兜底）
 const ALTAPI_ONLY_PAGES = ['altreg', 'altsettings'];
 // perch.js loads after this file, so its loaders are looked up at call time
-const pages = { pools: loadPools, overview: loadOverview, accounts: loadAccounts, keys: loadKeys, routing: loadSettings, requests: () => loadLogs('requests', true), errors: () => loadLogs('errors', true), details: () => loadLogs('details', true),
+const pages = { pools: loadPools, users: () => loadUsers(), noaccess: async () => {}, overview: loadOverview, accounts: loadAccounts, keys: loadKeys, routing: loadSettings, requests: () => loadLogs('requests', true), errors: () => loadLogs('errors', true), details: () => loadLogs('details', true),
   perch: () => loadPerchOverview(), paccounts: () => loadPerchAccounts(), prequests: () => loadPerchRequests(true), pregister: () => loadPerchRegistrations(), pautosignup: () => loadPerchAutosignup(), pkeys: () => loadPerchKeys(), psettings: () => loadPerchSettings(),
   thoverview: () => loadTHOverview(), thregister: () => loadTHRegistrations(), thsettings: () => loadTHSettings(),
   mregister: () => loadMistralRegistrations(),
@@ -312,7 +318,27 @@ const pages = { pools: loadPools, overview: loadOverview, accounts: loadAccounts
   altoverview: () => loadALTStatus(), altreg: () => loadALTRegistrations(), altsettings: () => loadALTSettings(),
   // ALTapi 池走通用「概览」时渲染自己的号池统计（在 loadOverview 里分派）
   };
+// viewerPages are the pages a sub-account may open on the current pool.
+function viewerPages() {
+  if (!poolEnabled(pool)) return [];
+  const granted = me.pages || [];
+  if (pool === 'perch') return granted.includes('requests') ? ['prequests'] : [];
+  return ['requests', 'errors'].filter((p) => granted.includes(p));
+}
+// goViewer is go() for a sub-account: only granted log pages, and none of the
+// pool initializers, which read admin-only endpoints.
+function goViewer(page) {
+  const allowed = viewerPages();
+  if (!allowed.includes(page)) page = allowed[0] || 'noaccess';
+  currentPage = page;
+  history.replaceState(null, '', '#' + page);
+  $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === page));
+  $$('.page').forEach((p) => p.classList.toggle('hidden', p.id !== 'page-' + page));
+  clearInterval(refreshTimer);
+  pages[page]().catch((e) => toast(e.message));
+}
 function go(page) {
+  if (isViewer()) { goViewer(page); return; }
   if (!pages[page]) page = 'overview';
   if (MR_PAGES.includes(page) && !isMistralRegPool()) page = pool === 'perch' ? 'perch' : 'overview';
   if (DR_PAGES.includes(page) && !isDeploy()) page = pool === 'perch' ? 'perch' : 'overview';
@@ -394,6 +420,15 @@ function renderPoolTabs() {
     el.classList.toggle('hidden', !isALTapi());
     el.removeAttribute('hidden');
   });
+  const viewer = isViewer();
+  if (viewer) {
+    const allowed = viewerPages();
+    $$('#nav a[data-page]').forEach((a) => a.classList.toggle('hidden', !allowed.includes(a.dataset.page)));
+    $$('#nav .nav-sep').forEach((el) => el.classList.add('hidden'));
+  }
+  for (const id of ['#btn-rq-clear', '#btn-er-clear', '#btn-dt-clear']) $(id).classList.toggle('hidden', viewer);
+  $('#who').classList.toggle('hidden', !viewer);
+  $('#who').textContent = viewer ? '子账号 ' + me.username : '';
   document.title = POOL_LABEL[pool] + ' 账号池';
   document.body.dataset.pool = pool;
   $('#x50-pool-proxy').classList.toggle('hidden', !isX50());
@@ -433,6 +468,7 @@ $('#pool-tabs').addEventListener('click', (ev) => {
   logState.requests = { cursor: '', items: [] }; logState.errors = { cursor: '', items: [] }; logState.details = { cursor: '', items: [] };
   $('#acc-group-filter').value = '';
   renderPoolTabs();
+  if (isViewer()) { go(currentPage); return; }
   if (pool === 'deploy' && window.POOL_DEPLOY) window.POOL_DEPLOY.init();
   if (pool === 'x50' && window.POOL_X50) window.POOL_X50.init();
   if (pool === 'telnyx' && window.POOL_TELNYX) window.POOL_TELNYX.init();
@@ -2211,7 +2247,7 @@ function requestRow(r) {
     <td><span class="acc-sub">${esc(BIND[r.bindingResult] || r.bindingResult)}</span><div class="acc-sub">${esc(r.affinityKeyType)}</div>${isMistralProvider(r.provider) ? `<div class="acc-sub">来源 ${esc(r.sessionSource || '—')}</div>` : ''}${r.cacheAffinityResult ? `<div class="acc-sub">缓存亲和 ${esc(GO_CACHE_LABEL[r.cacheAffinityResult] || r.cacheAffinityResult)} · ${esc(r.cacheHintSource)}</div>` : ''}</td>
     <td class="num">${requestFirstCell(r)}</td><td class="num">${num(r.durationMs)}ms<div>${upstreamTPSCell(r)}</div><div class="acc-sub">${costCell(r)}</div></td>
     <td class="num">${tok}<div>${cacheRateCell(r)}</div>${cacheRangeLogCell(r)}${r.cacheCreationTokens != null ? `<div class="acc-sub">缓存写入 ${num(r.cacheCreationTokens)}</div>` : ''}${r.egressStatus ? `<div class="acc-sub">${esc(r.proxy)}${r.egressIp ? ' / ' + esc(r.egressIp) : ''} · ${esc(GO_EGRESS_LABEL[r.egressStatus] || r.egressStatus)}</div>` : ''}</td><td class="num">${r.attempts ? r.attempts.length : 0}</td>
-    <td class="act">${isMistralProvider(r.provider) && (r.mistralTiming || (r.attempts || []).some(a => a.mistralTiming)) ? `<button type="button" class="btn small ghost rq-timing" data-rid="${esc(r.requestId)}">首字分段</button>` : ''}${isMistralProvider(r.provider) && r.cacheAudit ? `<button type="button" class="btn small ghost rq-audit" data-rid="${esc(r.requestId)}">缓存诊断</button>` : ''}${isMistralProvider(r.provider) ? `<button type="button" class="btn small ghost rq-headers" data-rid="${esc(r.requestId)}">客户端头</button>` : ''}<button type="button" class="btn small ghost rq-del" data-rid="${esc(r.requestId)}" title="删除这条日志">删除</button></td></tr>`;
+    <td class="act">${isMistralProvider(r.provider) && (r.mistralTiming || (r.attempts || []).some(a => a.mistralTiming)) ? `<button type="button" class="btn small ghost rq-timing" data-rid="${esc(r.requestId)}">首字分段</button>` : ''}${isMistralProvider(r.provider) && r.cacheAudit ? `<button type="button" class="btn small ghost rq-audit" data-rid="${esc(r.requestId)}">缓存诊断</button>` : ''}${isMistralProvider(r.provider) ? `<button type="button" class="btn small ghost rq-headers" data-rid="${esc(r.requestId)}">客户端头</button>` : ''}${isViewer() ? '' : `<button type="button" class="btn small ghost rq-del" data-rid="${esc(r.requestId)}" title="删除这条日志">删除</button>`}</td></tr>`;
 }
 function detailRow(d) {
   const sz = (n, cut) => num(n) + ' B' + (cut ? ' <span class="badge warn">截断</span>' : '');
@@ -2240,7 +2276,7 @@ function errorRow(e) {
     <td>${statusBadge(e.status)}${e.upstreamStatus && e.upstreamStatus !== e.status ? `<div class="acc-sub">上游 ${esc(e.upstreamStatus)}</div>` : ''}</td>
     <td>${esc(e.category)}<div class="acc-sub">${esc(e.terminal)}${e.origin ? ' · ' + esc(e.origin) : ''}</div>${e.egress ? `<div class="acc-sub">${esc(e.egress)}${e.egressIp ? ' / ' + esc(e.egressIp) : ''}</div>` : ''}</td>
     <td>${e.ruleId ? `${esc(e.ruleId)}<div class="acc-sub">${esc(e.ruleAction)}${e.switched ? ' · 换号' : ''}</div>` : `<span class="muted">${esc(e.matchedBy)}</span>`}${e.retryRuleId ? `<div class="acc-sub">停止重试：${esc(e.retryRuleId)}</div>` : ''}</td>
-    <td class="small">${esc(String(e.reason).slice(0, 160))}${e.provider === 'tokenharbor' || isMistralProvider(e.provider) ? `<div><button type="button" class="btn small er-detail" data-rid="${esc(e.requestId)}" data-attempt="${esc(e.attemptIndex ?? 0)}">详细请求</button></div>` : ''}</td></tr>`;
+    <td class="small">${esc(String(e.reason).slice(0, 160))}${!isViewer() && (e.provider === 'tokenharbor' || isMistralProvider(e.provider)) ? `<div><button type="button" class="btn small er-detail" data-rid="${esc(e.requestId)}" data-attempt="${esc(e.attemptIndex ?? 0)}">详细请求</button></div>` : ''}</td></tr>`;
 }
 async function openErrorDetails(requestId, attemptIndex) {
   const d = await api('GET', withPool('/api/logs/details?requestId=' + encodeURIComponent(requestId) + (isMistral() ? '' : '&attemptIndex=' + encodeURIComponent(attemptIndex))));
@@ -2261,7 +2297,7 @@ async function loadLogs(kind, reset) {
   $('#er-origin').classList.toggle('hidden', pool !== 'opencode-go');
   $('#rq-first-label').textContent = isMistralVIP() || pool === 'mistral' ? '首事件 / 首输出' : pool === 'opencode-go' ? '首事件' : '首字';
   $('#rq-cost-label').textContent = pool === 'opencode-go' ? '耗时 / 计价估算' : '耗时 / 费用';
-  if (!accountsCache.length) { try { accountsCache = (await api('GET', withPool('/api/accounts'))).accounts; } catch { /* ignore */ } }
+  if (!accountsCache.length) { try { accountsCache = (await api('GET', isViewer() ? '/api/viewer/accounts?provider=' + encodeURIComponent(pool) : withPool('/api/accounts'))).accounts; } catch { /* ignore */ } }
   const p = LOG_PREFIX[kind];
   if (kind !== 'details') accountOptions($(`#${p}-account`));
   const st = logState[kind];
@@ -2309,6 +2345,46 @@ for (const [kind, p] of Object.entries(LOG_PREFIX)) {
   });
 }
 
+// ---- sub-accounts (admin only) ----
+const VIEWER_PAGE_LABEL = { requests: '请求日志', errors: '错误日志' };
+let viewerOptions = { pools: [], pages: [] };
+let viewersCache = [];
+async function loadUsers() {
+  const d = await api('GET', '/api/viewers');
+  viewerOptions = { pools: d.pools, pages: d.pages };
+  viewersCache = d.viewers;
+  $('#users-table tbody').innerHTML = d.viewers.map((v) => `<tr><td>${esc(v.username)}</td><td><span class="badge ${v.enabled ? 'ok' : ''}">${v.enabled ? '启用' : '停用'}</span></td><td>${esc(v.pools.map((p) => POOL_LABEL[p] || p).join('、') || '—')}</td><td>${esc(v.pages.map((p) => VIEWER_PAGE_LABEL[p] || p).join('、') || '—')}</td><td class="num">${esc(fmtTime(v.createdAt))}</td><td class="act"><button type="button" class="btn small" data-user-edit="${esc(v.id)}">编辑</button> <button type="button" class="btn small danger" data-user-del="${esc(v.id)}">删除</button></td></tr>`).join('') || '<tr><td colspan="6" class="empty">还没有子账号</td></tr>';
+}
+function editUser(v) {
+  const box = (name, val, label, on) => `<label class="check"><input type="checkbox" name="${name}" value="${esc(val)}" ${on ? 'checked' : ''}>${esc(label)}</label>`;
+  return modal({
+    title: v ? '编辑子账号' : '新建子账号',
+    body: `<div class="form">
+      <label>用户名</label><input id="vu-name" value="${esc(v ? v.username : '')}" autocomplete="off" placeholder="2–64 位字母、数字或 _ . @ -">
+      <label>${v ? '重置密码' : '密码'}</label><input id="vu-pass" type="password" autocomplete="new-password" placeholder="${v ? '留空不修改' : '至少 8 位'}">
+      <label>状态</label>${box('vu-enabled', '1', '启用（停用后立即下线）', v ? v.enabled : true)}
+      <label>可查看的号池</label><div class="checks">${viewerOptions.pools.map((p) => box('vu-pool', p, POOL_LABEL[p] || p, v && v.pools.includes(p))).join('')}</div>
+      <label>可查看的页面</label><div class="checks">${viewerOptions.pages.map((p) => box('vu-page', p, VIEWER_PAGE_LABEL[p] || p, v && v.pages.includes(p))).join('')}</div>
+      <span></span><span class="hint">子账号只读：看不到概览、账号、密钥、路由策略、设置和注册机，也不能删除或清空日志。权限修改即时生效。</span></div>`,
+    buttons: [{ label: '取消', value: 'c' }, { label: '保存', value: 'ok', primary: true, action: async () => {
+      const vals = (n) => $$(`#modal-body input[name="${n}"]:checked`).map((i) => i.value);
+      const body = { username: $('#vu-name').value.trim(), password: $('#vu-pass').value, enabled: vals('vu-enabled').length > 0, pools: vals('vu-pool'), pages: vals('vu-page') };
+      await api(v ? 'PUT' : 'POST', v ? '/api/viewers/' + encodeURIComponent(v.id) : '/api/viewers', body);
+      toast('已保存');
+      loadUsers().catch((e) => toast(e.message));
+    } }],
+  });
+}
+$('#btn-add-user').addEventListener('click', () => editUser(null));
+$('#users-table').addEventListener('click', async (ev) => {
+  const ed = ev.target.closest('[data-user-edit]');
+  if (ed) { editUser(viewersCache.find((v) => v.id === ed.dataset.userEdit)); return; }
+  const del = ev.target.closest('[data-user-del]');
+  if (!del) return;
+  const v = viewersCache.find((x) => x.id === del.dataset.userDel);
+  if (!v || await modal({ title: '删除子账号', body: `<p>确定删除子账号 <code>${esc(v.username)}</code>？它的登录会立即失效。</p>`, buttons: [{ label: '取消', value: 'c' }, { label: '删除', value: 'x', danger: true }] }) !== 'x') return;
+  try { await api('DELETE', '/api/viewers/' + encodeURIComponent(v.id)); toast('已删除'); loadUsers(); } catch (e) { toast(e.message); }
+});
 boot();
 
 

@@ -178,6 +178,26 @@ context.loadMistralCandidates = async () => {};
   context.loadMistralStatus = async () => { calls++; };
   await context.loadMistralRegistrations();
   assert.equal(calls, 0, 'other pools cannot directly load Mistral registration');
+  // A sub-account sees only its granted log pages on its granted pools, and
+  // deep links to anything else land on a granted page without loading it.
+  vm.runInContext('me = { role: "viewer", username: "ops", pages: ["requests"] }; poolStates = { mistral: true, perch: true }; pool = "mistral"; renderPoolTabs();', context);
+  for (const el of anchors) assert.equal(el.classList.contains('hidden'), el.dataset.page !== 'requests', 'viewer nav ' + el.dataset.page);
+  for (const page of ['overview', 'accounts', 'routing', 'errors', 'details', 'pools', 'users', 'mregister']) {
+    const before = loaded.length;
+    context.go(page);
+    assert.equal(context.currentPage, 'requests', 'viewer deep link ' + page);
+    assert.deepEqual(loaded.slice(before), ['loadLogs'], 'viewer deep link ' + page + ' loads only logs');
+  }
+  assert.equal(vm.runInContext('poolEnabled("river")', context), false, 'ungranted pools are not tabs');
+  assert.equal(node('#btn-rq-clear').classList.contains('hidden'), true, 'viewer cannot clear logs');
+  switchPool('perch');
+  assert.equal(context.currentPage, 'prequests', 'Perch request logs are its granted page');
+  vm.runInContext('poolStates = { mistral: false }; pool = "mistral";', context);
+  context.go('requests');
+  assert.equal(context.currentPage, 'noaccess', 'a switched-off granted pool shows no data');
+  vm.runInContext('me = { role: "admin" }; poolStates = {}; pool = "opendesign"; renderPoolTabs();', context);
+  assert.equal(node('#btn-rq-clear').classList.contains('hidden'), false, 'admin keeps log clearing');
+  assert.equal(anchors.find(el => el.dataset.page === 'users').classList.contains('hidden'), false, 'admin sees sub-account page');
   assert.ok(vm.runInContext('POOLS.includes("deploy")', context));
   assert.match(html, /data-pool="deploy" role="tab">Deploy 号池/);
   console.log(`pool navigation web tests passed (${vm.runInContext('POOLS.length', context)} pools, deep links, switching, polling)`);

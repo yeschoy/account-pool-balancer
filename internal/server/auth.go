@@ -58,6 +58,8 @@ func checkPassword(stored, pw string) bool {
 type adminSession struct {
 	csrf    string
 	expires time.Time
+	// user is the config.Viewer ID of a sub-account session; "" is the admin.
+	user string
 }
 
 type adminAuth struct {
@@ -77,12 +79,13 @@ func newAdminAuth(path string) *adminAuth {
 	var saved map[string]struct {
 		CSRF    string    `json:"csrf"`
 		Expires time.Time `json:"expires"`
+		User    string    `json:"user"`
 	}
 	if fsutil.ReadJSON(path, &saved) == nil {
 		now := time.Now()
 		for k, v := range saved {
 			if v.Expires.After(now) && v.CSRF != "" {
-				a.sessions[k] = &adminSession{csrf: v.CSRF, expires: v.Expires}
+				a.sessions[k] = &adminSession{csrf: v.CSRF, expires: v.Expires, user: v.User}
 			}
 		}
 	}
@@ -102,7 +105,11 @@ func (a *adminAuth) save() {
 	}
 	out := map[string]any{}
 	for k, s := range a.sessions {
-		out[k] = map[string]any{"csrf": s.csrf, "expires": s.expires}
+		m := map[string]any{"csrf": s.csrf, "expires": s.expires}
+		if s.user != "" {
+			m["user"] = s.user
+		}
+		out[k] = m
 	}
 	_ = fsutil.WriteJSONCompactAtomic(a.path, out)
 }
@@ -166,6 +173,12 @@ func (a *adminAuth) fail(ip string) {
 }
 
 func (a *adminAuth) create(w http.ResponseWriter, r *http.Request) *adminSession {
+	return a.createFor(w, r, "")
+}
+
+// createFor starts a session for a sub-account (user = viewer ID) or, with
+// user "", for the admin.
+func (a *adminAuth) createFor(w http.ResponseWriter, r *http.Request, user string) *adminSession {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
@@ -175,7 +188,7 @@ func (a *adminAuth) create(w http.ResponseWriter, r *http.Request) *adminSession
 		}
 	}
 	token := randHex(32)
-	s := &adminSession{csrf: randHex(16), expires: now.Add(sessionTTL)}
+	s := &adminSession{csrf: randHex(16), expires: now.Add(sessionTTL), user: user}
 	a.sessions[tokenKey(token)] = s
 	a.save()
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true,
@@ -204,6 +217,21 @@ func (a *adminAuth) get(r *http.Request) (string, *adminSession) {
 func (a *adminAuth) destroy(token string) {
 	a.mu.Lock()
 	delete(a.sessions, tokenKey(token))
+	a.save()
+	a.mu.Unlock()
+}
+
+// destroyUser logs out every session of one sub-account.
+func (a *adminAuth) destroyUser(user string) {
+	if user == "" {
+		return
+	}
+	a.mu.Lock()
+	for k, s := range a.sessions {
+		if s.user == user {
+			delete(a.sessions, k)
+		}
+	}
 	a.save()
 	a.mu.Unlock()
 }
@@ -246,6 +274,10 @@ func (s *Server) adminOnly(h http.HandlerFunc) http.HandlerFunc {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "CSRF check failed"})
 				return
 			}
+		}
+		if sess.user != "" {
+			s.viewerGate(w, r, sess.user, h)
+			return
 		}
 		if !s.poolAdminAllowed(w, r) {
 			return

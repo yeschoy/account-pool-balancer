@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -634,6 +635,88 @@ type Admin struct {
 	PasswordHash string `json:"passwordHash,omitempty"`
 }
 
+// Viewer pages a sub-account can be granted. They are read-only views; no
+// grant reaches routing, settings, keys, accounts or registration machines.
+const (
+	ViewerPageRequests = "requests"
+	ViewerPageErrors   = "errors"
+)
+
+var ViewerPages = []string{ViewerPageRequests, ViewerPageErrors}
+
+// ViewerPools are the pools a sub-account can be granted: every managed pool
+// that writes request/error logs (Telnyx is a registration machine only).
+func ViewerPools() []string { return append([]string(nil), Providers...) }
+
+// Viewer is a read-only console sub-account, scoped to pools and pages.
+type Viewer struct {
+	ID           string    `json:"id"`
+	Username     string    `json:"username"`
+	PasswordHash string    `json:"passwordHash"`
+	Enabled      bool      `json:"enabled"`
+	Pools        []string  `json:"pools"`
+	Pages        []string  `json:"pages"`
+	CreatedAt    time.Time `json:"createdAt"`
+}
+
+func (v Viewer) CanPool(p string) bool { return slices.Contains(v.Pools, p) }
+func (v Viewer) CanPage(p string) bool { return slices.Contains(v.Pages, p) }
+
+func (c *Config) ViewerByID(id string) (Viewer, bool) {
+	for _, v := range c.Viewers {
+		if v.ID == id {
+			return v, true
+		}
+	}
+	return Viewer{}, false
+}
+
+func (c *Config) ViewerByName(name string) (Viewer, bool) {
+	for _, v := range c.Viewers {
+		if strings.EqualFold(v.Username, name) {
+			return v, true
+		}
+	}
+	return Viewer{}, false
+}
+
+func (c *Config) normalizeViewers() error {
+	seenID, seenName := map[string]bool{}, map[string]bool{}
+	for i := range c.Viewers {
+		v := &c.Viewers[i]
+		v.Username = strings.TrimSpace(v.Username)
+		if v.ID == "" || v.Username == "" || v.PasswordHash == "" {
+			return fmt.Errorf("viewers[%d]: id, username and password are required", i)
+		}
+		if seenID[v.ID] || seenName[strings.ToLower(v.Username)] {
+			return fmt.Errorf("viewers: duplicate user %q", v.Username)
+		}
+		seenID[v.ID], seenName[strings.ToLower(v.Username)] = true, true
+		pools, pages := ViewerPools(), ViewerPages
+		for _, p := range v.Pools {
+			if !slices.Contains(pools, p) {
+				return fmt.Errorf("viewers[%s]: unknown pool %q", v.Username, p)
+			}
+		}
+		for _, p := range v.Pages {
+			if !slices.Contains(pages, p) {
+				return fmt.Errorf("viewers[%s]: unknown page %q", v.Username, p)
+			}
+		}
+		slices.Sort(v.Pools)
+		v.Pools = slices.Compact(v.Pools)
+		slices.Sort(v.Pages)
+		v.Pages = slices.Compact(v.Pages)
+		if v.Pools == nil {
+			v.Pools = []string{}
+		}
+		if v.Pages == nil {
+			v.Pages = []string{}
+		}
+	}
+	return nil
+}
+
 type ClientKey struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
@@ -1103,6 +1186,7 @@ type Config struct {
 	Revision     int64           `json:"revision"`
 	Upstream     Upstream        `json:"upstream"`
 	Admin        Admin           `json:"admin"`
+	Viewers      []Viewer        `json:"viewers,omitempty"`
 	ClientKeys   []ClientKey     `json:"clientKeys"`
 	ImportKeys   []ImportKey     `json:"importKeys"`
 	Accounts     []Account       `json:"accounts"`
@@ -1509,6 +1593,9 @@ func (c *Config) DirectEgressAccounts() int {
 func (c *Config) Normalize() error {
 	c.index = nil // validation must inspect current mutable groups/credentials
 	if err := c.normalizePoolSwitches(); err != nil {
+		return err
+	}
+	if err := c.normalizeViewers(); err != nil {
 		return err
 	}
 	d := Default()

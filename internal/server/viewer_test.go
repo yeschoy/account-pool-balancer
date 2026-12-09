@@ -1,0 +1,186 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type consoleClient struct {
+	t       *testing.T
+	h       http.Handler
+	cookies []*http.Cookie
+	csrf    string
+}
+
+func (c *consoleClient) do(method, path, body string) *httptest.ResponseRecorder {
+	c.t.Helper()
+	var r *http.Request
+	if body != "" {
+		r = httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+	} else {
+		r = httptest.NewRequest(method, path, nil)
+	}
+	for _, ck := range c.cookies {
+		r.AddCookie(ck)
+	}
+	if c.csrf != "" {
+		r.Header.Set("X-CSRF-Token", c.csrf)
+	}
+	w := httptest.NewRecorder()
+	c.h.ServeHTTP(w, r)
+	if ck := w.Result().Cookies(); len(ck) > 0 {
+		c.cookies = ck
+	}
+	return w
+}
+
+func (c *consoleClient) login(user, pw string) int {
+	c.t.Helper()
+	b, _ := json.Marshal(map[string]string{"username": user, "password": pw})
+	w := c.do("POST", "/api/login", string(b))
+	var out struct{ CSRF string }
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	c.csrf = out.CSRF
+	return w.Code
+}
+
+func TestViewerScopedReadOnlyAccess(t *testing.T) {
+	e := newMistralEnv(t)
+	h := e.s.Handler()
+	admin := &consoleClient{t: t, h: h}
+	login := httptest.NewRecorder()
+	admin.csrf = e.s.admin.create(login, httptest.NewRequest("POST", "/api/login", nil)).csrf
+	admin.cookies = login.Result().Cookies()
+
+	w := admin.do("POST", "/api/viewers", `{"username":"ops","password":"viewer-pass-1","pools":["mistral"],"pages":["requests"]}`)
+	if w.Code != 200 {
+		t.Fatalf("create viewer %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "pbkdf2") {
+		t.Fatal("password hash returned to the console")
+	}
+	var created viewerView
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+	if w := admin.do("POST", "/api/viewers", `{"username":"OPS","password":"viewer-pass-1","pools":[],"pages":[]}`); w.Code != 400 {
+		t.Fatalf("duplicate username accepted: %d", w.Code)
+	}
+	if w := admin.do("POST", "/api/viewers", `{"username":"x2","password":"viewer-pass-1","pools":["telnyx"],"pages":[]}`); w.Code != 400 {
+		t.Fatalf("ungrantable pool accepted: %d", w.Code)
+	}
+	if w := admin.do("POST", "/api/viewers", `{"username":"x3","password":"viewer-pass-1","pools":[],"pages":["details"]}`); w.Code != 400 {
+		t.Fatalf("ungrantable page accepted: %d", w.Code)
+	}
+
+	v := &consoleClient{t: t, h: h}
+	if code := v.login("ops", "wrong-password"); code != 401 {
+		t.Fatalf("wrong password %d", code)
+	}
+	if code := v.login("nobody", "viewer-pass-1"); code != 401 {
+		t.Fatalf("unknown user %d", code)
+	}
+	if code := v.login("ops", "viewer-pass-1"); code != 200 || v.csrf == "" {
+		t.Fatalf("viewer login %d", code)
+	}
+
+	w = v.do("GET", "/api/session", "")
+	var sess map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &sess)
+	if sess["role"] != "viewer" || sess["username"] != "ops" || sess["authenticated"] != true {
+		t.Fatalf("session %v", sess)
+	}
+
+	w = v.do("GET", "/api/pools", "")
+	var pools struct{ Pools []struct{ Provider string } }
+	_ = json.Unmarshal(w.Body.Bytes(), &pools)
+	if w.Code != 200 || len(pools.Pools) != 1 || pools.Pools[0].Provider != "mistral" {
+		t.Fatalf("pools %d %s", w.Code, w.Body.String())
+	}
+
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{"GET", "/api/logs/requests?provider=mistral&limit=10", 200},
+		{"GET", "/api/viewer/accounts?provider=mistral", 200},
+		{"GET", "/api/logs/requests?provider=river", 403},
+		{"GET", "/api/logs/requests", 403},
+		{"GET", "/api/logs/errors?provider=mistral", 403},
+		{"GET", "/api/logs/details?provider=mistral", 403},
+		{"GET", "/api/viewer/accounts?provider=river", 403},
+		{"GET", "/api/accounts?provider=mistral", 403},
+		{"GET", "/api/settings?provider=mistral", 403},
+		{"GET", "/api/overview?provider=mistral", 403},
+		{"GET", "/api/client-keys", 403},
+		{"GET", "/api/viewers", 403},
+		{"PUT", "/api/settings?provider=mistral", 403},
+		{"PUT", "/api/pools/mistral", 403},
+		{"DELETE", "/api/logs/requests", 403},
+		{"DELETE", "/api/logs/requests/log/x", 403},
+		{"POST", "/api/viewers", 403},
+	} {
+		body := ""
+		if tc.method != "GET" {
+			body = "{}"
+		}
+		if w := v.do(tc.method, tc.path, body); w.Code != tc.want {
+			t.Errorf("%s %s = %d %s, want %d", tc.method, tc.path, w.Code, w.Body.String(), tc.want)
+		}
+	}
+
+	// Grants are read live: widening them needs no re-login.
+	if w := admin.do("PUT", "/api/viewers/"+created.ID, `{"username":"ops","pools":["mistral","river"],"pages":["requests","errors"],"enabled":true}`); w.Code != 200 {
+		t.Fatalf("update %d %s", w.Code, w.Body.String())
+	}
+	if w := v.do("GET", "/api/logs/errors?provider=river", ""); w.Code != 200 {
+		t.Fatalf("widened grant %d %s", w.Code, w.Body.String())
+	}
+
+	// Sessions persist with their owner across restarts.
+	if _, s := newAdminAuth(filepath.Join(e.s.dataDir, "sessions.json")).get(httptest.NewRequest("GET", "/", nil)); s != nil {
+		t.Fatal("cookieless request found a session")
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	for _, ck := range v.cookies {
+		r.AddCookie(ck)
+	}
+	if _, s := newAdminAuth(filepath.Join(e.s.dataDir, "sessions.json")).get(r); s == nil || s.user != created.ID {
+		t.Fatalf("reloaded viewer session %+v", s)
+	}
+
+	// Own password change works and keeps the viewer scoped.
+	if w := v.do("POST", "/api/password", `{"old":"viewer-pass-1","new":"viewer-pass-2"}`); w.Code != 200 {
+		t.Fatalf("viewer password %d %s", w.Code, w.Body.String())
+	}
+	_ = json.Unmarshal(v.do("GET", "/api/session", "").Body.Bytes(), &sess)
+	v.csrf, _ = sess["csrf"].(string)
+	if sess["role"] != "viewer" {
+		t.Fatalf("after password change %v", sess)
+	}
+
+	// Disabling ends the session immediately.
+	if w := admin.do("PUT", "/api/viewers/"+created.ID, `{"username":"ops","pools":["mistral"],"pages":["requests"],"enabled":false}`); w.Code != 200 {
+		t.Fatalf("disable %d", w.Code)
+	}
+	if w := v.do("GET", "/api/logs/requests?provider=mistral", ""); w.Code != 401 {
+		t.Fatalf("disabled viewer still reads logs: %d", w.Code)
+	}
+	if code := (&consoleClient{t: t, h: h}).login("ops", "viewer-pass-2"); code != 401 {
+		t.Fatalf("disabled viewer logged in: %d", code)
+	}
+
+	// The admin keeps full access and can delete the user.
+	if w := admin.do("GET", "/api/settings?provider=mistral", ""); w.Code != 200 {
+		t.Fatalf("admin settings %d", w.Code)
+	}
+	if w := admin.do("DELETE", "/api/viewers/"+created.ID, ""); w.Code != 200 {
+		t.Fatalf("delete %d", w.Code)
+	}
+	if len(e.s.cfg.Get().Viewers) != 0 {
+		t.Fatal("viewer not removed")
+	}
+}

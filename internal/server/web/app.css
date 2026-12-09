@@ -404,6 +404,8 @@ body[data-pool="tokenharbor"] .menu-list { z-index: 70; }
 .form textarea { width: 100%; max-width: 380px; font: inherit; }
 .form .sect { grid-column: 1 / -1; font-weight: 600; font-size: 13px; color: var(--text); padding-top: 10px; margin-top: 4px; border-top: 1px solid var(--line); }
 .check { display: flex; gap: 8px; align-items: center; }
+.checks { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.checks label.check { color: var(--text); font-weight: 400; }
 
 dialog {
   border: 1px solid var(--line);

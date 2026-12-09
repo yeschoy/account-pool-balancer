@@ -18,7 +18,8 @@
   <form id="auth-form" class="auth-card">
     <div class="brand"><span class="logo"><svg viewBox="0 0 24 24" width="22" height="22" fill="none"><path d="M12 3v15M6 18h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M4 8.5C7.5 7.5 16.5 7.5 20 8.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M4 8.5v3M20 8.5v3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M2 11.5c0 3.5 4 3.5 4 0Z" fill="currentColor" fill-opacity="0.2" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M18 11.5c0 3.5 4 3.5 4 0Z" fill="currentColor" fill-opacity="0.2" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="12" cy="7.8" r="1.8" fill="currentColor"/></svg></span> Account Pool Balancer</div>
     <p id="auth-hint" class="muted"></p>
-    <input id="auth-password" type="password" autocomplete="current-password" placeholder="管理员密码" required minlength="8">
+    <input id="auth-username" autocomplete="username" placeholder="用户名（管理员留空）" maxlength="64">
+    <input id="auth-password" type="password" autocomplete="current-password" placeholder="密码" required minlength="8">
     <input id="auth-password2" type="password" autocomplete="new-password" placeholder="再次输入密码" class="hidden" minlength="8">
     <button class="btn primary" type="submit" id="auth-submit">登录</button>
     <p id="auth-error" class="error"></p>
@@ -30,6 +31,7 @@
     <div class="brand"><span class="logo"><svg viewBox="0 0 24 24" width="22" height="22" fill="none"><path d="M12 3v15M6 18h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M4 8.5C7.5 7.5 16.5 7.5 20 8.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M4 8.5v3M20 8.5v3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M2 11.5c0 3.5 4 3.5 4 0Z" fill="currentColor" fill-opacity="0.2" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M18 11.5c0 3.5 4 3.5 4 0Z" fill="currentColor" fill-opacity="0.2" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="12" cy="7.8" r="1.8" fill="currentColor"/></svg></span> Account Pool</div>
     <nav id="nav">
       <a data-page="pools">号池管理 / 启停</a>
+      <a data-page="users">子账号权限</a>
       <a data-page="overview" class="active">概览</a>
       <a data-page="accounts">账号</a>
       <a data-page="keys">下游密钥</a>
@@ -65,6 +67,7 @@
       <a data-page="thsettings" data-pool-nav="tokenharbor" hidden>TokenHarbor 设置</a>
     </nav>
     <div class="side-foot">
+      <span class="muted small hidden" id="who"></span>
       <button class="btn ghost small" id="btn-password">修改密码</button>
       <button class="btn ghost small" id="btn-logout">退出</button>
     </div>
@@ -93,7 +96,15 @@
       <div class="panel"><p>关闭不用的号池可精简顶部标签并停止其后台上游刷新/注册任务；新推理和模型目录请求返回503。已在途推理允许自然结束。账号、配置、凭据、日志与历史额度保留，账号自身启用状态不变。</p><p class="muted small">此页始终可见，即使全部关闭仍可重新开启。开关保存后即时生效且重启保留；旧配置默认保持现有启用状态。重新开启不会自动重跑已取消注册，不会打开各池原本关闭的自动补号或OpenCode接入开关。共享日志保留清理与必要元数据保存继续运行。</p>
       <div class="table-wrap"><table class="table" id="pools-table"><thead><tr><th>号池</th><th>账号数</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
     </section>
-    <section id="page-overview" class="page">
+    <section id="page-users" class="page hidden">
+      <header class="page-head"><h1>子账号权限</h1><div class="actions"><button type="button" class="btn primary" id="btn-add-user">新建子账号</button></div></header>
+      <div class="panel"><p>子账号用自己的用户名和密码登录，只能查看勾选号池的勾选页面（请求日志 / 错误日志），全部只读。看不到概览、账号、密钥、路由策略、设置和注册机，也不能删除或清空日志。权限由服务端逐个请求校验，修改后即时生效。</p>
+      <div class="table-wrap"><table class="table" id="users-table"><thead><tr><th>用户名</th><th>状态</th><th>号池</th><th>页面</th><th>创建时间</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
+    </section>
+    <section id="page-noaccess" class="page hidden">
+      <header class="page-head"><h1>暂无可查看内容</h1></header>
+      <div class="panel"><p>当前号池没有授予你任何页面，或该号池已关闭。请切换顶部号池，或联系管理员调整权限。</p></div>
+    </section>    <section id="page-overview" class="page">
       <header class="page-head"><h1>概览</h1><div class="actions"><span class="muted" id="ov-updated"></span><button type="button" class="btn small" id="btn-reset-cache-rate">清空24h缓存命中率</button></div></header>
       <div id="ov-cards" class="cards"></div>
       <div class="panel"><h2>各模型 24 小时概况</h2>

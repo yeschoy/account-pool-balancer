@@ -96,6 +96,11 @@ func (s *Server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/logout", s.apiLogout)
 	a := func(pattern string, h http.HandlerFunc) { mux.HandleFunc(pattern, s.adminOnly(h)) }
 	a("POST /api/password", s.apiPassword)
+	a("GET /api/viewers", s.apiViewers)
+	a("POST /api/viewers", s.apiCreateViewer)
+	a("PUT /api/viewers/{id}", s.apiUpdateViewer)
+	a("DELETE /api/viewers/{id}", s.apiDeleteViewer)
+	a("GET /api/viewer/accounts", s.apiViewerAccounts)
 	a("GET /api/pools", s.apiPools)
 	a("PUT /api/pools/{provider}", s.apiSetPool)
 	a("GET /api/overview", s.apiOverview)
@@ -189,6 +194,17 @@ func (s *Server) apiSession(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"initialized": s.cfg.Get().Admin.PasswordHash != "", "authenticated": sess != nil}
 	if sess != nil {
 		out["csrf"] = sess.csrf
+		out["role"] = "admin"
+		if sess.user != "" {
+			v, ok := s.cfg.Get().ViewerByID(sess.user)
+			if !ok || !v.Enabled {
+				out["authenticated"] = false
+				delete(out, "csrf")
+				delete(out, "role")
+			} else {
+				out["role"], out["username"], out["pools"], out["pages"] = "viewer", v.Username, v.Pools, v.Pages
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -237,19 +253,29 @@ func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
+		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := readBody(r, &in); err != nil {
 		apiError(w, http.StatusBadRequest, err)
 		return
 	}
-	hash := s.cfg.Get().Admin.PasswordHash
+	cfg := s.cfg.Get()
+	// An empty username is the admin login, as before sub-accounts existed.
+	hash, user := cfg.Admin.PasswordHash, ""
+	if name := strings.TrimSpace(in.Username); name != "" {
+		v, ok := cfg.ViewerByName(name)
+		hash, user = v.PasswordHash, v.ID
+		if !ok || !v.Enabled {
+			hash = ""
+		}
+	}
 	if hash == "" || !checkPassword(hash, in.Password) {
 		s.admin.fail(ip)
-		apiError(w, http.StatusUnauthorized, errors.New("密码错误"))
+		apiError(w, http.StatusUnauthorized, errors.New("用户名或密码错误"))
 		return
 	}
-	sess := s.admin.create(w, r)
+	sess := s.admin.createFor(w, r, user)
 	writeJSON(w, http.StatusOK, map[string]any{"csrf": sess.csrf})
 }
 
@@ -268,6 +294,10 @@ func (s *Server) apiPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := readBody(r, &in); err != nil {
 		apiError(w, http.StatusBadRequest, err)
+		return
+	}
+	if v, ok := s.sessionViewer(r); ok {
+		s.viewerPassword(w, r, v, in.Old, in.New)
 		return
 	}
 	if !checkPassword(s.cfg.Get().Admin.PasswordHash, in.Old) {
