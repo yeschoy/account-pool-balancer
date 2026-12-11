@@ -242,7 +242,7 @@ func prepareMistralRequest(body []byte, path, cacheKey string) ([]byte, string, 
 		}
 	}
 	if reasoningModel {
-		if err := adaptMistralReasoningParameters(o, path == "/v1/responses"); err != nil {
+		if err := adaptMistralReasoningParameters(o, path == "/v1/responses", model == "deepseek-v4-1-flash-1017"); err != nil {
 			return nil, "", err
 		}
 	}
@@ -559,10 +559,17 @@ func mistralReasoningModel(model string) bool {
 
 // Only shared reasoning controls belong here. Keep Chat store compatibility
 // separate, and don't apply unrelated DeepSeek fields or rewrite Responses input.
-func adaptMistralReasoningParameters(o *mistralWireObject, responses bool) error {
+//
+// allowNone is for models whose upstream accepts effort "none". Measured
+// 2026-12-11 on api.mistral.ai: deepseek-v4-1-flash-1017 answers none with zero
+// reasoning tokens, while both GLM 5.3 models reject it (400, code 3051).
+// For those models an unset effort (missing, null, "") means no thinking,
+// unless the client explicitly switched thinking on.
+func adaptMistralReasoningParameters(o *mistralWireObject, responses, allowNone bool) error {
 	if err := o.unique("reasoning_effort", "reasoning", "prompt_cache_key", "metadata"); err != nil {
 		return err
 	}
+	thinkingOn := false
 	if !responses {
 		if err := o.unique("messages", "thinking", "enable_thinking"); err != nil {
 			return err
@@ -576,18 +583,25 @@ func adaptMistralReasoningParameters(o *mistralWireObject, responses bool) error
 			if kind != "enabled" && kind != "disabled" {
 				return errors.New("Mistral Chat thinking.type must be enabled or disabled")
 			}
+			thinkingOn = thinkingOn || kind == "enabled"
 			o.set("thinking", nil)
 		}
 		if raw := o.get("enable_thinking"); raw != nil {
 			if !bytes.Equal(raw, []byte("true")) && !bytes.Equal(raw, []byte("false")) {
 				return errors.New("Mistral Chat enable_thinking must be boolean")
 			}
+			thinkingOn = thinkingOn || bytes.Equal(raw, []byte("true"))
 			o.set("enable_thinking", nil)
 		}
 	}
+	unset := []byte(`"high"`)
+	if allowNone && !thinkingOn {
+		unset = []byte(`"none"`)
+	}
+	normalize := func(raw []byte) []byte { return mistralReasoningEffort(raw, allowNone, unset) }
 
 	flat := o.get("reasoning_effort")
-	effort := mistralReasoningEffort(flat)
+	effort := normalize(flat)
 	raw := o.get("reasoning")
 	var reasoning *mistralWireObject
 	if raw != nil && !(responses && bytes.Equal(raw, []byte("null"))) {
@@ -602,12 +616,13 @@ func adaptMistralReasoningParameters(o *mistralWireObject, responses bool) error
 			return errors.New("Mistral Chat reasoning requires only effort; unknown structures and additional fields cannot be preserved")
 		}
 		if nested := reasoning.get("effort"); nested != nil {
-			alias := mistralReasoningEffort(nested)
-			if flat != nil && mistralString(effort) != mistralString(alias) {
-				return errors.New("Mistral reasoning.effort conflicts with explicit reasoning_effort")
-			}
-			if flat == nil {
+			alias := normalize(nested)
+			switch {
+			case flat == nil || allowNone && mistralEffortUnset(flat):
 				effort = alias
+			case allowNone && mistralEffortUnset(nested):
+			case mistralString(effort) != mistralString(alias):
+				return errors.New("Mistral reasoning.effort conflicts with explicit reasoning_effort")
 			}
 		}
 	}
@@ -632,13 +647,23 @@ func adaptMistralReasoningParameters(o *mistralWireObject, responses bool) error
 	return nil
 }
 
-func mistralReasoningEffort(raw []byte) []byte {
+func mistralReasoningEffort(raw []byte, allowNone bool, unset []byte) []byte {
+	if allowNone && mistralEffortUnset(raw) {
+		return unset
+	}
 	switch mistralString(raw) {
 	case "low", "high", "max":
 		return raw
-	default:
-		return []byte(`"high"`)
+	case "none":
+		if allowNone {
+			return raw
+		}
 	}
+	return []byte(`"high"`)
+}
+
+func mistralEffortUnset(raw []byte) bool {
+	return raw == nil || bytes.Equal(raw, []byte("null")) || len(raw) > 0 && raw[0] == '"' && mistralString(raw) == ""
 }
 
 func mistralSeed(raw []byte) (*big.Int, bool) {

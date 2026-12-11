@@ -105,7 +105,7 @@ func TestMistralReasoningAliasScope(t *testing.T) {
 	out, _, err := prepareMistralRequest(body, "/v1/chat/completions", "")
 	var original, got map[string]json.RawMessage
 	_ = json.Unmarshal(body, &original)
-	if err != nil || json.Unmarshal(out, &got) != nil || len(got) != len(original)+1 || string(got["reasoning_effort"]) != `"high"` {
+	if err != nil || json.Unmarshal(out, &got) != nil || len(got) != len(original)+1 || string(got["reasoning_effort"]) != `"none"` {
 		t.Fatal("default effort missing or unrelated field added")
 	}
 	for key, value := range original {

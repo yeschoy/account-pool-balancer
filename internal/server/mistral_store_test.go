@@ -23,7 +23,11 @@ func TestMistralDeepSeekStatelessStoreCompatibility(t *testing.T) {
 		if _, exists := fields["store"]; exists || !bytes.Contains(fields["tools"], []byte("9007199254740993")) {
 			t.Fatal("store remained or neighboring tools changed")
 		}
-		if _, exists := fields["reasoning_effort"]; exists && string(fields["reasoning_effort"]) != `"high"` {
+		want := `"none"`
+		if strings.Contains(body, `"medium"`) {
+			want = `"high"`
+		}
+		if string(fields["reasoning_effort"]) != want {
 			t.Fatal("combined effort/content/store changes overlapped")
 		}
 	}

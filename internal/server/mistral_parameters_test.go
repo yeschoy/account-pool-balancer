@@ -14,13 +14,13 @@ import (
 func TestMistralThinkingParameters(t *testing.T) {
 	for _, tc := range []struct{ fields, want string }{
 		{`"thinking":{"type":"enabled"}`, "high"},
-		{`"thinking":{"type":"disabled"}`, "high"},
+		{`"thinking":{"type":"disabled"}`, "none"},
 		{`"enable_thinking":true`, "high"},
-		{`"enable_thinking":false`, "high"},
+		{`"enable_thinking":false`, "none"},
 		{`"thinking":{"type":"enabled"},"enable_thinking":true,"reasoning_effort":null`, "high"},
-		{`"thinking":{"type":"disabled"},"enable_thinking":false,"reasoning_effort":"none"`, "high"},
+		{`"thinking":{"type":"disabled"},"enable_thinking":false,"reasoning_effort":"none"`, "none"},
 		{`"enable_thinking":true,"reasoning_effort":"medium"`, "high"},
-		{`"enable_thinking":false,"reasoning_effort":null`, "high"},
+		{`"enable_thinking":false,"reasoning_effort":null`, "none"},
 	} {
 		body := []byte(`{` + tc.fields + `,"model":"deepseek-v4-1-flash-1017","messages":[]}`)
 		out, _, err := prepareMistralRequest(body, "/v1/chat/completions", "")
