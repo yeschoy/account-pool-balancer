@@ -38,6 +38,14 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral DeepSeek 未传思考等级时发送 none（2026-12-11 16:17 UTC，fc85b19）
+
+- 需求：DeepSeek 思考等级为空（缺失、`null`、空字符串）时改为 `none`，即不开启思考。实测（api.mistral.ai 直连）：`deepseek-v4-1-flash-1017` 的 `none` 在非流式/流式 Chat、带原生 thinking 的多轮历史、工具调用（含流式）和 Responses 均 200、思考 0 token；`zai-glm-5-3` / `zai-glm-5-3-flash` 拒绝 `none`（400，code 3051），按用户选择 GLM（含未实测的 GLM 5.4）保持 `high`。
+- `fc85b19`：仅 DeepSeek（Chat 与 Responses）空值 → `none`，显式 `none` 原样转发；Chat 带 `thinking.type=enabled` / `enable_thinking=true` 时空值仍为 `high`；两种写法一空一有值时取有值的一方，都有值且不同则本地 400。spec 同步。在基于 origin/master 的干净 worktree 跑 `go vet ./...`、`go test ./...` 全过。
+- 构建：`git archive fc85b19`（1020 文件，gzip SHA256 前16位 `8f5af434172338ee`，上传后一致）→ `/home/ubuntu/project/account-pool-balancer-releases/20261211T161716Z-fc85b19/`；**16:17:16.297–16:17:24.138** 构建 `account-pool-balancer:release-fc85b19-20261211T161716Z`（`sha256:cf5d4901…`，revision `fc85b19`），回退 `rollback-20261211T161716Z`（= `95d8caf`）。Compose 有效配置只差 image 一行。
+- 切换：**16:17:46.187** 停旧，**16:17:48.802** 备份完成（`data.tgz` 89,526,411 字节，SHA256 前16位 `a982e519895ed218`，`gzip -t` 通过，另存 compose/override/`.env`/`config.json`）存 `/home/ubuntu/backups/account-pool-balancer/20261211T161716Z-ds-effort-none-fc85b19/`，**16:17:48.859** 启动，**16:17:49.386** 宿主机首次健康（停机约 3.2 秒），16:18:19 Docker healthy；0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在。
+- 验收：`ai-internal` 双别名保留，`new-api` 到 `account-pool-balancer:8790/healthz` 与 `opendesign-balancer:8790/healthz` 均 `{"ok":true}`；公网 healthz 200。上线后真实 DeepSeek `/v1/responses` 请求 2/2 成功且 `reasoningTokens=0`（上线前同类 152/152 有思考 token）；上线后尚无 DeepSeek Chat 样本。
+- 回退：override image 改回 `account-pool-balancer:rollback-20261211T161716Z` 后 `docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；无配置格式变化。
 ## Mistral / Mistral VIP 按本池价格表计费，请求日志与概览显示费用（2026-12-09 19:45 UTC，95d8caf）
 
 - 需求：按 GLM 5.4、GLM 5.3 Flash 官网价格同步，每条请求日志和概览都要有费用。
