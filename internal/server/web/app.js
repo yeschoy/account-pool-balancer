@@ -10,7 +10,7 @@ let settingsCache = null;
 let currentPage = 'overview';
 let refreshTimer = null;
 // the pool tab on top: every list, overview and log shows one pool only
-const POOLS = ['opendesign', 'river', 'ollama', 'modal', 'mistral', 'mistral-vip', 'tokenharbor', 'modelstudio', 'deploy', 'factory', 'perch', 'opencode-zen', 'opencode-go', 'x50', 'telnyx', 'altapi'];
+const POOLS = ['opendesign', 'river', 'ollama', 'modal', 'mistral', 'mistral-vip', 'tokenharbor', 'modelstudio', 'deploy', 'factory', 'perch', 'opencode-zen', 'opencode-go', 'x50', 'telnyx', 'altapi', 'liner'];
 let pool = POOLS.includes(localStorage.getItem('odb-pool')) ? localStorage.getItem('odb-pool') : 'opendesign';
 let poolStates = {};
 // me is the logged-in console identity from /api/session; a viewer is a
@@ -39,6 +39,7 @@ const isFactory = () => pool === 'factory';
 // 50X AI 目前只提供注册机；没有可调用的推理号池入口。
 const isX50 = () => pool === 'x50';
 const isTelnyx = () => pool === 'telnyx';
+const isLiner = () => pool === 'liner';
 // ALTapi.ai（TokenPower / new-api 定制分支）：注册机 + 号池管理（altapi.js）
 const isALTapi = () => pool === 'altapi';
 // ALTapi 有自己的推理号池（runtimeKey 可管理、账号可启停），一并纳入。
@@ -302,6 +303,8 @@ const DR_PAGES = ['dreg', 'dsettings'];
 const X50_PAGES = ['x50reg', 'x50settings'];
 // Telnyx 号池：注册机与注册设置（telnyx.js）
 const TELNYX_PAGES = ['telnyxreg', 'telnyxsettings'];
+// Liner 只有注册机（没有推理号池）
+const LINER_PAGES = ['linerreg', 'linersettings'];
 // ALTapi 号池：通用管理页（概览/账号/密钥/路由/日志）+ 注册机与注册设置。
 // 和 Deploy 同构——ALTapi 有自己的推理号池，所以通用管理页全部适用。
 const ALTAPI_PAGES = [...PROXY_PAGES, 'altreg', 'altsettings'];
@@ -315,6 +318,7 @@ const pages = { pools: loadPools, users: () => loadUsers(), noaccess: async () =
   dreg: () => loadDeployRegistrations(), dsettings: () => loadDeploySettings(),
   x50reg: () => loadX50Registrations(), x50settings: () => loadX50Settings(),
   telnyxreg: () => loadTelnyxRegistrations(), telnyxsettings: () => loadTelnyxSettings(),
+  linerreg: () => loadLinerRegistrations(), linersettings: () => loadLinerSettings(),
   altoverview: () => loadALTStatus(), altreg: () => loadALTRegistrations(), altsettings: () => loadALTSettings(),
   // ALTapi 池走通用「概览」时渲染自己的号池统计（在 loadOverview 里分派）
   };
@@ -350,20 +354,24 @@ function go(page) {
   if (DR_PAGES.includes(page) && window.POOL_DEPLOY) window.POOL_DEPLOY.init();
   if (X50_PAGES.includes(page) && !isX50()) page = pool === 'perch' ? 'perch' : 'overview';
   if (TELNYX_PAGES.includes(page) && !isTelnyx()) page = pool === 'perch' ? 'perch' : 'overview';
+  if (LINER_PAGES.includes(page) && !isLiner()) page = pool === 'perch' ? 'perch' : 'overview';
   // 只有 altapi 专属页需要跨池拦截；通用页（accounts/keys/…）所有池都能用。
   if (ALTAPI_ONLY_PAGES.includes(page) && !isALTapi()) page = pool === 'perch' ? 'perch' : 'overview';
   if (isALTapi() && !ALTAPI_PAGES.includes(page) && page !== 'pools') page = 'altreg';
   if (ALTAPI_ONLY_PAGES.includes(page) && window.POOL_ALTAPI) window.POOL_ALTAPI.init();
   if (isX50() && window.POOL_X50) window.POOL_X50.init();
   if (isTelnyx() && !TELNYX_PAGES.includes(page) && page !== 'pools') page = 'telnyxreg';
+  if (isLiner() && !LINER_PAGES.includes(page) && page !== 'pools') page = 'linerreg';
   if (!poolEnabled(pool)) page = 'pools';
   if (TELNYX_PAGES.includes(page) && window.POOL_TELNYX) window.POOL_TELNYX.init();
+  if (LINER_PAGES.includes(page) && window.POOL_LINER) window.POOL_LINER.init();
   if (currentPage === 'pregister' && page !== currentPage) stopPerchRegistrationPolling();
   if (currentPage === 'thregister' && page !== currentPage && typeof stopTHPolling === 'function') stopTHPolling();
   if (currentPage === 'mregister' && page !== currentPage) stopMistralPolling();
   if (currentPage === 'dreg' && page !== currentPage) stopDeployPolling();
   if (currentPage === 'x50reg' && page !== currentPage && typeof stopX50Polling === 'function') stopX50Polling();
   if (currentPage === 'telnyxreg' && page !== currentPage && typeof stopTelnyxPolling === 'function') stopTelnyxPolling();
+  if (currentPage === 'linerreg' && page !== currentPage && typeof stopLinerPolling === 'function') stopLinerPolling();
   if (currentPage === 'altreg' && page !== currentPage && typeof stopALTPolling === 'function') stopALTPolling();
   if (currentPage === 'altsettings' && page !== currentPage && typeof stopALTAutoPolling === 'function') stopALTAutoPolling();
   currentPage = page;
@@ -375,6 +383,7 @@ function go(page) {
   if (page === 'dreg') startDeployPolling();
   if (page === 'x50reg') startX50Polling();
   if (page === 'telnyxreg') startTelnyxPolling();
+  if (page === 'linerreg') startLinerPolling();
   if (page === 'altreg') startALTPolling();
   if (page === 'altsettings') startALTAutoPolling();
   if (page === 'overview' || page === 'accounts' || page === 'thoverview') {
@@ -392,8 +401,8 @@ function renderPoolTabs() {
     const page = a.dataset.page;
     // own = 只属于某个池的专属页（需要按池隐藏）；通用管理页永远可见，
     // 所以这里用 ALTAPI_ONLY_PAGES 而不是 ALTAPI_PAGES。
-    const own = PERCH_PAGES.includes(page) || TH_PAGES.includes(page) || MR_PAGES.includes(page) || DR_PAGES.includes(page) || X50_PAGES.includes(page) || TELNYX_PAGES.includes(page) || ALTAPI_ONLY_PAGES.includes(page);
-    const mine = (isPerch && PERCH_PAGES.includes(page)) || (isTH && TH_PAGES.includes(page)) || (isMistralRegPool() && MR_PAGES.includes(page)) || (isDeploy() && DR_PAGES.includes(page)) || (isX50() && X50_PAGES.includes(page)) || (isTelnyx() && TELNYX_PAGES.includes(page)) || (isALTapi() && ALTAPI_PAGES.includes(page));
+    const own = PERCH_PAGES.includes(page) || TH_PAGES.includes(page) || MR_PAGES.includes(page) || DR_PAGES.includes(page) || X50_PAGES.includes(page) || TELNYX_PAGES.includes(page) || LINER_PAGES.includes(page) || ALTAPI_ONLY_PAGES.includes(page);
+    const mine = (isPerch && PERCH_PAGES.includes(page)) || (isTH && TH_PAGES.includes(page)) || (isMistralRegPool() && MR_PAGES.includes(page)) || (isDeploy() && DR_PAGES.includes(page)) || (isX50() && X50_PAGES.includes(page)) || (isTelnyx() && TELNYX_PAGES.includes(page)) || (isLiner() && LINER_PAGES.includes(page)) || (isALTapi() && ALTAPI_PAGES.includes(page));
     a.classList.toggle('hidden', own ? !mine : false);
     a.removeAttribute('hidden');
   });
@@ -419,6 +428,10 @@ function renderPoolTabs() {
   });
   $$('#nav [data-pool-nav="telnyx"]').forEach((el) => {
     el.classList.toggle('hidden', !isTelnyx());
+    el.removeAttribute('hidden');
+  });
+  $$('#nav [data-pool-nav="liner"]').forEach((el) => {
+    el.classList.toggle('hidden', !isLiner());
     el.removeAttribute('hidden');
   });
   $$('#nav [data-pool-nav="altapi"]').forEach((el) => {
@@ -482,6 +495,7 @@ $('#pool-tabs').addEventListener('click', (ev) => {
   if (pool === 'deploy' && window.POOL_DEPLOY) window.POOL_DEPLOY.init();
   if (pool === 'x50' && window.POOL_X50) window.POOL_X50.init();
   if (pool === 'telnyx' && window.POOL_TELNYX) window.POOL_TELNYX.init();
+  if (pool === 'liner' && window.POOL_LINER) window.POOL_LINER.init();
   if (pool === 'altapi' && window.POOL_ALTAPI) {
     window.POOL_ALTAPI.init();
     // 预取号池状态，让「概览」页首屏就有余额卡片
@@ -490,7 +504,7 @@ $('#pool-tabs').addEventListener('click', (ev) => {
   // switching pools lands on that pool's first page
   // Telnyx 目前只有注册机（没有推理号池），所以落地页只有那两个；
   // 50X 已经是完整推理池，保留通用管理页。
-  const valid = pool === 'perch' ? PERCH_PAGES : pool === 'tokenharbor' ? [...PROXY_PAGES, ...TH_PAGES] : pool === 'mistral' ? [...PROXY_PAGES, ...MR_PAGES] : pool === 'deploy' ? [...PROXY_PAGES, ...DR_PAGES] : pool === 'x50' ? [...PROXY_PAGES, ...X50_PAGES] : pool === 'telnyx' ? TELNYX_PAGES : pool === 'altapi' ? ALTAPI_PAGES : PROXY_PAGES;
+  const valid = pool === 'perch' ? PERCH_PAGES : pool === 'tokenharbor' ? [...PROXY_PAGES, ...TH_PAGES] : pool === 'mistral' ? [...PROXY_PAGES, ...MR_PAGES] : pool === 'deploy' ? [...PROXY_PAGES, ...DR_PAGES] : pool === 'x50' ? [...PROXY_PAGES, ...X50_PAGES] : pool === 'telnyx' ? TELNYX_PAGES : pool === 'liner' ? LINER_PAGES : pool === 'altapi' ? ALTAPI_PAGES : PROXY_PAGES;
   go(valid.includes(currentPage) ? currentPage : valid[0]);
 });
 $('#nav').addEventListener('click', (ev) => { const a = ev.target.closest('a[data-page]'); if (a) go(a.dataset.page); });

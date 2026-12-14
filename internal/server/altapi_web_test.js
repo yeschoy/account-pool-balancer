@@ -102,7 +102,7 @@ for (const part of [
 }
 
 // 5) app.js 必须把新池接进分页、侧栏、标签路由与轮询。
-assert.match(appSource, /const POOLS = \[[^\]]*'altapi'\]/);
+assert.match(appSource, /const POOLS = \[[^\]]*'altapi'[^\]]*\]/);
 assert.match(appSource, /altapi: 'ALTapi'/);
 // ALTapi 有自己的推理号池，所以通用管理页（概览/账号/密钥/路由/日志）全部适用，
 // ALTAPI_PAGES = [...PROXY_PAGES, 注册机两页]；专属页单独列出用于跨池拦截。

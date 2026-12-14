@@ -24,6 +24,7 @@ import (
 	"account-pool-balancer/internal/deploysignupstore"
 	"account-pool-balancer/internal/factoryauth"
 	"account-pool-balancer/internal/fsutil"
+	"account-pool-balancer/internal/linersignupstore"
 	"account-pool-balancer/internal/logstore"
 	"account-pool-balancer/internal/mistralsignupstore"
 	"account-pool-balancer/internal/pool"
@@ -149,6 +150,14 @@ type Server struct {
 	telnyxMgrRef    *telnyxManager
 	telnyxCtx       context.Context
 	telnyxCtxCancel context.CancelFunc
+	// Liner 注册机：独立存储与并发预算，懒初始化。
+	linerMu        sync.Mutex
+	linerOnce      sync.Once
+	linerInitErr   error
+	linerStoreRef  *linersignupstore.Store
+	linerMgrRef    *linerManager
+	linerCtx       context.Context
+	linerCtxCancel context.CancelFunc
 	// Token Harbor: the registration machine's store and its concurrency
 	// budget (both created on first use).
 	thStoreMu sync.Mutex
@@ -510,6 +519,7 @@ func (s *Server) Run(ctx context.Context) {
 			s.stopTokenHarbor()
 			s.stopX50()
 			s.stopTelnyx()   // cancels in-flight registrations and flushes the store
+			s.stopLiner()    // cancels in-flight Liner registrations and flushes the store
 			s.closeDetails() // queued detail builds append to logs
 			s.logs.Close()
 			return

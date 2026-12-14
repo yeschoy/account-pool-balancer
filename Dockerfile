@@ -72,6 +72,15 @@ RUN python3 -m venv /opt/altapi-signup \
 COPY tools/altapi_registrar.py /usr/local/share/altapi-signup/altapi_registrar.py
 RUN chmod -R a+rX /usr/local/share/altapi-signup
 
+# ---- Liner 注册机 worker（curl_cffi）----
+# platform.liner.com 会按 TLS 指纹拒绝普通 Python/Go HTTP 客户端：
+# 同一 Turnstile token，requests(LibreSSL) 提交 403 HUMAN_VERIFICATION_FAILED，
+# curl_cffi(impersonate=chrome) 才 200。因此注册流程必须走这个 venv。
+RUN python3 -m venv /opt/liner-signup \
+    && /opt/liner-signup/bin/pip install --no-cache-dir curl_cffi requests
+COPY tools/liner/ /usr/local/share/liner-signup/
+RUN chmod -R a+rX /usr/local/share/liner-signup
+
 # ---- Mistral 注册机 worker（含 Playwright）----
 RUN python3 -m venv /opt/mistral-signup \
     && /opt/mistral-signup/bin/pip install --no-cache-dir requests playwright
@@ -101,6 +110,8 @@ ENV MISTRAL_BROWSER_CHANNEL=chrome \
     MISTRAL_WORKER=/usr/local/share/mistral-signup/worker.py \
     MISTRAL_WORKER_PYTHON=/opt/mistral-signup/bin/python \
     MISTRAL_WORKER_ROOT=/usr/local/share/mistral-signup/signup \
+    LINER_WORKER=/usr/local/share/liner-signup/worker.py \
+    LINER_WORKER_PYTHON=/opt/liner-signup/bin/python \
     ODB_ADDR=:8790 ODB_DATA_DIR=/data
 EXPOSE 8790
 VOLUME ["/data"]

@@ -47,6 +47,7 @@ const context = {
   clearInterval(id) { timers.delete(id); },
   stopPerchRegistrationPolling() {}, stopTHPolling() {}, stopMistralPolling() {},
   startX50Polling() {}, stopX50Polling() {}, startTelnyxPolling() {}, stopTelnyxPolling() {},
+  startLinerPolling() {}, stopLinerPolling() {},
   startALTPolling() {}, stopALTPolling() {},
   startALTAutoPolling() {}, stopALTAutoPolling() {},
   startDeployPolling() {}, stopDeployPolling() {},
@@ -57,7 +58,8 @@ for (const name of ['loadOverview', 'loadAccounts', 'loadKeys', 'loadSettings', 
   'loadPerchAutosignup', 'loadPerchKeys', 'loadPerchSettings', 'loadTHOverview',
   'loadTHRegistrations', 'loadTHSettings', 'loadMistralRegistrations',
   'loadDeployRegistrations', 'loadDeploySettings',
-  'loadX50Registrations', 'loadX50Settings', 'loadTelnyxRegistrations', 'loadTelnyxSettings', 'loadPools',
+  'loadX50Registrations', 'loadX50Settings', 'loadTelnyxRegistrations', 'loadTelnyxSettings',
+  'loadLinerRegistrations', 'loadLinerSettings', 'loadPools',
   'loadALTStatus', 'loadALTRegistrations', 'loadALTSettings']) {
   context[name] = async () => { loaded.push(name); };
 }
@@ -75,7 +77,7 @@ for (const provider of vm.runInContext('POOLS', context)) {
   const before = loaded.length;
   context.go('mregister');
   // 50X 已具有通用推理管理页，跨池专属深链回到概览。
-  assert.equal(context.currentPage, provider === 'mistral' ? 'mregister' : provider === 'perch' ? 'perch' : provider === 'telnyx' ? 'telnyxreg' : 'overview');
+  assert.equal(context.currentPage, provider === 'mistral' ? 'mregister' : provider === 'perch' ? 'perch' : provider === 'telnyx' ? 'telnyxreg' : provider === 'liner' ? 'linerreg' : 'overview');
   assert.equal(context.hash, '#' + context.currentPage);
   assert.equal(sections.find(el => el.id === 'page-mregister').classList.contains('hidden'), provider !== 'mistral');
   assert.equal(loaded.slice(before).includes('loadMistralRegistrations'), provider === 'mistral', provider + ' deep-link isolation');
@@ -84,7 +86,7 @@ for (const provider of vm.runInContext('POOLS.filter(p => p !== "mistral")', con
   switchPool('mistral');
   context.go('mregister');
   switchPool(provider);
-  assert.equal(context.currentPage, provider === 'perch' ? 'perch' : provider === 'telnyx' ? 'telnyxreg' : 'overview');
+  assert.equal(context.currentPage, provider === 'perch' ? 'perch' : provider === 'telnyx' ? 'telnyxreg' : provider === 'liner' ? 'linerreg' : 'overview');
   assert.equal(registration.classList.contains('hidden'), true);
   assert.equal(mistralSeparator.classList.contains('hidden'), true);
 }
@@ -95,7 +97,7 @@ for (const provider of vm.runInContext('POOLS', context)) {
     assert.equal(anchors.find(el => el.dataset.page === page).classList.contains('hidden'), provider !== 'deploy');
     const before = loaded.length;
     context.go(page);
-    assert.equal(context.currentPage, provider === 'deploy' ? page : provider === 'perch' ? 'perch' : provider === 'telnyx' ? 'telnyxreg' : 'overview');
+    assert.equal(context.currentPage, provider === 'deploy' ? page : provider === 'perch' ? 'perch' : provider === 'telnyx' ? 'telnyxreg' : provider === 'liner' ? 'linerreg' : 'overview');
     assert.equal(loaded.slice(before).includes(loader), provider === 'deploy', provider + ' Deploy deep-link isolation');
     assert.equal(loaded.slice(before).includes('initDeployPage'), provider === 'deploy', 'Deploy deep links bind handlers');
   }
@@ -108,6 +110,17 @@ for (const provider of vm.runInContext('POOLS', context)) {
     const before = loaded.length;
     context.go(page);
     assert.equal(loaded.slice(before).includes(loader), provider === 'x50', provider + ' 50X page isolation');
+  }
+}
+
+// Liner 只有注册机：两个专属页只属于 liner。
+for (const provider of vm.runInContext('POOLS', context)) {
+  vm.runInContext(`pool = ${JSON.stringify(provider)}; renderPoolTabs();`, context);
+  for (const [page, loader] of [['linerreg', 'loadLinerRegistrations'], ['linersettings', 'loadLinerSettings']]) {
+    assert.equal(anchors.find(el => el.dataset.page === page).classList.contains('hidden'), provider !== 'liner', provider + ' Liner page visibility');
+    const before = loaded.length;
+    context.go(page);
+    assert.equal(loaded.slice(before).includes(loader), provider === 'liner', provider + ' Liner page isolation');
   }
 }
 

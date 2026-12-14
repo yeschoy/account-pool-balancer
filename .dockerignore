@@ -24,6 +24,11 @@ tools/mistral/signup/data
 tools/mistral/signup/accounts.txt
 tools/mistral/**/__pycache__
 tools/mistral/capture
+tools/liner/data
+tools/liner/__pycache__
+tools/liner/accounts.txt
+tools/liner/proxies.txt
+tools/liner/*.jsonl
 
 # 通用兜底：上面的逐目录规则只能覆盖当时那几个目录，下面按模式覆盖全部位置。
 # 构建时重新生成/重新 install 即可，不该进构建上下文（也避免 COPY . . 把缓存带进镜像层）。

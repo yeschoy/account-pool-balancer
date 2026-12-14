@@ -99,7 +99,7 @@ func TestPoolSwitchAuthAndRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/api/telnyx/candidates/bulk-register", "/api/x50/candidates/id/retry", "/api/deploy/candidates/bulk-register", "/api/perch/registrations", "/api/tokenharbor/registrations"} {
+	for _, path := range []string{"/api/telnyx/candidates/bulk-register", "/api/liner/candidates/bulk-register", "/api/x50/candidates/id/retry", "/api/deploy/candidates/bulk-register", "/api/perch/registrations", "/api/tokenharbor/registrations"} {
 		if w = deployAdmin(t, e, "POST", path, map[string]any{}); w.Code != 409 {
 			t.Fatal("registration gate missing", path, w.Code, w.Body.String())
 		}

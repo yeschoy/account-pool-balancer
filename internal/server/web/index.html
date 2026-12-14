@@ -11,6 +11,7 @@
 <script src="/assets/deploy.js" defer></script>
 <script src="/assets/x50.js" defer></script>
 <script src="/assets/telnyx.js" defer></script>
+<script src="/assets/liner.js" defer></script>
 <script src="/assets/altapi.js" defer></script>
 </head>
 <body>
@@ -58,6 +59,9 @@
       <div class="nav-sep hidden" data-pool-nav="telnyx" hidden>Telnyx</div>
       <a data-page="telnyxreg" data-pool-nav="telnyx" class="hidden" hidden>Telnyx 注册机</a>
       <a data-page="telnyxsettings" data-pool-nav="telnyx" class="hidden" hidden>Telnyx 注册设置</a>
+      <div class="nav-sep hidden" data-pool-nav="liner" hidden>Liner</div>
+      <a data-page="linerreg" data-pool-nav="liner" class="hidden" hidden>Liner 注册机</a>
+      <a data-page="linersettings" data-pool-nav="liner" class="hidden" hidden>Liner 注册设置</a>
       <div class="nav-sep hidden" data-pool-nav="altapi" hidden>ALTapi 注册</div>
       <a data-page="altreg" data-pool-nav="altapi" class="hidden" hidden>ALTapi 注册机</a>
       <a data-page="altsettings" data-pool-nav="altapi" class="hidden" hidden>ALTapi 注册设置</a>
@@ -89,6 +93,7 @@
       <button class="pool-tab" data-pool="opencode-go" role="tab">OpenCode Go</button>
       <button class="pool-tab" data-pool="x50" role="tab">50X AI</button>
       <button class="pool-tab" data-pool="telnyx" role="tab">Telnyx</button>
+      <button class="pool-tab" data-pool="liner" role="tab">Liner</button>
       <button class="pool-tab" data-pool="altapi" role="tab">ALTapi</button>
     </div>
     <section id="page-pools" class="page hidden">
@@ -746,6 +751,171 @@
           <li>邮件链接一次性且数小时内过期；窗口过期后该行只能重新注册，不能续跑。</li>
           <li>每账号的 Portal 会话与其提交注册时的出口 IP 绑定；换 IP 会让新鲜链接返回 401。</li>
           <li>turnstile 校验的是 sitekey + action 的组合，不校验 UA，所以纯 HTTP 客户端可行；这也是 action 必须配对的原因。</li>
+        </ul>
+      </section>
+    </section>
+
+    <section id="page-linerreg" class="page hidden">
+      <header class="page-head">
+        <h1>Liner 注册机</h1>
+        <div class="actions">
+          <button type="button" class="btn" id="liner-refresh">刷新</button>
+          <button type="button" class="btn" id="liner-clear-finished">清理已完成</button>
+          <button type="button" class="btn" id="liner-export">导出已完成</button>
+          <button type="button" class="btn primary" id="liner-bulk-run">批量注册</button>
+        </div>
+      </header>
+
+      <div class="panel">
+        <p class="muted small">platform.liner.com 注册链路：<code>GET /redeem</code> → Turnstile 打码（action <code>magic-link-request</code>）→ <code>POST /api/auth/magic-link/request</code> → 收 6 位登录码 → <code>POST /api/auth/magic-link/verify-code</code> → <code>GET /api/me</code> → <code>POST /api/keys</code> → 可选 promo 领取 → <code>GET /api/billing/balance</code>。</p>
+        <p class="muted small">当前只实现注册机，<strong>没有 Liner 推理号池</strong>；完成后用「导出已完成」拿到 <code>email	TAB api_key	TAB 余额</code>。 platform.liner.com 会按 TLS 指纹拒绝普通 Python/Go HTTP 客户端，所以注册流程由 <code>tools/liner/worker.py</code>（curl_cffi Chrome 指纹）执行。</p>
+        <p class="muted small"><strong>赠金入口</strong>：worker 先访问活动短链（设置页 <code>entryUrl</code>，默认 <code>https://hey.liner.com/azr7vwx</code>），跟随 302 到 <code>/redeem?code=...</code>，从落地 URL 解析 promo code，并在同一会话里用它发码与领取；不经过入口会漏掉投放参数。</p>
+        <p id="liner-captcha-warn" class="error small" style="display:none">
+          还没配置打码令牌。<a href="#" data-page="linersettings">去「Liner 注册设置」</a>填入 captcha.run 令牌，否则所有注册都会在发码前失败。
+        </p>
+      </div>
+
+      <div class="pc-registration-layout">
+        <section class="panel pc-registration-form">
+          <h2>导入账号</h2>
+          <form id="liner-form" autocomplete="off">
+            <label for="liner-accounts">iCloud 账号（每行一个）</label>
+            <textarea id="liner-accounts" rows="9" spellcheck="false" placeholder="user@icloud.com----https://icloud.mida.vip/messages/user%40icloud.com?token=XXXX"></textarea>
+            <span class="hint">格式：<code>邮箱----接码链接</code>（链接必须带 <code>token=</code>）。也接受 tab 或空格分隔的两列。请求前会取收件箱基线，只认本次之后新到达的 Liner 验证码邮件。</span>
+
+            <label for="liner-proxies">代理池（每行一个，留空直连）</label>
+            <textarea id="liner-proxies" rows="5" spellcheck="false" placeholder="http://user:pass@host:5000&#10;socks5://user:pass@host:5000"></textarea>
+            <span class="hint">按负载均衡给每个账号固定一个代理并写入该行，重试沿用同一出口。socks5:// 标称但实际只开 HTTP CONNECT 的网关会自动尝试两种协议。代理失败时该行失败并显示原因，不会偷偷退回直连。</span>
+
+            <div class="row-actions">
+              <button type="submit" class="btn primary" id="liner-submit">导入</button>
+              <button type="button" class="btn" id="liner-save-proxies">保存代理池</button>
+            </div>
+            <p id="liner-form-error" class="error" role="alert"></p>
+            <p id="liner-bulk-result" class="hint"></p>
+          </form>
+
+          <div class="mt">
+            <div class="muted small">池状态</div>
+            <div class="chips" id="liner-status"></div>
+          </div>
+        </section>
+
+        <section class="panel pc-registration-tasks">
+          <div class="head-row">
+            <h2>账号（<span id="liner-count">0</span>）</h2>
+            <span id="liner-poll-error" class="error" role="status"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr><th>邮箱</th><th>状态</th><th>进度</th><th>代理</th><th>Key / 额度</th><th>说明</th><th>操作</th></tr></thead>
+              <tbody id="liner-rows"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <section class="panel mt">
+        <div class="head-row"><h2>运行日志</h2><span class="muted small">最近 400 条</span></div>
+        <div class="table-wrap mt">
+          <table class="table" id="liner-log-table">
+            <thead><tr><th>时间</th><th>类型</th><th>账号</th><th>消息</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section id="page-linersettings" class="page hidden">
+      <header class="page-head"><h1>Liner 注册设置</h1>
+        <div class="actions"><button type="button" class="btn primary" id="liners-save">保存</button></div>
+      </header>
+      <section class="panel">
+        <h2>注册参数</h2>
+        <form id="liners-form" class="form-grid" autocomplete="off">
+          <label for="liners-concurrency">并发数（1–10，建议 ≤2）</label>
+          <input id="liners-concurrency" type="number" min="1" max="10" step="1" value="2">
+          <span class="hint">每个账号一个 worker 子进程；并发过高会让打码平台和 Liner 风控更敏感。</span>
+
+          <label for="liners-mail-timeout">等验证邮件上限（秒）</label>
+          <input id="liners-mail-timeout" type="number" min="30" max="1800" step="1" value="240">
+
+          <label for="liners-mail-poll">收件箱轮询间隔（秒）</label>
+          <input id="liners-mail-poll" type="number" min="1" max="60" step="1" value="3">
+
+          <label for="liners-request-timeout">单请求超时（秒）</label>
+          <input id="liners-request-timeout" type="number" min="10" max="300" step="1" value="45">
+
+          <label for="liners-captcha-token">打码令牌（captcha.run）</label>
+          <input id="liners-captcha-token" type="password" autocomplete="off" placeholder="captcha.run 的 API 令牌">
+          <span class="hint">只保存不回显；留空保存表示沿用已保存的。</span>
+
+          <label for="liners-site-key">Turnstile siteKey</label>
+          <input id="liners-site-key" value="0x4AAAAAAFh6RSQt-8ocmVs5" autocomplete="off">
+
+          <label for="liners-action">Turnstile action</label>
+          <input id="liners-action" value="magic-link-request" autocomplete="off">
+
+          <label for="liners-captcha-attempts">单账号最多换几次 token</label>
+          <input id="liners-captcha-attempts" type="number" min="1" max="10" step="1" value="3">
+          <span class="hint">Turnstile token 与 action 绑定，且 Liner 只接受浏览器 TLS 指纹提交的请求。</span>
+
+          <label for="liners-entry-type">entryType</label>
+          <input id="liners-entry-type" value="enter_service_domain" autocomplete="off">
+
+          <label for="liners-promotion-type">promotionType</label>
+          <input id="liners-promotion-type" value="sales_promo_code" autocomplete="off">
+
+          <label for="liners-promo-code">promoCode（发码与领取共用）</label>
+          <input id="liners-promo-code" value="LNR-PW6Y-JAZD" autocomplete="off">
+          <span class="hint">发码请求会带上该 code；建 Key 后再 POST <code>/api/billing/promo-codes/&lt;code&gt;/redeem</code>。领取失败不影响注册成功，只记录原因。</span>
+
+          <label for="liners-redeem">建 Key 后自动领取 promo</label>
+          <input id="liners-redeem" type="checkbox" checked>
+
+          <label for="liners-key-name">API Key 名称</label>
+          <input id="liners-key-name" value="liner-reg" autocomplete="off">
+
+          <label for="liners-pace-scale">步骤间停顿倍数</label>
+          <input id="liners-pace-scale" type="number" min="0" max="5" step="0.1" value="1">
+          <span class="hint">0 关闭停顿（仅测试）。每个账号串行执行发码→等信→验证→建 Key。</span>
+
+          <label for="liners-proxies">代理池（每行一个）</label>
+          <textarea id="liners-proxies" rows="8" spellcheck="false" placeholder="socks5://user:pass@host:5000"></textarea>
+          <span class="hint">留空保存表示保持不变；粘贴新列表整体替换。一个账号固定一个代理。</span>
+
+          <label for="liners-auto-bind">导入时自动绑定代理</label>
+          <input id="liners-auto-bind" type="checkbox" checked>
+
+          <label for="liners-python-bin">注册 worker 解释器</label>
+          <input id="liners-python-bin" placeholder="留空自动选择（镜像内 /opt/liner-signup）" autocomplete="off">
+
+          <label for="liners-entry-url">活动入口短链（赠金必须经此进入）</label>
+          <input id="liners-entry-url" value="https://hey.liner.com/azr7vwx" autocomplete="off">
+          <span class="hint">worker 先 GET 该链接并跟随 302，从最终 <code>/redeem?code=...</code> 解析 promo code；设置页的 promoCode 只在入口没有带 code 时兜底。</span>
+
+          <label for="liners-platform-base">平台根（留空用官方地址）</label>
+          <input id="liners-platform-base" placeholder="https://platform.liner.com" autocomplete="off">
+
+          <label for="liners-mail-base">取件服务根（留空用官方地址）</label>
+          <input id="liners-mail-base" placeholder="https://icloud.mida.vip" autocomplete="off">
+
+          <label for="liners-redeem-path">发码页面路径</label>
+          <input id="liners-redeem-path" value="/redeem" autocomplete="off">
+        </form>
+        <p id="liners-error" class="error" role="alert"></p>
+      </section>
+
+      <section class="panel mt">
+        <h2>边界说明</h2>
+        <ul class="muted small">
+          <li>当前只是注册机，没有 Liner 推理号池，也没有自动入池。导出格式：<code>email	TAB api_key	TAB 余额</code>。</li>
+          <li>platform.liner.com 的 API 需要浏览器 TLS 指纹：同一 Turnstile token 用 requests(LibreSSL) 提交会 403 <code>HUMAN_VERIFICATION_FAILED</code>，curl_cffi Chrome 指纹才 200。因此注册流程在 Python worker 里执行。</li>
+          <li>Turnstile token 与 action <code>magic-link-request</code> 绑定，siteKey 来自页面 <code>__env</code> 的 <code>VITE_TURNSTILE_SITE_KEY</code>；改版时先同步这两项。</li>
+          <li>API Key 明文只在 <code>POST /api/keys</code> 的 201 响应里出现一次；列表只显示前缀，需显式点「复制 Key」才返回完整值。</li>
+          <li>登录码和 magic link 30 分钟过期；等信超时后该行失败可重试（会重新发码，不复用旧码）。</li>
+          <li>账号记录含 API Key、refresh token、接码 URL，落盘在 <code>data/liner-signup.json</code>（0600）。</li>
+          <li>$20 promo 额度来自 2026-12-15 实测（14 天有效期），不是长期保证；以实际 <code>/api/billing/balance</code> 读数为准。赠金必须从活动入口 <code>https://hey.liner.com/azr7vwx</code>（或设置页 entryUrl）进入，worker 会先访问入口并把落地页 code 用于发码与 redeem。</li>
         </ul>
       </section>
     </section>

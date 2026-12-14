@@ -11,8 +11,8 @@ func (c *Config) PoolEnabled(provider string) bool {
 	v, ok := c.PoolSwitches[provider]
 	return !ok || v
 }
-func ManagedPools() []string         { return append(append([]string(nil), Providers...), "telnyx") }
-func KnownManagedPool(p string) bool { return KnownProvider(p) || p == "telnyx" }
+func ManagedPools() []string         { return append(append([]string(nil), Providers...), "telnyx", "liner") }
+func KnownManagedPool(p string) bool { return KnownProvider(p) || p == "telnyx" || p == "liner" }
 func (c *Config) normalizePoolSwitches() error {
 	for p := range c.PoolSwitches {
 		if !KnownManagedPool(p) {

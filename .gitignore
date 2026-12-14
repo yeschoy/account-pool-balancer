@@ -17,6 +17,13 @@ tokenharbor-signup.json
 !/tools/test_altapi_registrar.py
 # Mistral 注册机（已清理明文凭据后才入库）
 !/tools/mistral/
+# Liner 注册机（凭据/账号数据不入库）
+!/tools/liner/
+/tools/liner/data/
+/tools/liner/accounts.txt
+/tools/liner/proxies.txt
+/tools/liner/*.jsonl
+/tools/liner/__pycache__/
 /tools/mistral/capture/
 /tools/mistral/signup/data/
 /tools/mistral/signup/accounts.txt
