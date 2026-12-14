@@ -2,11 +2,11 @@ package server
 
 import (
 	"bytes"
-	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"hash"
+	"io"
+	"strconv"
 )
 
 // Incremental capture owns only digests, enums and lengths. Event text is read
@@ -27,97 +27,128 @@ type mistralLayoutCapture struct {
 	store   *mistralLayouts
 	scope   string
 	log     *mistralLayoutLog
-	choices map[int]*mistralLayoutBuilder
+	choices [4]*mistralLayoutBuilder
 }
 
 func (s *mistralLayouts) capture(scope string, log *mistralLayoutLog) *mistralLayoutCapture {
 	if s == nil || scope == "" {
 		return nil
 	}
-	return &mistralLayoutCapture{store: s, scope: scope, log: log, choices: map[int]*mistralLayoutBuilder{}}
+	return &mistralLayoutCapture{store: s, scope: scope, log: log}
 }
 
 func (c *mistralLayoutCapture) observe(body []byte, stream bool) {
 	if c == nil {
 		return
 	}
-	if bytes.Equal(bytes.TrimSpace(body), []byte("[DONE]")) {
+	trimmed := bytes.TrimSpace(body)
+	if bytes.Equal(trimmed, []byte("[DONE]")) {
 		for _, b := range c.choices {
-			c.commit(b)
-		}
-		return
-	}
-	var root struct {
-		Choices []struct {
-			Index        int             `json:"index"`
-			Message      json.RawMessage `json:"message"`
-			Delta        json.RawMessage `json:"delta"`
-			FinishReason *string         `json:"finish_reason"`
-		} `json:"choices"`
-	}
-	if json.Unmarshal(body, &root) != nil {
-		return
-	}
-	for _, choice := range root.Choices {
-		if choice.Index < 0 || choice.Index >= 4 {
-			continue // bounded unsupported choice is unknown, never guessed
-		}
-		b := c.choices[choice.Index]
-		if b == nil {
-			b = &mistralLayoutBuilder{answer: hmac.New(sha256.New, c.store.key), thought: hmac.New(sha256.New, c.store.key)}
-			c.choices[choice.Index] = b
-		}
-		raw := choice.Message
-		if stream {
-			raw = choice.Delta
-		}
-		var m map[string]json.RawMessage
-		if json.Unmarshal(raw, &m) == nil {
-			// This is exactly the existing adapter's prefix for a mixed native
-			// array plus an existing legacy reasoning_content value.
-			if text := mistralString(m["reasoning_content"]); text != "" {
-				b.add(mistralLayoutBlock{Kind: "thinking", Parts: []int{len(text)}}, []string{text}, stream)
+			if b != nil {
+				c.commit(b)
 			}
-			content := bytes.TrimSpace(m["content"])
-			if len(content) > 0 && content[0] == '[' {
-				b.native = true
-				var chunks []map[string]json.RawMessage
-				if json.Unmarshal(content, &chunks) != nil {
-					b.blocked = true
+		}
+		return
+	}
+	root := scanMistralObject(trimmed)
+	if root == nil {
+		return
+	}
+	choicesRaw := root.get("choices")
+	if len(choicesRaw) == 0 || choicesRaw[0] != '[' {
+		return
+	}
+	field := "message"
+	if stream {
+		field = "delta"
+	}
+	for i := skipSpace(choicesRaw, 1); i < len(choicesRaw) && choicesRaw[i] != ']'; {
+		end := skipValue(choicesRaw, i)
+		if end < 0 {
+			return
+		}
+		choice := scanMistralObject(choicesRaw[i:end])
+		if choice != nil {
+			idx := 0
+			if rawIdx := bytes.TrimSpace(choice.get("index")); len(rawIdx) > 0 {
+				v, err := strconv.Atoi(string(rawIdx))
+				if err != nil {
+					idx = -1
+				} else {
+					idx = v
 				}
-				for ci, chunk := range chunks {
-					switch mistralString(chunk["type"]) {
-					case "text":
-						text, err := mistralTextChunk(chunk)
-						if err != nil {
-							b.blocked = true
+			}
+			if idx >= 0 && idx < len(c.choices) {
+				b := c.choices[idx]
+				if b == nil {
+					b = &mistralLayoutBuilder{answer: c.store.getHMAC(), thought: c.store.getHMAC()}
+					c.choices[idx] = b
+				}
+				if m := scanMistralObject(choice.get(field)); m != nil {
+					// This is exactly the existing adapter's prefix for a mixed native
+					// array plus an existing legacy reasoning_content value.
+					if text := mistralString(m.get("reasoning_content")); text != "" {
+						b.addOne(mistralLayoutBlock{Kind: "thinking", Parts: []int{len(text)}}, text, stream)
+					}
+					content := bytes.TrimSpace(m.get("content"))
+					if len(content) > 0 && content[0] == '[' {
+						b.native = true
+						ci := 0
+						for j := skipSpace(content, 1); j < len(content) && content[j] != ']'; ci++ {
+							cend := skipValue(content, j)
+							if cend < 0 {
+								b.blocked = true
+								break
+							}
+							chunk := scanMistralObject(content[j:cend])
+							if chunk == nil {
+								b.blocked = true
+							} else {
+								switch mistralString(chunk.get("type")) {
+								case "text":
+									text, err := mistralTextChunkView(chunk)
+									if err != nil {
+										b.blocked = true
+									}
+									b.addOne(mistralLayoutBlock{Kind: "text", Bytes: len(text)}, text, stream && ci == 0)
+								case "thinking":
+									parts, err := mistralThinkingPartsView(chunk)
+									block := mistralLayoutBlock{Kind: "thinking", Closed: mistralLayoutEnum(chunk.get("closed"), "false", "true", "null"), Signature: mistralLayoutEnum(chunk.get("signature"), "null", `""`)}
+									if err != nil || block.Closed < 0 || block.Signature < 0 {
+										b.blocked = true
+									}
+									if len(parts) > 0 {
+										block.Parts = make([]int, len(parts))
+										for pi, text := range parts {
+											block.Parts[pi] = len(text)
+										}
+									}
+									b.add(block, parts, stream && ci == 0)
+								default:
+									b.blocked = true // response adapter owns actual error/forwarding
+								}
+							}
+							j = skipSpace(content, cend)
+							if j < len(content) && content[j] == ',' {
+								j = skipSpace(content, j+1)
+							}
 						}
-						b.add(mistralLayoutBlock{Kind: "text", Bytes: len(text)}, []string{text}, stream && ci == 0)
-					case "thinking":
-						parts, err := mistralThinkingTextParts(chunk)
-						block := mistralLayoutBlock{Kind: "thinking", Closed: mistralLayoutEnum(chunk["closed"], "false", "true", "null"), Signature: mistralLayoutEnum(chunk["signature"], "null", `""`)}
-						if err != nil || block.Closed < 0 || block.Signature < 0 {
-							b.blocked = true
+					} else if len(content) > 0 && content[0] == '"' {
+						if text := mistralString(content); text != "" {
+							b.addOne(mistralLayoutBlock{Kind: "text", Bytes: len(text)}, text, stream)
 						}
-						for _, text := range parts {
-							block.Parts = append(block.Parts, len(text))
-						}
-						b.add(block, parts, stream && ci == 0)
-					default:
-						b.blocked = true // response adapter owns actual error/forwarding
 					}
 				}
-			} else if len(content) > 0 && content[0] == '"' {
-				text := mistralString(content)
-				if text != "" {
-					b.add(mistralLayoutBlock{Kind: "text", Bytes: len(text)}, []string{text}, stream)
+				// Commit before a client can read a finish/DONE and send its next
+				// request. No full-stream buffering or delayed first-event flush.
+				if !stream || mistralString(choice.get("finish_reason")) != "" {
+					c.commit(b)
 				}
 			}
 		}
-		// Commit before a client can read a finish/DONE and send its next
-		// request. No full-stream buffering or delayed first-event flush.
-		if !stream || choice.FinishReason != nil && *choice.FinishReason != "" {
-			c.commit(b)
+		i = skipSpace(choicesRaw, end)
+		if i < len(choicesRaw) && choicesRaw[i] == ',' {
+			i = skipSpace(choicesRaw, i+1)
 		}
 	}
 }
@@ -126,23 +157,44 @@ func mistralLayoutEnum(raw []byte, values ...string) int {
 	if len(raw) == 0 {
 		return 0
 	}
+	trimmed := bytes.TrimSpace(raw)
 	for i, value := range values {
-		if bytes.Equal(bytes.TrimSpace(raw), []byte(value)) {
+		if len(trimmed) == len(value) && string(trimmed) == value {
 			return i + 1
 		}
 	}
 	return -1
 }
 
+func (b *mistralLayoutBuilder) addOne(block mistralLayoutBlock, text string, continuation bool) {
+	if b.committed {
+		return
+	}
+	if block.Kind == "text" {
+		_, _ = io.WriteString(b.answer, text)
+	} else {
+		_, _ = io.WriteString(b.thought, text)
+	}
+	b.total += int64(len(text))
+	b.appendBlock(block, continuation)
+}
+
 func (b *mistralLayoutBuilder) add(block mistralLayoutBlock, texts []string, continuation bool) {
+	if b.committed {
+		return
+	}
 	for _, text := range texts {
 		if block.Kind == "text" {
-			b.answer.Write([]byte(text))
+			_, _ = io.WriteString(b.answer, text)
 		} else {
-			b.thought.Write([]byte(text))
+			_, _ = io.WriteString(b.thought, text)
 		}
 		b.total += int64(len(text))
 	}
+	b.appendBlock(block, continuation)
+}
+
+func (b *mistralLayoutBuilder) appendBlock(block mistralLayoutBlock, continuation bool) {
 	if b.total > 512<<20 {
 		b.blocked = true
 	}
@@ -189,7 +241,16 @@ func (c *mistralLayoutCapture) commit(b *mistralLayoutBuilder) {
 		return
 	}
 	b.committed = true
-	key := c.store.tag("reply", c.scope, hex.EncodeToString(b.answer.Sum(nil)), hex.EncodeToString(b.thought.Sum(nil)))
+	var sumA, sumR [sha256.Size]byte
+	b.answer.Sum(sumA[:0])
+	b.thought.Sum(sumR[:0])
+	c.store.putHMAC(b.answer)
+	c.store.putHMAC(b.thought)
+	b.answer, b.thought = nil, nil
+	var hexA, hexR [sha256.Size * 2]byte
+	hex.Encode(hexA[:], sumA[:])
+	hex.Encode(hexR[:], sumR[:])
+	key := c.store.tag("reply", c.scope, string(hexA[:]), string(hexR[:]))
 	r := mistralLayoutRecord{Key: key, Blocks: b.blocks}
 	switch {
 	case b.blocked:

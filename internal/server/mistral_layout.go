@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,11 +23,12 @@ import (
 )
 
 const (
-	mistralLayoutEntries     = 8192
-	mistralLayoutBytes       = 16 << 20
-	mistralLayoutRecordBytes = 32 << 10
-	mistralLayoutParts       = 512
-	mistralLayoutTTL         = 24 * time.Hour
+	mistralLayoutEntries       = 8192
+	mistralLayoutBytes         = 16 << 20
+	mistralLayoutRecordBytes   = 32 << 10
+	mistralLayoutParts         = 512
+	mistralLayoutTTL           = 24 * time.Hour
+	mistralLayoutRefreshWindow = time.Hour
 )
 
 var errMistralLayout = errors.New("cannot replay saved conversation history layout")
@@ -63,8 +66,9 @@ func (l *mistralLayoutLog) header() string {
 }
 
 type mistralLayouts struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	key      []byte
+	hmacPool sync.Pool
 	entries  map[string]*list.Element
 	lru      list.List
 	bytes    int
@@ -77,17 +81,42 @@ type mistralLayouts struct {
 func newMistralLayouts(secret []byte) *mistralLayouts {
 	h := hmac.New(sha256.New, secret)
 	h.Write([]byte("account-pool-balancer/mistral-layout/v1"))
-	return &mistralLayouts{key: h.Sum(nil), entries: map[string]*list.Element{}, maxCount: mistralLayoutEntries, maxBytes: mistralLayoutBytes, now: time.Now}
+	key := h.Sum(nil)
+	s := &mistralLayouts{key: key, entries: map[string]*list.Element{}, maxCount: mistralLayoutEntries, maxBytes: mistralLayoutBytes, now: time.Now}
+	s.hmacPool.New = func() any { return hmac.New(sha256.New, key) }
+	return s
+}
+
+func (s *mistralLayouts) getHMAC() hash.Hash {
+	if s.hmacPool.New != nil {
+		h := s.hmacPool.Get().(hash.Hash)
+		h.Reset()
+		return h
+	}
+	return hmac.New(sha256.New, s.key)
+}
+
+func (s *mistralLayouts) putHMAC(h hash.Hash) {
+	if s.hmacPool.New != nil {
+		s.hmacPool.Put(h)
+	}
 }
 
 func (s *mistralLayouts) tag(parts ...string) string {
-	h := hmac.New(sha256.New, s.key)
+	h := s.getHMAC()
+	var numBuf [24]byte
+	var colon = [1]byte{':'}
 	for _, part := range parts {
-		h.Write([]byte(strconv.Itoa(len(part))))
-		h.Write([]byte{':'})
-		h.Write([]byte(part))
+		h.Write(strconv.AppendInt(numBuf[:0], int64(len(part)), 10))
+		h.Write(colon[:])
+		_, _ = io.WriteString(h, part)
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	s.putHMAC(h)
+	var out [sha256.Size * 2]byte
+	hex.Encode(out[:], sum[:])
+	return string(out[:])
 }
 
 func (s *mistralLayouts) scope(cfg *config.Config, ck config.ClientKey, ident Identity, model, path string) string {
@@ -98,11 +127,40 @@ func (s *mistralLayouts) scope(cfg *config.Config, ck config.ClientKey, ident Id
 }
 
 func (s *mistralLayouts) textKey(scope, answer, thought string) string {
-	a := hmac.New(sha256.New, s.key)
-	r := hmac.New(sha256.New, s.key)
-	a.Write([]byte(answer))
-	r.Write([]byte(thought))
-	return s.tag("reply", scope, hex.EncodeToString(a.Sum(nil)), hex.EncodeToString(r.Sum(nil)))
+	h := s.getHMAC()
+	_, _ = io.WriteString(h, answer)
+	var sumA [sha256.Size]byte
+	h.Sum(sumA[:0])
+	h.Reset()
+	_, _ = io.WriteString(h, thought)
+	var sumR [sha256.Size]byte
+	h.Sum(sumR[:0])
+	var hexA, hexR [sha256.Size * 2]byte
+	hex.Encode(hexA[:], sumA[:])
+	hex.Encode(hexR[:], sumR[:])
+	h.Reset()
+	var numBuf [24]byte
+	var colon = [1]byte{':'}
+	writeStr := func(p string) {
+		h.Write(strconv.AppendInt(numBuf[:0], int64(len(p)), 10))
+		h.Write(colon[:])
+		_, _ = io.WriteString(h, p)
+	}
+	writeBytes := func(p []byte) {
+		h.Write(strconv.AppendInt(numBuf[:0], int64(len(p)), 10))
+		h.Write(colon[:])
+		h.Write(p)
+	}
+	writeStr("reply")
+	writeStr(scope)
+	writeBytes(hexA[:])
+	writeBytes(hexR[:])
+	var outSum [sha256.Size]byte
+	h.Sum(outSum[:0])
+	s.putHMAC(h)
+	var outHex [sha256.Size * 2]byte
+	hex.Encode(outHex[:], outSum[:])
+	return string(outHex[:])
 }
 
 func cloneMistralLayout(r mistralLayoutRecord) mistralLayoutRecord {
@@ -165,13 +223,14 @@ func sameMistralLayout(a, b mistralLayoutRecord) bool {
 }
 
 func (s *mistralLayouts) get(key string) (mistralLayoutRecord, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	el := s.entries[key]
 	if el == nil {
+		s.mu.RUnlock()
 		return mistralLayoutRecord{}, false, nil
 	}
 	r := el.Value.(mistralLayoutRecord)
+	s.mu.RUnlock()
 	if r.State == "unknown" || r.State == "unavailable" {
 		return r, false, nil // no descriptor: explicitly use the old compatibility path
 	}
@@ -184,6 +243,10 @@ func (s *mistralLayouts) get(key string) (mistralLayoutRecord, bool, error) {
 // Renew only after an exact render, never on fallback. Do not overwrite a
 // concurrently recaptured (possibly now ambiguous) record.
 func (s *mistralLayouts) refresh(used mistralLayoutRecord) {
+	now := s.now()
+	if used.Expires.Sub(now) >= mistralLayoutTTL-mistralLayoutRefreshWindow {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	el := s.entries[used.Key]
@@ -191,7 +254,7 @@ func (s *mistralLayouts) refresh(used mistralLayoutRecord) {
 		return
 	}
 	r := el.Value.(mistralLayoutRecord)
-	now := s.now()
+	now = s.now()
 	if r.State != "" || !r.Expires.Equal(used.Expires) || !now.Before(r.Expires) {
 		return
 	}
@@ -205,8 +268,8 @@ func (s *mistralLayouts) dirty() bool {
 	if s == nil {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.changed
 }
 
@@ -221,14 +284,15 @@ func (s *mistralLayouts) export() []mistralLayoutRecord {
 		return nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	out := make([]mistralLayoutRecord, 0, len(s.entries))
 	for el := s.lru.Back(); el != nil; el = el.Prev() {
-		r := cloneMistralLayout(el.Value.(mistralLayoutRecord))
-		r.MAC = s.recordMAC(r)
-		out = append(out, r)
+		out = append(out, el.Value.(mistralLayoutRecord))
 	}
 	s.changed = false
+	s.mu.Unlock()
+	for i := range out {
+		out[i].MAC = s.recordMAC(out[i])
+	}
 	return out
 }
 
@@ -511,9 +575,10 @@ func mistralTextChunkView(o *mistralWireObject) (string, error) {
 }
 
 func mistralTextFieldsView(o *mistralWireObject) (string, error) {
-	var typ, text string
+	typ, okTyp := mistralUnquoteString(o.get("type"))
 	rawText := o.get("text")
-	if json.Unmarshal(o.get("type"), &typ) != nil || typ != "text" || json.Unmarshal(rawText, &text) != nil || bytes.Equal(bytes.TrimSpace(rawText), []byte("null")) {
+	text, okText := mistralUnquoteString(rawText)
+	if !okTyp || typ != "text" || !okText {
 		return "", errMistralContent
 	}
 	return text, nil
@@ -588,6 +653,15 @@ func mistralReplayBlocks(blocks []mistralLayoutBlock) []mistralLayoutBlock {
 	return out
 }
 
+func mistralBlocksNeedCollapse(blocks []mistralLayoutBlock) bool {
+	for i := 1; i < len(blocks); i++ {
+		if blocks[i].Kind == "thinking" && blocks[i-1].Kind == "thinking" {
+			return true
+		}
+	}
+	return false
+}
+
 func (r mistralLayoutRecord) render(answer, thought string) ([]byte, error) {
 	take := func(text *string, n int) (string, error) {
 		if n < 0 || n > len(*text) || !utf8.ValidString((*text)[:n]) {
@@ -597,7 +671,10 @@ func (r mistralLayoutRecord) render(answer, thought string) ([]byte, error) {
 		*text = (*text)[n:]
 		return part, nil
 	}
-	blocks := mistralReplayBlocks(r.Blocks)
+	blocks := r.Blocks
+	if mistralBlocksNeedCollapse(blocks) {
+		blocks = mistralReplayBlocks(blocks)
+	}
 	// Assemble the content array directly. Every chunk below is already compact
 	// JSON built here, so encoding through []json.RawMessage would only
 	// re-validate and re-compact the text a second time.
@@ -613,9 +690,8 @@ func (r mistralLayoutRecord) render(answer, thought string) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			s, _ := json.Marshal(text)
 			out.WriteString(`{"type":"text","text":`)
-			out.Write(s)
+			appendJSONString(&out, text)
 			out.WriteByte('}')
 			continue
 		}
@@ -628,9 +704,8 @@ func (r mistralLayoutRecord) render(answer, thought string) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			s, _ := json.Marshal(text)
 			out.WriteString(`{"type":"text","text":`)
-			out.Write(s)
+			appendJSONString(&out, text)
 			out.WriteByte('}')
 		}
 		out.WriteByte(']')

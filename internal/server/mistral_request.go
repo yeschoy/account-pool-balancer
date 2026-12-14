@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"account-pool-balancer/internal/config"
 )
@@ -29,8 +30,215 @@ type mistralWireField struct {
 type mistralWireObject struct {
 	body      []byte
 	fields    []mistralWireField
+	inline    [6]mistralWireField
 	additions [][]byte
 	end       int
+}
+
+func mistralInternKey(b []byte) string {
+	switch string(b) {
+	case "role":
+		return "role"
+	case "content":
+		return "content"
+	case "type":
+		return "type"
+	case "text":
+		return "text"
+	case "thinking":
+		return "thinking"
+	case "reasoning_content":
+		return "reasoning_content"
+	case "reasoning":
+		return "reasoning"
+	case "closed":
+		return "closed"
+	case "signature":
+		return "signature"
+	case "messages":
+		return "messages"
+	case "model":
+		return "model"
+	case "stream":
+		return "stream"
+	case "tools":
+		return "tools"
+	case "tool_calls":
+		return "tool_calls"
+	case "tool_call_id":
+		return "tool_call_id"
+	case "choices":
+		return "choices"
+	case "delta":
+		return "delta"
+	case "message":
+		return "message"
+	case "index":
+		return "index"
+	case "finish_reason":
+		return "finish_reason"
+	case "usage":
+		return "usage"
+	case "prompt_cache_key":
+		return "prompt_cache_key"
+	case "metadata":
+		return "metadata"
+	case "input":
+		return "input"
+	case "response":
+		return "response"
+	case "store":
+		return "store"
+	case "reasoning_effort":
+		return "reasoning_effort"
+	case "annotations":
+		return "annotations"
+	case "cache_control":
+		return "cache_control"
+	case "image_url":
+		return "image_url"
+	case "url":
+		return "url"
+	case "MimeType":
+		return "MimeType"
+	case "id":
+		return "id"
+	case "name":
+		return "name"
+	case "arguments":
+		return "arguments"
+	case "function":
+		return "function"
+	case "cached_tokens":
+		return "cached_tokens"
+	case "prompt_tokens_details":
+		return "prompt_tokens_details"
+	case "input_tokens_details":
+		return "input_tokens_details"
+	}
+	return string(b)
+}
+
+func mistralUnquoteKey(raw []byte) string {
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		inner := raw[1 : len(raw)-1]
+		if bytes.IndexByte(inner, '\\') < 0 {
+			return mistralInternKey(inner)
+		}
+	}
+	var key string
+	_ = json.Unmarshal(raw, &key)
+	return key
+}
+
+func mistralUnquoteString(raw []byte) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return "", false
+	}
+	inner := raw[1 : len(raw)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		for i := 0; i < len(inner); i++ {
+			if inner[i] < 0x20 || inner[i] == '"' {
+				var s string
+				err := json.Unmarshal(raw, &s)
+				return s, err == nil
+			}
+		}
+		return string(inner), true
+	}
+	var s string
+	err := json.Unmarshal(raw, &s)
+	return s, err == nil
+}
+
+// mistralJSONStringCanonical reports whether a validated JSON string literal
+// is already byte-identical to encoding/json.Marshal of its decoded value.
+func mistralJSONStringCanonical(raw []byte) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	inner := raw[1 : len(raw)-1]
+	hasHigh := false
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c < 0x20 || c == '\\' || c == '"' || c == '<' || c == '>' || c == '&' {
+			return false
+		}
+		if c >= utf8.RuneSelf {
+			hasHigh = true
+			if c == 0xe2 && i+2 < len(inner) && inner[i+1] == 0x80 && (inner[i+2] == 0xa8 || inner[i+2] == 0xa9) {
+				return false
+			}
+		}
+	}
+	return !hasHigh || utf8.Valid(inner)
+}
+
+const jsonHexDigits = "0123456789abcdef"
+
+// appendJSONString writes s encoded identically to encoding/json.Marshal
+// (escapeHTML=true) directly into out, avoiding intermediate slice allocations.
+func appendJSONString(out *bytes.Buffer, s string) {
+	out.WriteByte('"')
+	start := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if b >= 0x20 && b != '\\' && b != '"' && b != '<' && b != '>' && b != '&' {
+				i++
+				continue
+			}
+			if start < i {
+				out.WriteString(s[start:i])
+			}
+			switch b {
+			case '\\', '"':
+				out.WriteByte('\\')
+				out.WriteByte(b)
+			case '\b':
+				out.WriteString(`\b`)
+			case '\f':
+				out.WriteString(`\f`)
+			case '\n':
+				out.WriteString(`\n`)
+			case '\r':
+				out.WriteString(`\r`)
+			case '\t':
+				out.WriteString(`\t`)
+			default:
+				out.WriteString(`\u00`)
+				out.WriteByte(jsonHexDigits[b>>4])
+				out.WriteByte(jsonHexDigits[b&0xf])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				out.WriteString(s[start:i])
+			}
+			out.WriteString(`\ufffd`)
+			i += size
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				out.WriteString(s[start:i])
+			}
+			out.WriteString(`\u202`)
+			out.WriteByte(jsonHexDigits[c&0xf])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		out.WriteString(s[start:])
+	}
+	out.WriteByte('"')
 }
 
 func scanMistralObject(body []byte) *mistralWireObject {
@@ -39,18 +247,31 @@ func scanMistralObject(body []byte) *mistralWireObject {
 		return nil
 	}
 	o := &mistralWireObject{body: body}
+	o.fields = o.inline[:0]
 	i := skipSpace(body, open+1)
-	for body[i] != '}' {
+	for i < len(body) && body[i] != '}' {
 		ke := skipString(body, i)
-		var key string
-		_ = json.Unmarshal(body[i:ke], &key)
-		vs := skipSpace(body, skipSpace(body, ke)+1)
+		if ke < 0 {
+			return nil
+		}
+		key := mistralUnquoteKey(body[i:ke])
+		colon := skipSpace(body, ke)
+		if colon >= len(body) || body[colon] != ':' {
+			return nil
+		}
+		vs := skipSpace(body, colon+1)
 		ve := skipValue(body, vs)
+		if ve < 0 {
+			return nil
+		}
 		o.fields = append(o.fields, mistralWireField{key: key, start: i, vs: vs, end: ve, value: body[vs:ve]})
 		i = skipSpace(body, ve)
-		if body[i] == ',' {
+		if i < len(body) && body[i] == ',' {
 			i = skipSpace(body, i+1)
 		}
+	}
+	if i >= len(body) || body[i] != '}' {
+		return nil
 	}
 	o.end = i
 	return o
@@ -224,26 +445,37 @@ func mistralRequestCacheKey(cfg *config.Config, h http.Header, ident Identity) (
 // identity selection, but before account/RPM acquisition. Three exact models
 // share reasoning controls; unrelated DeepSeek parameters stay Chat-only.
 func prepareMistralRequest(body []byte, path, cacheKey string) ([]byte, string, error) {
+	out, generated, _, err := prepareMistralRequestWithLayout(body, path, cacheKey, nil, "", nil, config.MistralChatMetadata{Mode: config.MistralChatMetadataOff})
+	return out, generated, err
+}
+
+// prepareMistralRequestWithLayout fuses preparation, saved layout restoration,
+// and all-keys plan metadata injection into one pass over messages and one
+// root splice, avoiding redundant full-body copies and double thought encoding.
+func prepareMistralRequestWithLayout(body []byte, path, cacheKey string, layouts *mistralLayouts, layoutScope string, layoutLog *mistralLayoutLog, planKey config.MistralChatMetadata) ([]byte, string, bool, error) {
 	if path != "/v1/chat/completions" && path != "/v1/responses" {
-		return body, "", nil
+		return body, "", false, nil
 	}
 	o := scanMistralObject(body)
+	if o == nil {
+		return body, "", false, nil
+	}
 	model := mistralString(o.get("model"))
 	reasoningModel := mistralReasoningModel(model)
 	if path == "/v1/chat/completions" && reasoningModel {
 		if err := adaptMistralChatStore(o); err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
 	}
 	deepSeek := path == "/v1/chat/completions" && model == "deepseek-v4-1-flash-1017"
 	if deepSeek {
 		if err := adaptMistralDeepSeekParameters(o); err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
 	}
 	if reasoningModel {
 		if err := adaptMistralReasoningParameters(o, path == "/v1/responses", model == "deepseek-v4-1-flash-1017"); err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
 	}
 	for i := range o.fields {
@@ -254,13 +486,17 @@ func prepareMistralRequest(body []byte, path, cacheKey string) ([]byte, string, 
 		}
 	}
 	if path == "/v1/chat/completions" {
+		restoreScope := ""
+		if layouts != nil && layoutScope != "" && layoutLog != nil && countMistralField(o, "messages") == 1 {
+			restoreScope = layoutScope
+		}
 		for i := range o.fields {
 			if o.fields[i].key != "messages" {
 				continue
 			}
-			messages, changed, err := mistralChatMessages(o.fields[i].value, deepSeek, reasoningModel)
+			messages, changed, err := mistralChatMessagesWithLayout(o.fields[i].value, deepSeek, reasoningModel, layouts, restoreScope, layoutLog)
 			if err != nil {
-				return nil, "", err
+				return nil, "", false, err
 			}
 			if changed {
 				o.fields[i].value, o.fields[i].changed = messages, true
@@ -273,7 +509,12 @@ func prepareMistralRequest(body []byte, path, cacheKey string) ([]byte, string, 
 		key, _ := json.Marshal(generated)
 		o.set("prompt_cache_key", key)
 	}
-	return o.render(), generated, nil
+	planKeyInjected := false
+	if planKey.Mode == config.MistralChatMetadataAllKeys && mistralPlanKeyPath(path) && o.get("metadata") == nil {
+		o.set("metadata", mistralPlanKeyTemplate(planKey))
+		planKeyInjected = true
+	}
+	return o.render(), generated, planKeyInjected, nil
 }
 
 // planKeyTemplate is the validated Chat metadata template the pool may inject,
@@ -339,12 +580,20 @@ func (s *Server) mistralKeyIsVibe(ctx context.Context, acct config.Account) bool
 	if snap := s.quota.View(acct.ID); snap != nil && snap.Mistral != nil && snap.Mistral.KeyType != "" {
 		return snap.Mistral.KeyType == "CHAT"
 	}
-	if !s.mistralTypeRead.begin(acct.ID) {
-		return false // a read is already in flight; this request keeps its bytes
-	}
-	defer s.mistralTypeRead.done(acct.ID)
 	rctx, cancel := context.WithTimeout(ctx, mistralKeyTypeReadTimeout)
 	defer cancel()
+	leader, done := s.mistralTypeRead.enter(acct.ID)
+	if !leader {
+		// Wait for the in-flight single-flight read instead of guessing "not Vibe".
+		select {
+		case <-done:
+		case <-rctx.Done():
+			return false
+		}
+		snap := s.quota.View(acct.ID)
+		return snap != nil && snap.Mistral != nil && snap.Mistral.KeyType == "CHAT"
+	}
+	defer s.mistralTypeRead.leave(acct.ID)
 	if err := s.quota.RefreshNow(rctx, acct); err != nil {
 		return false
 	}
@@ -387,29 +636,35 @@ func (s *Server) mistralKeyType(id string) string {
 // it: the pool retries the read on the next request instead.
 const mistralKeyTypeReadTimeout = 20 * time.Second
 
-// flightSet serializes one on-demand key-type read per account.
+// flightSet serializes one on-demand key-type read per account and lets
+// concurrent callers share its result.
 type flightSet struct {
 	mu sync.Mutex
-	on map[string]bool
+	on map[string]chan struct{}
 }
 
-func (f *flightSet) begin(id string) bool {
+func (f *flightSet) enter(id string) (leader bool, done <-chan struct{}) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.on == nil {
-		f.on = map[string]bool{}
+		f.on = map[string]chan struct{}{}
 	}
-	if f.on[id] {
-		return false
+	if ch, ok := f.on[id]; ok {
+		return false, ch
 	}
-	f.on[id] = true
-	return true
+	ch := make(chan struct{})
+	f.on[id] = ch
+	return true, ch
 }
 
-func (f *flightSet) done(id string) {
+func (f *flightSet) leave(id string) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	ch := f.on[id]
 	delete(f.on, id)
+	f.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
 }
 
 // mistralPlanKeyPath lists the generation endpoints where the measured
@@ -458,8 +713,10 @@ func mistralPlanKeyTemplate(t config.MistralChatMetadata) []byte {
 }
 
 func mistralString(raw []byte) string {
-	var s string
-	_ = json.Unmarshal(raw, &s)
+	s, ok := mistralUnquoteString(raw)
+	if !ok {
+		return ""
+	}
 	return s
 }
 
@@ -676,6 +933,10 @@ func mistralSeed(raw []byte) (*big.Int, bool) {
 }
 
 func mistralChatMessages(raw []byte, deepSeek, reasoningAlias bool) ([]byte, bool, error) {
+	return mistralChatMessagesWithLayout(raw, deepSeek, reasoningAlias, nil, "", nil)
+}
+
+func mistralChatMessagesWithLayout(raw []byte, deepSeek, reasoningAlias bool, layouts *mistralLayouts, layoutScope string, layoutLog *mistralLayoutLog) ([]byte, bool, error) {
 	if len(raw) == 0 || raw[0] != '[' {
 		return raw, false, nil // native validation owns unrelated malformed messages
 	}
@@ -686,6 +947,10 @@ func mistralChatMessages(raw []byte, deepSeek, reasoningAlias bool) ([]byte, boo
 		message := scanMistralObject(raw[i:end])
 		if message != nil {
 			role := mistralString(message.get("role"))
+			var origContent []byte
+			if layoutScope != "" && role == "assistant" {
+				origContent = message.get("content")
+			}
 			if deepSeek || reasoningAlias || message.get("reasoning_content") != nil {
 				if err := message.unique("role"); err != nil {
 					return nil, false, err
@@ -755,7 +1020,77 @@ func mistralChatMessages(raw []byte, deepSeek, reasoningAlias bool) ([]byte, boo
 					}
 					message.set("reasoning", nil)
 				}
-				if reasoning != nil {
+				applyLayout := func(answer, thought string) (bool, error) {
+					r, found, lerr := layouts.get(layouts.textKey(layoutScope, answer, thought))
+					var rendered []byte
+					if found && lerr == nil {
+						rendered, lerr = r.render(answer, thought)
+					}
+					switch {
+					case errors.Is(lerr, errMistralLayout):
+						layoutLog.Fallback++
+						return false, nil
+					case lerr != nil:
+						return false, lerr
+					case !found:
+						layoutLog.Unknown++
+						if r.State == "unavailable" {
+							layoutLog.Unrecovered++
+						}
+						if thought != "" || r.State == "unavailable" {
+							layoutLog.Fallback++
+						}
+						return false, nil
+					default:
+						layouts.refresh(r)
+						message.set("content", rendered)
+						message.set("reasoning_content", nil)
+						layoutLog.Restored++
+						return true, nil
+					}
+				}
+				restored, layoutChecked, hasNative := false, false, false
+				if layoutScope != "" {
+					if err := message.unique("content"); err != nil {
+						return nil, false, err
+					}
+					hasNative = mistralHasNativeThinking(origContent)
+					if hasNative {
+						layoutLog.Native++
+						layoutChecked = true
+					} else {
+						if reasoning != nil {
+							if err := message.unique("content", "reasoning_content"); err != nil {
+								return nil, false, err
+							}
+						}
+						curContent := message.get("content")
+						isScalarOrEmpty := len(curContent) == 0 || curContent[0] == '"' || bytes.Equal(curContent, []byte("null"))
+						if isScalarOrEmpty {
+							var thought string
+							if reasoning != nil {
+								var ok bool
+								if thought, ok = mistralUnquoteString(reasoning); !ok {
+									return nil, false, errors.New("Mistral assistant reasoning_content must be a string or null")
+								}
+							}
+							var answer string
+							if len(curContent) > 0 && curContent[0] == '"' {
+								var ok bool
+								if answer, ok = mistralUnquoteString(curContent); !ok {
+									return nil, false, errors.New("Mistral assistant content must be text, chunks or null to preserve reasoning")
+								}
+							}
+							var lerr error
+							restored, lerr = applyLayout(answer, thought)
+							if lerr != nil {
+								return nil, false, lerr
+							}
+							layoutChecked = true
+						}
+					}
+				}
+				if !restored && reasoning != nil {
 					if err := message.unique("content", "reasoning_content"); err != nil {
 						return nil, false, err
 					}
@@ -764,6 +1099,15 @@ func mistralChatMessages(raw []byte, deepSeek, reasoningAlias bool) ([]byte, boo
 					// must not be prepended twice.
 					if err := mistralAssistantReasoning(message, reasoning, true); err != nil {
 						return nil, false, err
+					}
+				}
+				if !layoutChecked && layoutScope != "" && !hasNative {
+					if answer, thought, ok := mistralLayoutPlain(message.get("content")); ok {
+						if _, lerr := applyLayout(answer, thought); lerr != nil {
+							return nil, false, lerr
+						}
+					} else {
+						layoutLog.Unknown++
 					}
 				}
 			}
@@ -944,19 +1288,37 @@ func mistralLegacyThoughtFields(message *mistralWireObject) ([]byte, error) {
 
 func mistralAssistantReasoning(message *mistralWireObject, reasoning []byte, preserveNative bool) error {
 	var text string
-	if json.Unmarshal(reasoning, &text) != nil {
-		return errors.New("Mistral assistant reasoning_content must be a string or null")
+	reasoningCanonical := mistralJSONStringCanonical(reasoning)
+	if reasoningCanonical {
+		if len(reasoning) > 2 {
+			text = "nonempty"
+		}
+	} else {
+		var ok bool
+		if text, ok = mistralUnquoteString(reasoning); !ok {
+			return errors.New("Mistral assistant reasoning_content must be a string or null")
+		}
 	}
 	if text != "" {
-		var answer []byte
+		var answerRaw []byte
+		var answerText string
+		hasAnswer := false
 		var existing []json.RawMessage
 		content := message.get("content")
 		isArray := len(content) != 0 && content[0] == '['
 		switch {
 		case len(content) == 0 || bytes.Equal(content, []byte("null")):
 		case content[0] == '"':
-			answer, _ = json.Marshal(mistralString(content))
+			hasAnswer = true
+			if mistralJSONStringCanonical(content) {
+				answerRaw = content
+			} else {
+				answerText = mistralString(content)
+			}
 		case isArray:
+			if reasoningCanonical {
+				text = string(reasoning[1 : len(reasoning)-1])
+			}
 			_ = json.Unmarshal(content, &existing)
 			if preserveNative && mistralNativeThoughtMatches(existing, text) {
 				message.set("reasoning_content", nil)
@@ -970,26 +1332,36 @@ func mistralAssistantReasoning(message *mistralWireObject, reasoning []byte, pre
 		// scalar case into one array instead of allocating the two chunks first.
 		const thinkingStart, thinkingEnd = `{"thinking":[{"text":`, `,"type":"text"}],"type":"thinking"}`
 		const answerStart, answerEnd = `,{"text":`, `,"type":"text"}`
-		quoted, _ := json.Marshal(text)
-		size := 2 + len(thinkingStart) + len(quoted) + len(thinkingEnd)
-		if answer != nil {
-			size += len(answerStart) + len(answer) + len(answerEnd)
+		size := 2 + len(thinkingStart) + len(reasoning) + 16 + len(thinkingEnd)
+		if hasAnswer {
+			size += len(answerStart) + len(content) + 16 + len(answerEnd)
 		}
-		joined := make([]byte, 0, size)
-		joined = append(joined, '[')
-		joined = append(joined, thinkingStart...)
-		joined = append(joined, quoted...)
-		joined = append(joined, thinkingEnd...)
+		var buf bytes.Buffer
+		buf.Grow(size)
+		buf.WriteByte('[')
+		buf.WriteString(thinkingStart)
+		if reasoningCanonical {
+			buf.Write(reasoning)
+		} else {
+			appendJSONString(&buf, text)
+		}
+		buf.WriteString(thinkingEnd)
+		var joined []byte
 		if isArray {
 			// The established array encoder compacts the existing chunks too.
-			joined, _ = json.Marshal(append([]json.RawMessage{joined[1:]}, existing...))
+			joined, _ = json.Marshal(append([]json.RawMessage{buf.Bytes()[1:]}, existing...))
 		} else {
-			if answer != nil {
-				joined = append(joined, answerStart...)
-				joined = append(joined, answer...)
-				joined = append(joined, answerEnd...)
+			if hasAnswer {
+				buf.WriteString(answerStart)
+				if answerRaw != nil {
+					buf.Write(answerRaw)
+				} else {
+					appendJSONString(&buf, answerText)
+				}
+				buf.WriteString(answerEnd)
 			}
-			joined = append(joined, ']')
+			buf.WriteByte(']')
+			joined = buf.Bytes()
 		}
 		message.set("content", joined)
 	}

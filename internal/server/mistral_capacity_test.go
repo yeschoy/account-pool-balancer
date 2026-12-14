@@ -358,3 +358,148 @@ func TestMistralSamplingAndLazyIdentityPreserveSemantics(t *testing.T) {
 		}
 	}
 }
+
+func TestMistralVIPTransportAndBufferIsolation(t *testing.T) {
+	e := newMistralEnv(t)
+	_, err := e.s.cfg.Update(-1, func(c *config.Config) error {
+		mr, vr := c.Routing, c.Routing
+		mr.DirectMaxConns, mr.ProxyMaxConns = 6, 3
+		vr.DirectMaxConns, vr.ProxyMaxConns = 6, 3
+		c.Mistral.Routing = &mr
+		c.MistralVIP.Routing = &vr
+		mp, vp := c.Mistral.EffectivePerformance(), c.MistralVIP.EffectivePerformance()
+		mp.MaxBufferedMB = 1
+		vp.MaxBufferedMB = 4
+		c.Mistral.Performance = &mp
+		c.MistralVIP.Performance = &vp
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := e.s.cfg.Get()
+	mTr := e.s.mistralHTTPClientFor(cfg, config.ProviderMistral, "").Transport.(*http.Transport)
+	vTr := e.s.mistralHTTPClientFor(cfg.ForProvider(config.ProviderMistralVIP), config.ProviderMistralVIP, "").Transport.(*http.Transport)
+	defer mTr.CloseIdleConnections()
+	defer vTr.CloseIdleConnections()
+	if mTr == vTr {
+		t.Fatal("Mistral and VIP shared the same http.Transport")
+	}
+	if mTr.ReadBufferSize != 64<<10 || mTr.WriteBufferSize != 64<<10 || vTr.WriteBufferSize != 64<<10 {
+		t.Fatalf("unexpected transport buffer sizes: read=%d write=%d", mTr.ReadBufferSize, mTr.WriteBufferSize)
+	}
+	// Changing only Mistral maxConns must not prune VIP's transport.
+	_, err = e.s.cfg.Update(-1, func(c *config.Config) error { c.Mistral.Routing.DirectMaxConns = 11; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg = e.s.cfg.Get()
+	mTr2 := e.s.mistralHTTPClientFor(cfg, config.ProviderMistral, "").Transport.(*http.Transport)
+	vTr2 := e.s.mistralHTTPClientFor(cfg.ForProvider(config.ProviderMistralVIP), config.ProviderMistralVIP, "").Transport.(*http.Transport)
+	defer mTr2.CloseIdleConnections()
+	if mTr2 == mTr || vTr2 != vTr {
+		t.Fatal("pruning Mistral transports unexpectedly evicted VIP transport")
+	}
+	// VIP buffer limit must not be clamped by ordinary Mistral's 1MiB cap,
+	// and exhausting ordinary Mistral's counter must not block VIP.
+	if got := e.s.mistralBufferLimitFor(cfg.ForProvider(config.ProviderMistralVIP), config.ProviderMistralVIP); got < 4<<20 {
+		t.Fatalf("VIP buffer limit clamped to ordinary pool: %d", got)
+	}
+	e.s.mistralBuffered.Store(1 << 20)
+	defer e.s.mistralBuffered.Store(0)
+	_, rel, err := e.s.readMistralResponseFor(strings.NewReader(strings.Repeat("v", 2<<20)), cfg.ForProvider(config.ProviderMistralVIP), config.ProviderMistralVIP)
+	if err != nil {
+		t.Fatalf("VIP response blocked by ordinary Mistral buffer usage: %v", err)
+	}
+	if e.s.mistralVIPBuffered.Load() == 0 {
+		t.Fatal("VIP buffer counter did not charge VIP response")
+	}
+	rel()
+	if e.s.mistralVIPBuffered.Load() != 0 {
+		t.Fatalf("VIP buffer counter leaked: %d", e.s.mistralVIPBuffered.Load())
+	}
+}
+
+func TestMistralAsyncDetailReleasesBufferAndWritesWire(t *testing.T) {
+	e := newMistralEnv(t)
+	useAsyncDetails(t, e.s)
+	_, err := e.s.cfg.Update(-1, func(c *config.Config) error {
+		on := true
+		c.Mistral.DetailLog = &on
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _ := e.post(t, "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"secret-check"}]}`, map[string]string{"Session-Id": "private-async-session-123456"})
+	if status != 200 {
+		t.Fatalf("status=%d", status)
+	}
+	e.s.waitDetails()
+	if e.s.mistralBuffered.Load() != 0 {
+		t.Fatalf("async detail leaked mistralBuffered: %d", e.s.mistralBuffered.Load())
+	}
+	logs, _ := e.s.logs.Query("details", map[string]string{"provider": config.ProviderMistral}, time.Time{}, time.Time{}, 10, 0)
+	if len(logs.Items) != 1 {
+		t.Fatalf("expected 1 async detail log, got %d", len(logs.Items))
+	}
+	raw, _ := json.Marshal(logs.Items[0])
+	if strings.Contains(string(raw), "private-async-session-123456") {
+		t.Fatal("async detail leaked private session id")
+	}
+	if !strings.Contains(string(raw), `"upstreamAttempts"`) {
+		t.Fatal("async detail missing materialized upstreamAttempts")
+	}
+}
+
+func TestAppendJSONStringMatchesStdlib(t *testing.T) {
+	cases := []string{
+		"",
+		"plain ascii 123",
+		"quote\"and\\slash\nline\rret\ttab",
+		"<script>&html</script>",
+		"ctrl:\x00\x01\x08\x0c\x1f",
+		"中文 🚀 emoji",
+		"separators:\u2028and\u2029end",
+		"bad-utf8:\xff\xfe",
+	}
+	for _, s := range cases {
+		want, _ := json.Marshal(s)
+		var buf bytes.Buffer
+		appendJSONString(&buf, s)
+		if !bytes.Equal(buf.Bytes(), want) {
+			t.Fatalf("appendJSONString(%q) = %s, want %s", s, buf.Bytes(), want)
+		}
+	}
+}
+
+func TestFlightSetSharesCompletion(t *testing.T) {
+	var fs flightSet
+	leader1, done1 := fs.enter("acc-1")
+	if !leader1 {
+		t.Fatal("first caller should be leader")
+	}
+	leader2, done2 := fs.enter("acc-1")
+	if leader2 {
+		t.Fatal("concurrent caller should share in-flight read")
+	}
+	if done1 != done2 {
+		t.Fatal("concurrent caller did not receive the same completion channel")
+	}
+	select {
+	case <-done2:
+		t.Fatal("channel closed before leave")
+	default:
+	}
+	fs.leave("acc-1")
+	select {
+	case <-done2:
+	case <-time.After(time.Second):
+		t.Fatal("leave did not wake waiting caller")
+	}
+	leader3, _ := fs.enter("acc-1")
+	if !leader3 {
+		t.Fatal("caller after leave should become leader")
+	}
+	fs.leave("acc-1")
+}

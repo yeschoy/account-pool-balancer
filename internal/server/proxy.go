@@ -144,14 +144,15 @@ type requestLog struct {
 	// MistralPlanKey marks a request whose outbound Chat body was given the
 	// pool's plan-key metadata. It records only that the pool applies the
 	// template, never the caller's own metadata bytes.
-	MistralPlanKey     bool                  `json:"mistralPlanKey,omitempty"`
-	mistralLayoutScope string                // private, never serialized or sent upstream
-	CacheAudit         *mistralCacheAuditLog `json:"cacheAudit,omitempty"`
-	cacheAudit         *mistralAuditRequest  // private ephemeral per-request fingerprint state
-	mistralCacheKey    *string               // final decoded hint; avoids scanning full history per attempt
-	detailSelected     *bool                 // one sampling decision shared by client/upstream capture
-	upstreamDetails    []upstreamWireLog     // sanitized, attached only to detail logs
-	upstreamIdentities []string              // ephemeral response secrets; never serialized
+	MistralPlanKey     bool                     `json:"mistralPlanKey,omitempty"`
+	mistralLayoutScope string                   // private, never serialized or sent upstream
+	CacheAudit         *mistralCacheAuditLog    `json:"cacheAudit,omitempty"`
+	cacheAudit         *mistralAuditRequest     // private ephemeral per-request fingerprint state
+	mistralCacheKey    *string                  // final decoded hint; avoids scanning full history per attempt
+	detailSelected     *bool                    // one sampling decision shared by client/upstream capture
+	upstreamDetails    []upstreamWireLog        // sanitized, attached only to detail logs
+	upstreamPending    []*pendingUpstreamDetail // deferred upstream wire redaction, built off request path
+	upstreamIdentities []string                 // ephemeral response secrets; never serialized
 }
 
 type errorLog struct {
@@ -539,6 +540,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	var reqHeader http.Header
 	var reqBody []byte
 	var reqBodyIncomplete bool
+	var inputBuffer *mistralBuffer
 	var mistralPrepareStart time.Time
 	var detailIdentities []string
 	detailEnabled := cfg.Logs.Detail
@@ -601,7 +603,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		unpricedWrites := rec.Provider == config.ProviderTokenHarbor && rec.CacheCreationTokens != nil && *rec.CacheCreationTokens > 0
 		// Each pool may carry its own price table (Factory ships Google's USD
 		// rates); otherwise this is the global table.
-		poolPricing := cfg.ForProvider(rec.Provider).Pricing
+		poolPricing := cfg.Pricing
 		if c, cur, ok := poolPricing.Cost(rec.Model, rec.TS, rec.InputTokens, rec.CachedTokens, rec.OutputTokens, anthropic); ok && !unpricedWrites {
 			cost, rec.Cost, rec.Currency = c, &c, cur
 		}
@@ -646,11 +648,27 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			d.RequestBodyTruncated = reqBodyIncomplete
 			respBody, respCut := cw.body() // a copy, at most max bytes
 			in := detailInput{cfg: cfg, d: d, max: max, reqHeader: reqHeader, respHeader: cw.Header().Clone(), reqBody: reqBody,
-				respBody: respBody, respCut: respCut, identities: append([]string(nil), detailIdentities...)}
-			// Token Harbor and Mistral read the body into a pooled, budgeted
-			// buffer released when the handler returns: build those now.
-			if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) {
+				respBody: respBody, respCut: respCut, identities: append([]string(nil), detailIdentities...), upstreamPending: rec.upstreamPending}
+			if rec.Provider == config.ProviderTokenHarbor {
+				// Token Harbor reads into a pooled buffer released on handler return.
 				s.buildDetail(in)
+			} else if config.IsMistralFamily(rec.Provider) {
+				// Transfer Mistral's budgeted buffer ownership to the async detail
+				// worker so body redaction runs off the request path and the budget
+				// is always released when the worker completes (or immediately if dropped).
+				buf := inputBuffer
+				cost := int64(cap(reqBody) + cap(respBody))
+				for _, p := range in.upstreamPending {
+					cost += int64(cap(p.responseBody))
+				}
+				if s.deferDetail(cost, func() {
+					if buf != nil {
+						defer buf.release()
+					}
+					s.buildDetail(in)
+				}) {
+					inputBuffer = nil
+				}
 			} else {
 				s.deferDetail(int64(cap(reqBody)+cap(respBody)), func() { s.buildDetail(in) })
 			}
@@ -739,17 +757,20 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	var body []byte
 	var err error
 	releaseBody := func() {}
-	var inputBuffer *mistralBuffer
 	if config.IsMistralFamily(rec.Provider) {
 		at := time.Now()
-		body, inputBuffer, err = s.readMistralBody(w, r, cfg)
+		body, inputBuffer, err = s.readMistralBodyFor(w, r, cfg, rec.Provider)
 		mistralPrepareStart = time.Now()
 		rec.MistralTiming = &mistralRequestTiming{UploadUs: mistralElapsed(at, mistralPrepareStart)}
 		if err == nil {
 			size := len(body)
 			rec.MistralTiming.InputBytes = &size
 		}
-		defer inputBuffer.release()
+		defer func() {
+			if inputBuffer != nil {
+				inputBuffer.release()
+			}
+		}()
 	} else if rec.Provider == config.ProviderTokenHarbor {
 		body, releaseBody, err = s.readTHBody(w, r, int64(cfg.Routing.MaxBodyMB)<<20)
 	} else {
@@ -952,18 +973,20 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	rec.cacheRange = s.newCacheRangeRequest(cfg, rec.Provider, rec.Model, identityScope, ident, obj)
 	if config.IsMistralFamily(rec.Provider) {
 		cacheKey, cacheSource := mistralRequestCacheKey(cfg, r.Header, ident)
-		originalMistralBody := body
 		rec.mistralLayoutScope = s.mistralLayouts.scope(cfg, ck, ident, rec.Model, r.URL.Path)
 		if rec.mistralLayoutScope != "" {
 			rec.MistralLayout = &mistralLayoutLog{}
 		}
+		// Prepared here, on the payload, so the plan-key marker belongs to the
+		// body that audit/detail and every attempt see: a retry reuses the same
+		// prepared bytes. In chat-key mode the account is not chosen yet, so the
+		// attempt appends it instead (same append-only field, same bytes).
+		planKey := planKeyTemplate(cfg)
 		var generatedCacheKey string
-		body, generatedCacheKey, err = prepareMistralRequest(body, r.URL.Path, cacheKey)
+		var planKeyInjected bool
+		body, generatedCacheKey, planKeyInjected, err = prepareMistralRequestWithLayout(body, r.URL.Path, cacheKey, s.mistralLayouts, rec.mistralLayoutScope, rec.MistralLayout, planKey)
 		if err == nil && rec.mistralLayoutScope != "" {
-			body, err = s.mistralLayouts.restore(originalMistralBody, body, rec.mistralLayoutScope, rec.MistralLayout)
-			if err == nil {
-				w.Header().Set("X-Conversation-Layout", rec.MistralLayout.header())
-			}
+			w.Header().Set("X-Conversation-Layout", rec.MistralLayout.header())
 		}
 		if err != nil {
 			rec.ErrorCategory = "request"
@@ -971,15 +994,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			finish(400, "failed")
 			return
 		}
-		// Prepared here, on the payload, so the plan-key marker belongs to the
-		// body that audit/detail and every attempt see: a retry reuses the same
-		// prepared bytes. In chat-key mode the account is not chosen yet, so the
-		// attempt appends it instead (same append-only field, same bytes).
-		if planKey := planKeyTemplate(cfg); planKey.Mode == config.MistralChatMetadataAllKeys && mistralPlanKeyPath(r.URL.Path) {
-			if prepared, ok := appendMistralPlanKeyMetadata(body, planKey); ok {
-				body = prepared
-				rec.MistralPlanKey = true
-			}
+		if planKeyInjected {
+			rec.MistralPlanKey = true
 		}
 		if generatedCacheKey != "" {
 			detailIdentities = append(detailIdentities, generatedCacheKey)
@@ -2054,8 +2070,8 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 			}
 		}
 		defer func() {
-			wire, secrets := wireCapture.finish(res)
-			rec.upstreamDetails = append(rec.upstreamDetails, wire)
+			pending, secrets := wireCapture.snapshot(res)
+			rec.upstreamPending = append(rec.upstreamPending, pending)
 			rec.upstreamIdentities = append(rec.upstreamIdentities, secrets...)
 		}()
 	}
@@ -2064,7 +2080,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	if acct.Provider == config.ProviderFactory {
 		client = s.factoryHTTPClient(cfg, acct.ProxyURL)
 	} else if config.IsMistralFamily(acct.Provider) {
-		client = s.mistralHTTPClient(cfg, acct.ProxyURL)
+		client = s.mistralHTTPClientFor(cfg, acct.Provider, acct.ProxyURL)
 	} else if acct.Provider == config.ProviderX50 {
 		client = s.x50HTTPClient(cfg, acct.ProxyURL)
 	} else if acct.Provider == config.ProviderDeploy {
@@ -2239,7 +2255,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	var b []byte
 	if config.IsMistralFamily(acct.Provider) {
 		var release func()
-		b, release, err = s.readMistralResponse(resp.Body, cfg)
+		b, release, err = s.readMistralResponseFor(resp.Body, cfg, acct.Provider)
 		defer release()
 		if errors.Is(err, errMistralBufferLimit) || errors.Is(err, errEventTooLarge) {
 			return mistralResourceFailure(res)
@@ -2625,7 +2641,7 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 			var err error
 			var release func()
 			if mistral {
-				ev, release, err = s.readMistralEvent(rd, cfg)
+				ev, release, err = s.readMistralEventFor(rd, cfg, lease.Account.Provider)
 			} else {
 				ev, err = readEvent(rd)
 			}
@@ -2730,14 +2746,16 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 		res.kind, res.status, res.result = outCancelled, 499, "client_cancelled"
 		return res
 	}
-	scan := func(event string, data []byte) {
+	scan := func(event string, data []byte, parsed map[string]any) {
 		audit.captureUsage(data)
-		if !hasUsage(data) && !bytes.Contains(data, []byte(`"usageMetadata"`)) && !(isResponses && (event == "response.created" || event == "response.completed")) && !bytes.Contains(data, []byte(`"response.created"`)) {
+		if parsed == nil && !hasUsage(data) && !bytes.Contains(data, []byte(`"usageMetadata"`)) && !(isResponses && (event == "response.created" || event == "response.completed")) && !bytes.Contains(data, []byte(`"response.created"`)) {
 			return
 		}
-		var m map[string]any
-		if json.Unmarshal(data, &m) != nil {
-			return
+		m := parsed
+		if m == nil {
+			if json.Unmarshal(data, &m) != nil {
+				return
+			}
 		}
 		scanUsage(m, &res.usage)
 		if isResponses {
@@ -2758,9 +2776,18 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 	if mistral {
 		defer rc.SetWriteDeadline(time.Time{})
 	}
+	var mistralWriteTimeout time.Duration
+	var mistralLastDeadline time.Time
+	if mistral {
+		mistralWriteTimeout = time.Duration(cfg.Mistral.EffectivePerformance().WriteTimeoutSec) * time.Second
+	}
 	write := func(b []byte) bool {
 		if mistral {
-			_ = rc.SetWriteDeadline(time.Now().Add(time.Duration(cfg.Mistral.EffectivePerformance().WriteTimeoutSec) * time.Second))
+			now := time.Now()
+			if mistralLastDeadline.IsZero() || mistralWriteTimeout <= 2*time.Second || now.Sub(mistralLastDeadline) >= time.Second {
+				_ = rc.SetWriteDeadline(now.Add(mistralWriteTimeout))
+				mistralLastDeadline = now
+			}
 		}
 		if _, err := w.Write(b); err != nil {
 			return false
@@ -2818,14 +2845,15 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 			res.streamMaxLagUs = lag
 		}
 	}
-	first = s.cacheRangeEvent(res, first, firstData)
+	var parsedFirstRange map[string]any
+	first, parsedFirstRange = s.cacheRangeEventParsed(res, first, firstData)
 	if !writeUpstreamEvent(firstNative, first, firstEvent, firstData, true, mistralResponses && firstDone, false) {
 		if firstDone {
 			return res
 		}
 		return clientGone()
 	}
-	scan(firstEvent, firstData)
+	scan(firstEvent, firstData, parsedFirstRange)
 	if held != nil {
 		held()
 		held = nil
@@ -2893,8 +2921,9 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 						res.streamMaxLagUs = lag
 					}
 				}
+				var parsedRange map[string]any
 				if !isErr {
-					outEvent = s.cacheRangeEvent(res, outEvent, data)
+					outEvent, parsedRange = s.cacheRangeEventParsed(res, outEvent, data)
 				}
 				if !writeUpstreamEvent(m.ev, outEvent, event, data, real, mistralResponses && done, isErr) {
 					if done {
@@ -2902,7 +2931,7 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 					}
 					return clientGone()
 				}
-				scan(event, data)
+				scan(event, data, parsedRange)
 				if isErr {
 					res.result, res.category = "failed", "upstream"
 					if mistralResponses {

@@ -153,6 +153,16 @@ func BenchmarkMistralPath(b *testing.B) {
 				}
 			}
 		})
+		b.Run(fmt.Sprintf("fused/%dk", size>>10), func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			for b.Loop() {
+				log := &mistralLayoutLog{}
+				if _, _, _, err := prepareMistralRequestWithLayout(body, "/v1/chat/completions", cacheKey, layouts, scope, log, config.MistralChatMetadata{Mode: config.MistralChatMetadataOff}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

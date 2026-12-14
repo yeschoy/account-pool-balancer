@@ -248,3 +248,35 @@ func TestBoundedWaitersAndGroupWakeIsolation(t *testing.T) {
 		t.Fatal("waiter accounting leaked")
 	}
 }
+
+func TestReleaseWakesSingleTargetedWaiter(t *testing.T) {
+	c := capacityConfig(2)
+	c.Accounts[0].MaxConc = 1
+	c.Accounts[1].MaxConc = 1
+	p := New(nil)
+	p.ConfigureBindings(c)
+
+	w := &groupWaiters{changed: make(chan struct{})}
+	tA1 := w.enqueue("a0")
+	tA2 := w.enqueue("a0")
+	tB := w.enqueue("a1")
+	tAny := w.enqueue("")
+	w.count = 4
+	p.mu.Lock()
+	p.waiters[config.MistralGroup] = w
+	p.notifyAccountReleasedLocked(config.MistralGroup, "a0")
+	p.mu.Unlock()
+
+	select {
+	case <-tA1.ch:
+	default:
+		t.Fatal("targeted waiter for a0 was not woken")
+	}
+	for name, ch := range map[string]chan struct{}{"second-a0": tA2.ch, "a1": tB.ch, "any": tAny.ch} {
+		select {
+		case <-ch:
+			t.Fatalf("release caused thundering-herd wakeup on %s", name)
+		default:
+		}
+	}
+}

@@ -156,10 +156,11 @@ type Server struct {
 	thRegMu   sync.Mutex
 	thReg     *thRegistrar
 	// Local admission/return commits are serialized; upstream checks never hold it.
-	thAdmissionMu   sync.Mutex
-	mistralBuffered atomic.Int64 // input/prepared/response/queued-event wire bytes
-	thBuffered      atomic.Int64
-	thBufferLimit   int64
+	thAdmissionMu      sync.Mutex
+	mistralBuffered    atomic.Int64 // input/prepared/response/queued-event wire bytes
+	mistralVIPBuffered atomic.Int64 // independent VIP pool wire byte budget
+	thBuffered         atomic.Int64
+	thBufferLimit      int64
 	// The registration log, kept live for the console's tail panel.
 	thLogMu sync.Mutex
 	thLogs  *thLogHub
@@ -550,6 +551,8 @@ func (s *Server) transportFor(proxyURL string, cfg config.Routing, key string) *
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: time.Second,
 		DisableCompression:    true,
+		ReadBufferSize:        64 << 10,
+		WriteBufferSize:       64 << 10,
 	}
 	if proxyURL != "" {
 		u, err := url.Parse(proxyURL)

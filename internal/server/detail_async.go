@@ -147,20 +147,28 @@ func (s *Server) noteDetailDropped() {
 // capture writer's copy, and reqBody is the handler's own read (never a pooled
 // buffer when the build is deferred).
 type detailInput struct {
-	cfg        *config.Config
-	d          *detailLog
-	max        int
-	reqHeader  http.Header
-	respHeader http.Header
-	reqBody    []byte
-	respBody   []byte
-	respCut    bool
-	identities []string
+	cfg             *config.Config
+	d               *detailLog
+	max             int
+	reqHeader       http.Header
+	respHeader      http.Header
+	reqBody         []byte
+	respBody        []byte
+	respCut         bool
+	identities      []string
+	upstreamPending []*pendingUpstreamDetail
 }
 
 // buildDetail redacts and appends one completion detail record.
 func (s *Server) buildDetail(in detailInput) {
 	cfg, d, provider := in.cfg, in.d, in.d.Provider
+	if len(in.upstreamPending) > 0 {
+		attempts := make([]upstreamWireLog, len(in.upstreamPending))
+		for i, p := range in.upstreamPending {
+			attempts[i] = p.materialize()
+		}
+		d.UpstreamAttempts = attempts
+	}
 	d.RequestHeaders = maskHeaders(cfg, in.reqHeader)
 	d.ResponseHeaders = maskHeaders(cfg, in.respHeader)
 	redactSession := func() {

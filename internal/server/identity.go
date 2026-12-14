@@ -88,15 +88,17 @@ func validValue(v string) (string, bool) {
 // headerValue reads a header by its exact (non-canonical) name too:
 // Go canonicalizes "Session_id" differently from what clients send.
 func headerValue(h http.Header, name string) string {
+	if len(h) == 0 {
+		return ""
+	}
 	if v := h.Get(name); v != "" {
 		return v
 	}
 	if v, ok := h[name]; ok && len(v) > 0 {
 		return v[0]
 	}
-	lower := strings.ToLower(name)
 	for k, v := range h {
-		if strings.ToLower(k) == lower && len(v) > 0 {
+		if len(k) == len(name) && strings.EqualFold(k, name) && len(v) > 0 {
 			return v[0]
 		}
 	}

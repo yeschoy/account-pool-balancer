@@ -31,7 +31,11 @@ type Seat struct {
 	Fallback int
 	// Soon is when what pays renews: the plan windows (longest first), or
 	// the billing period's end for subscription credits, which don't carry over.
-	Soon []time.Time
+	// Callers on hot paths may populate SoonInline/SoonCount via AddSoon to
+	// avoid a heap slice allocation per candidate.
+	Soon       []time.Time
+	SoonInline [3]time.Time
+	SoonCount  int
 	// Pace is the longest window's share left (0–100) per hour until it
 	// renews (at least one hour).
 	Pace             float64
@@ -42,6 +46,34 @@ type Seat struct {
 	PendingRequests  int
 	// Tokens is what this pool sent the account lately (decayed).
 	Tokens float64
+}
+
+// AddSoon appends a renewal time without allocating a slice for up to 3 entries.
+func (s *Seat) AddSoon(t time.Time) {
+	if len(s.Soon) == 0 && s.SoonCount < len(s.SoonInline) {
+		s.SoonInline[s.SoonCount] = t
+		s.SoonCount++
+		return
+	}
+	if len(s.Soon) == 0 && s.SoonCount > 0 {
+		s.Soon = make([]time.Time, s.SoonCount, s.SoonCount+1)
+		copy(s.Soon, s.SoonInline[:s.SoonCount])
+	}
+	s.Soon = append(s.Soon, t)
+}
+
+func (s Seat) soonLen() int {
+	if len(s.Soon) > 0 {
+		return len(s.Soon)
+	}
+	return s.SoonCount
+}
+
+func (s Seat) soonAt(k int) time.Time {
+	if len(s.Soon) > 0 {
+		return s.Soon[k]
+	}
+	return s.SoonInline[k]
 }
 
 type Params struct {
@@ -75,6 +107,19 @@ func Order(strategy, pool string, seats []Seat, p Params) []int {
 	}
 	if p.SpentShare == 0 {
 		p.SpentShare = 98
+	}
+	// Fast path: most pools share a single Priority across all seats.
+	// Skip grouping map and Seat slice copy completely.
+	singlePrio := true
+	firstPrio := seats[0].Priority
+	for i := 1; i < len(seats); i++ {
+		if seats[i].Priority != firstPrio {
+			singlePrio = false
+			break
+		}
+	}
+	if singlePrio {
+		return orderGroup(strategy, pool, seats, p)
 	}
 	byPriority := map[int][]int{}
 	var prios []int
@@ -259,13 +304,14 @@ func smart(seats []Seat, p Params, spread func(a, b Seat) (bool, bool), tie func
 			return tie(idx[i], idx[j])
 		}
 		// with room, or on subscription credits: what renews soonest goes first
-		for k := 0; k < len(a.Soon) || k < len(b.Soon); k++ {
+		na, nb := a.soonLen(), b.soonLen()
+		for k := 0; k < na || k < nb; k++ {
 			var x, y time.Time
-			if k < len(a.Soon) {
-				x = a.Soon[k].Truncate(time.Hour)
+			if k < na {
+				x = a.soonAt(k).Truncate(time.Hour)
 			}
-			if k < len(b.Soon) {
-				y = b.Soon[k].Truncate(time.Hour)
+			if k < nb {
+				y = b.soonAt(k).Truncate(time.Hour)
 			}
 			switch {
 			case x.Equal(y):

@@ -638,7 +638,7 @@ type Poller struct {
 
 	discovery   opencode.Discovery
 	workers     sync.WaitGroup
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	snaps       map[string]*Snapshot
 	running     map[string]chan struct{}
 	cancels     map[string]context.CancelFunc
@@ -745,9 +745,9 @@ func (p *Poller) Load(m map[string]*Snapshot) {
 }
 
 func (p *Poller) Get(id string) *Snapshot {
-	p.mu.Lock()
+	p.mu.RLock()
 	s := p.snaps[id]
-	p.mu.Unlock()
+	p.mu.RUnlock()
 	return s.clone() // immutable snapshots can be cloned outside the admission hot-path lock
 }
 
@@ -756,9 +756,10 @@ func (p *Poller) Get(id string) *Snapshot {
 // place (every change stores a new one), so it stays valid; callers must not
 // modify it.
 func (p *Poller) View(id string) *Snapshot {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.snaps[id]
+	p.mu.RLock()
+	s := p.snaps[id]
+	p.mu.RUnlock()
+	return s
 }
 
 // rescheduleLocked stores a copy of s due at the next tick (caller holds p.mu).
@@ -769,12 +770,12 @@ func (p *Poller) rescheduleLocked(id string, s *Snapshot) {
 }
 
 func (p *Poller) All() map[string]*Snapshot {
-	p.mu.Lock()
+	p.mu.RLock()
 	out := make(map[string]*Snapshot, len(p.snaps))
 	for id, s := range p.snaps {
 		out[id] = s
 	}
-	p.mu.Unlock()
+	p.mu.RUnlock()
 	// Large per-account catalogs must not block inference's quota.View while
 	// metadata/admin readers deep-copy every account.
 	for id, s := range out {

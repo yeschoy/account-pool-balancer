@@ -250,19 +250,9 @@ func rate(cached, prompt int64) *float64 {
 	return &r
 }
 
-// plan decides the value to report without recording it.
-func (c *mistralCacheRange) plan(q *cacheRangeRequest, prompt, real int64, now time.Time) (int64, *cacheRangeLog) {
+func (c *mistralCacheRange) planState(q *cacheRangeRequest, seen int, sumP, sumRe, prompt, real int64, prevRate float64) (int64, *cacheRangeLog) {
 	lg := &cacheRangeLog{RealCached: real, ReportedCached: real, SessionInferred: q.inferred}
 	st := q.settings
-	sh := c.shard(q.key)
-	sh.mu.Lock()
-	var seen int
-	var sumP, sumRe int64
-	var prevRate float64
-	if s := sh.sessions[q.key]; s.live(now.Add(-cacheRangeIdle(st)).UnixNano()) {
-		seen, sumP, sumRe, prevRate = s.seen, s.sumP, s.sumRe, s.lastRep
-	}
-	sh.mu.Unlock()
 	target := cacheRangeTargetRound(st)
 	lg.Round, lg.TargetRound = seen+1, target
 	lg.RateBefore = rate(sumRe, sumP)
@@ -299,12 +289,22 @@ func (c *mistralCacheRange) plan(q *cacheRangeRequest, prompt, real int64, now t
 	return reported, lg
 }
 
-// commit records what the client was actually sent, and the real-cache drop
-// signal for the account that served it.
-func (c *mistralCacheRange) commit(q *cacheRangeRequest, prompt, real, reported int64, now time.Time) {
-	at := now.UnixNano()
+// plan decides the value to report without recording it.
+func (c *mistralCacheRange) plan(q *cacheRangeRequest, prompt, real int64, now time.Time) (int64, *cacheRangeLog) {
 	sh := c.shard(q.key)
 	sh.mu.Lock()
+	var seen int
+	var sumP, sumRe int64
+	var prevRate float64
+	if s := sh.sessions[q.key]; s.live(now.Add(-cacheRangeIdle(q.settings)).UnixNano()) {
+		seen, sumP, sumRe, prevRate = s.seen, s.sumP, s.sumRe, s.lastRep
+	}
+	sh.mu.Unlock()
+	return c.planState(q, seen, sumP, sumRe, prompt, real, prevRate)
+}
+
+func (c *mistralCacheRange) commitLocked(sh *cacheRangeShard, q *cacheRangeRequest, prompt, real, reported int64, now time.Time) bool {
+	at := now.UnixNano()
 	s := sh.sessions[q.key]
 	if s == nil {
 		s = &cacheRangeSession{key: q.key, lastReal: -1}
@@ -325,16 +325,56 @@ func (c *mistralCacheRange) commit(q *cacheRangeRequest, prompt, real, reported 
 	s.seen++
 	dropped := false
 	if prompt > 0 {
-		now := float64(real) / float64(prompt)
+		nowRate := float64(real) / float64(prompt)
 		dropped = q.trackDrops && q.bindingHit && q.account != "" && s.lastAccount == q.account &&
-			s.lastReal >= cacheDropPrevRate && now < cacheDropNowRate && prompt >= cacheDropMinPrompt
-		s.lastReal, s.lastRep = now, float64(reported)/float64(prompt)
+			s.lastReal >= cacheDropPrevRate && nowRate < cacheDropNowRate && prompt >= cacheDropMinPrompt
+		s.lastReal, s.lastRep = nowRate, float64(reported)/float64(prompt)
 	}
 	s.lastAt, s.lastAccount, s.model = at, q.account, q.model
+	return dropped
+}
+
+// commit records what the client was actually sent, and the real-cache drop
+// signal for the account that served it.
+func (c *mistralCacheRange) commit(q *cacheRangeRequest, prompt, real, reported int64, now time.Time) {
+	sh := c.shard(q.key)
+	sh.mu.Lock()
+	dropped := c.commitLocked(sh, q, prompt, real, reported, now)
 	sh.mu.Unlock()
 	if dropped {
-		c.recordDrop(q.account, at)
+		c.recordDrop(q.account, now.UnixNano())
 	}
+}
+
+// observeAndCommitIfUnchanged collapses plan + commit into a single shard lock
+// when the decision requires no payload rewrite.
+func (c *mistralCacheRange) observeAndCommitIfUnchanged(q *cacheRangeRequest, prompt, real int64, now time.Time) (int64, bool) {
+	if q.decided {
+		if q.reported < q.real {
+			return min(q.reported, real), true
+		}
+		return max(q.reported, real), true
+	}
+	sh := c.shard(q.key)
+	sh.mu.Lock()
+	var seen int
+	var sumP, sumRe int64
+	var prevRate float64
+	if s := sh.sessions[q.key]; s.live(now.Add(-cacheRangeIdle(q.settings)).UnixNano()) {
+		seen, sumP, sumRe, prevRate = s.seen, s.sumP, s.sumRe, s.lastRep
+	}
+	reported, lg := c.planState(q, seen, sumP, sumRe, prompt, real, prevRate)
+	q.decided, q.real, q.reported, q.log = true, real, reported, lg
+	if reported != real {
+		sh.mu.Unlock()
+		return reported, false
+	}
+	dropped := c.commitLocked(sh, q, prompt, real, reported, now)
+	sh.mu.Unlock()
+	if dropped {
+		c.recordDrop(q.account, now.UnixNano())
+	}
+	return reported, true
 }
 
 // observe runs once per request on the final usage. It returns the value to
@@ -508,9 +548,21 @@ func (c *mistralCacheRange) overview(settings config.MistralCacheRange, now time
 	c.sumMu.Unlock()
 	out.RealRate, out.ReportedRate = rate(out.RealCached, out.PromptTokens), rate(out.ReportedCached, out.PromptTokens)
 	cutoff := now.Add(-window).UnixNano()
+	type recentCandidate struct {
+		key     string
+		model   string
+		account string
+		seen    int
+		sumP    int64
+		sumReal int64
+		sumRe   int64
+		lastAt  int64
+	}
+	var candidates []recentCandidate
 	for i := range c.shards {
 		sh := &c.shards[i]
 		sh.mu.Lock()
+		kept := 0
 		for el := sh.lru.Front(); el != nil; el = el.Next() {
 			s := el.Value.(*cacheRangeSession)
 			if s.lastAt < cutoff {
@@ -527,19 +579,32 @@ func (c *mistralCacheRange) overview(settings config.MistralCacheRange, now time
 					out.Above++
 				}
 			}
-			id := s.key
-			if len(id) > 12 {
-				id = id[:12]
+			if kept < 50 {
+				kept++
+				candidates = append(candidates, recentCandidate{
+					key: s.key, model: s.model, account: s.lastAccount, seen: s.seen,
+					sumP: s.sumP, sumReal: s.sumReal, sumRe: s.sumRe, lastAt: s.lastAt,
+				})
 			}
-			out.Recent = append(out.Recent, cacheRangeSessionView{ID: id, Model: s.model, Account: s.lastAccount, Requests: s.seen, Rounds: s.seen,
-				RealRate: rate(s.sumReal, s.sumP), ReportedRate: rate(s.sumRe, s.sumP), LastAt: time.Unix(0, s.lastAt).UTC().Format(time.RFC3339),
-				SubsidyTokens: s.sumRe - s.sumReal, PromptTokens: s.sumP, ReportedTokens: s.sumRe})
 		}
 		sh.mu.Unlock()
 	}
-	sort.Slice(out.Recent, func(i, j int) bool { return out.Recent[i].LastAt > out.Recent[j].LastAt })
-	if len(out.Recent) > 50 {
-		out.Recent = out.Recent[:50]
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].lastAt > candidates[j].lastAt })
+	if len(candidates) > 50 {
+		candidates = candidates[:50]
+	}
+	out.Recent = make([]cacheRangeSessionView, len(candidates))
+	for i, s := range candidates {
+		id := s.key
+		if len(id) > 12 {
+			id = id[:12]
+		}
+		out.Recent[i] = cacheRangeSessionView{
+			ID: id, Model: s.model, Account: s.account, Requests: s.seen, Rounds: s.seen,
+			RealRate: rate(s.sumReal, s.sumP), ReportedRate: rate(s.sumRe, s.sumP),
+			LastAt:        time.Unix(0, s.lastAt).UTC().Format(time.RFC3339),
+			SubsidyTokens: s.sumRe - s.sumReal, PromptTokens: s.sumP, ReportedTokens: s.sumRe,
+		}
 	}
 	for id := range c.deprioritized(window, now) {
 		out.Deprioritized = append(out.Deprioritized, id)
@@ -661,8 +726,10 @@ func (s *Server) applyCacheRange(q *cacheRangeRequest, u usage, payload []byte, 
 		real = *u.cached
 	}
 	now := time.Now()
-	first := !q.decided
-	reported := s.mistralCacheRange.observe(q, prompt, real, now)
+	reported, committed := s.mistralCacheRange.observeAndCommitIfUnchanged(q, prompt, real, now)
+	if committed && reported == real {
+		return payload
+	}
 	out, ok := payload, true
 	if reported != real {
 		if sse {
@@ -671,7 +738,7 @@ func (s *Server) applyCacheRange(q *cacheRangeRequest, u usage, payload []byte, 
 			out, ok = rewriteCachedTokens(payload, reported)
 		}
 	}
-	if first {
+	if !committed {
 		s.mistralCacheRange.confirm(q, prompt, ok, now)
 	}
 	if !ok {
@@ -683,19 +750,24 @@ func (s *Server) applyCacheRange(q *cacheRangeRequest, u usage, payload []byte, 
 // cacheRangeEvent applies the range to a stream event carrying final usage.
 // Every other event (and every other pool) returns after a nil check.
 func (s *Server) cacheRangeEvent(res *attemptResult, ev, data []byte) []byte {
+	out, _ := s.cacheRangeEventParsed(res, ev, data)
+	return out
+}
+
+func (s *Server) cacheRangeEventParsed(res *attemptResult, ev, data []byte) ([]byte, map[string]any) {
 	if res.goRecord == nil || res.goRecord.cacheRange == nil || !hasUsage(data) {
-		return ev
+		return ev, nil
 	}
 	var m map[string]any
 	if json.Unmarshal(data, &m) != nil {
-		return ev
+		return ev, nil
 	}
 	// Responses streams carry the authoritative usage only on their terminal
 	// event; earlier snapshots must not decide the request.
 	if t, _ := m["type"].(string); strings.HasPrefix(t, "response.") && t != "response.completed" && t != "response.incomplete" {
-		return ev
+		return ev, m
 	}
 	u := res.usage
 	scanUsage(m, &u)
-	return s.applyCacheRange(res.goRecord.cacheRange, u, ev, true)
+	return s.applyCacheRange(res.goRecord.cacheRange, u, ev, true), m
 }

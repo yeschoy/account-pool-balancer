@@ -220,6 +220,7 @@ func (e *UnavailableError) Error() string { return "no available account: " + e.
 type CapacityError struct {
 	BlockedBy  string // concurrency | rpm | mixed | binding
 	RetryAfter time.Duration
+	accountID  string // bound account being waited on (internal, for targeted wakeup)
 }
 
 func (e *CapacityError) Error() string { return "all accounts busy: " + e.BlockedBy }
@@ -415,51 +416,56 @@ func (p *Pool) ClassCooldown(id, class string, until time.Time, status int, reas
 
 // Unavailability says why a can't be scheduled for model, "" when it can.
 func (p *Pool) unavailableLocked(cfg *config.Config, a config.Account, model string, now time.Time) string {
+	why, _, _ := p.unavailableWithSnapLocked(cfg, a, model, now)
+	return why
+}
+
+func (p *Pool) unavailableWithSnapLocked(cfg *config.Config, a config.Account, model string, now time.Time) (string, *quota.Snapshot, string) {
 	if !cfg.PoolEnabled(a.Provider) {
-		return "provider-disabled"
+		return "provider-disabled", nil, ""
 	}
 	if !a.Enabled {
-		return "disabled"
+		return "disabled", nil, ""
 	}
 	if a.RuntimeKey == "" {
-		return "no-key"
+		return "no-key", nil, ""
 	}
 	if config.IsOpenCode(a.Provider) {
 		if !cfg.OpenCode.Enabled {
-			return "provider-disabled"
+			return "provider-disabled", nil, ""
 		}
 		s := p.quota(a.ID)
 		if s == nil || s.OpenCode == nil || s.OpenCode.Source != quota.OpenCodeSource(cfg, a) || s.CatalogAt.IsZero() || now.Sub(s.CatalogAt) >= 24*time.Hour {
-			return "catalog-pending"
+			return "catalog-pending", nil, ""
 		}
 		if model != "" && !s.Catalog[model] {
-			return "not-entitled"
+			return "not-entitled", nil, ""
 		}
 		if s.OpenCode.Exhausted(now, time.Duration(cfg.Quota.StaleSec)*time.Second) {
-			return "quota-exhausted"
+			return "quota-exhausted", nil, ""
 		}
 	}
 	if a.Provider == config.ProviderTokenHarbor {
 		snap := p.quota(a.ID)
 		if snap == nil || snap.TokenHarbor == nil || snap.TokenHarbor.Source != quota.ResponseBindingSource(cfg, a) {
-			return "plan-unknown"
+			return "plan-unknown", nil, ""
 		}
 		if why := snap.TokenHarbor.Gate(now); why != "" {
-			return why
+			return why, nil, ""
 		}
 		if model != "" && !snap.Catalog[model] {
-			return "not-entitled"
+			return "not-entitled", nil, ""
 		}
 	}
 	if st := p.stateLocked(a.ID, now); st != nil {
 		if st.HardQuarantined {
-			return "quarantined"
+			return "quarantined", nil, ""
 		}
 		if !st.CooldownUntil.IsZero() {
 			if a.Provider == config.ProviderOpenCodeGo && st.RuleID == "opencode-go-policy-refusal" {
-				return "policy-paused"
+				return "policy-paused", nil, ""
 			}
-			return "cooldown"
+			return "cooldown", nil, ""
 		}
 		if model != "" {
 			if ms, ok := st.Models[model]; ok {
@@ -468,13 +474,13 @@ func (p *Pool) unavailableLocked(cfg *config.Config, a config.Account, model str
 				// account can serve reads "not included in any plan" instead of
 				// "cooling down, retry later".
 				if a.Provider == config.ProviderFactory && ms.RuleID == "factory-model-id-rejected" {
-					return "not-entitled"
+					return "not-entitled", nil, ""
 				}
-				return "model-cooldown"
+				return "model-cooldown", nil, ""
 			}
 			if len(st.Classes) > 0 {
 				if _, ok := st.Classes[p.classLocked(cfg, model, now)]; ok {
-					return "funding-cooldown"
+					return "funding-cooldown", nil, ""
 				}
 			}
 		}
@@ -482,60 +488,66 @@ func (p *Pool) unavailableLocked(cfg *config.Config, a config.Account, model str
 	stale := time.Duration(cfg.Quota.StaleSec) * time.Second
 	snap := p.quota(a.ID)
 	if a.Provider == config.ProviderALTAPI && snap.ALTAPILowBalance(cfg, a, now) {
-		return "low-balance"
+		return "low-balance", nil, ""
 	}
-	if (config.IsMistralFamily(a.Provider) || config.NativeChatOnly(a.Provider)) && snap != nil && snap.CatalogSource != quota.ResponseBindingSource(cfg, a) {
-		snap = nil // a changed key/base/proxy cannot reuse old permissions
+	var src string
+	if config.IsMistralFamily(a.Provider) || config.NativeChatOnly(a.Provider) {
+		if snap != nil {
+			src = quota.ResponseBindingSource(cfg, a)
+			if snap.CatalogSource != src {
+				snap = nil // a changed key/base/proxy cannot reuse old permissions
+			}
+		}
 	}
 	if a.Provider == config.ProviderX50 {
 		r, q := cfg.X50.EffectiveRouting(), cfg.X50.EffectiveQuota()
 		stale := time.Duration(q.StaleSec) * time.Second
 		if !r.IgnoreCatalog && model != "" && snap != nil && snap.CatalogError == "" && snap.FreshCatalog(now, stale) && !snap.Catalog[model] {
-			return "not-entitled"
+			return "not-entitled", nil, ""
 		}
 		if snap.FreshX50(now, stale) && (snap.X50.Tier == "paid" || snap.X50.Tier == "prepaid") && *snap.X50.BalanceUSD <= 0 {
-			return "quota-exhausted"
+			return "quota-exhausted", nil, ""
 		}
-		return "" // no OpenDesign funding classification
+		return "", snap, src // no OpenDesign funding classification
 	}
 	if a.Provider == config.ProviderFactory {
 		if model != "" {
 			if _, ok := cfg.Factory.Model(model); !ok {
-				return "not-entitled"
+				return "not-entitled", nil, ""
 			}
 		}
 		if model != "" && snap != nil && snap.CatalogSource == quota.ResponseBindingSource(cfg, a) && snap.Factory.Exhausted(cfg, model, now) {
-			return "quota-exhausted"
+			return "quota-exhausted", nil, ""
 		}
-		return "" // configured discovery / unknown quota never means OpenDesign funding
+		return "", snap, src // configured discovery / unknown quota never means OpenDesign funding
 	}
 	if a.Provider == config.ProviderDeploy {
 		r := cfg.Deploy.EffectiveRouting()
 		stale := time.Duration(cfg.Deploy.EffectiveQuota().StaleSec) * time.Second
 		if !r.IgnoreCatalog && model != "" && snap.DeployDiagnosis(now, stale).CatalogFresh && !snap.Catalog[model] {
-			return "not-entitled"
+			return "not-entitled", nil, ""
 		}
-		return "" // Public model discovery is not OpenDesign funding or proof of permission.
+		return "", snap, src // Public model discovery is not OpenDesign funding or proof of permission.
 	}
 	if !cfg.Routing.IgnoreCatalog && snap.NotEntitled(model, now) {
-		return "not-entitled" // not on this account's plan
+		return "not-entitled", nil, "" // not on this account's plan
 	}
 	if config.IsMistralFamily(a.Provider) {
-		return "" // Mistral budget ranks candidates; never apply OpenDesign funding or change PAYG
+		return "", snap, src // Mistral budget ranks candidates; never apply OpenDesign funding or change PAYG
 	}
 	if a.Provider == config.ProviderOllama {
 		// Ollama credits: the included allowance, then purchased credits
 		if _, exhausted := snap.OllamaFunding(now, stale); exhausted {
-			return "quota-exhausted"
+			return "quota-exhausted", nil, ""
 		}
-		return ""
+		return "", snap, src
 	}
 	if snap.Fresh(now, stale) {
 		if _, exhausted := snap.FundingFor(now, stale, model, cfg.Routing.WalletFallback); exhausted {
-			return "quota-exhausted"
+			return "quota-exhausted", nil, ""
 		}
 	}
-	return ""
+	return "", snap, src
 }
 
 // cooldownEndLocked is when a's cooldown for model (of funding class) ends
@@ -764,17 +776,26 @@ func (p *Pool) BindWithSession(cfg *config.Config, key, accountID, session strin
 }
 
 type candidate struct {
-	a *config.Account
+	a      *config.Account
+	snap   *quota.Snapshot
+	source string
 }
 
 func (p *Pool) seatLocked(cfg *config.Config, a config.Account, model string, now time.Time) routes.Seat {
+	s := p.seatWithSnapLocked(cfg, a, model, now, p.quota(a.ID), "")
+	if len(s.Soon) == 0 && s.SoonCount > 0 {
+		s.Soon = append([]time.Time(nil), s.SoonInline[:s.SoonCount]...)
+	}
+	return s
+}
+
+func (p *Pool) seatWithSnapLocked(cfg *config.Config, a config.Account, model string, now time.Time, snap *quota.Snapshot, source string) routes.Seat {
 	s := routes.Seat{ID: a.ID, Priority: a.Priority, Weight: a.Weight, Active: p.active[a.ID], Tokens: p.tokens[a.ID].value(now)}
 	if c := p.counters.Accounts[a.ID]; c != nil {
 		s.Count, s.LastSelected = c.Count, c.LastSelected
 		s.RecentRequests1H, s.PendingRequests = c.recentCount(now), c.pending
 	}
 	stale := time.Duration(cfg.Quota.StaleSec) * time.Second
-	snap := p.quota(a.ID)
 	if a.Provider == config.ProviderFactory {
 		return s
 	}
@@ -785,11 +806,16 @@ func (p *Pool) seatLocked(cfg *config.Config, a config.Account, model string, no
 		// wrong window would either hide a usable Vibe account or prefer one
 		// that is actually spent, so both this and the overview ask
 		// UsableBudget rather than reading api_budget directly.
-		if snap != nil && snap.CatalogSource == quota.ResponseBindingSource(cfg, a) && snap.FreshMistral(now, stale) {
-			if b := snap.Mistral.UsableBudget(cfg.MistralFor(a.Provider).PlanKeyForVibe()); b != nil {
-				s.Known, s.Used = true, min(100, b.UsedPercent)
-				s.Soon = []time.Time{b.ResetsAt}
-				s.Pace = max(0, 100-s.Used) / max(b.ResetsAt.Sub(now).Hours(), 1)
+		if snap != nil {
+			if source == "" {
+				source = quota.ResponseBindingSource(cfg, a)
+			}
+			if snap.CatalogSource == source && snap.FreshMistral(now, stale) {
+				if b := snap.Mistral.UsableBudget(cfg.MistralFor(a.Provider).PlanKeyForVibe()); b != nil {
+					s.Known, s.Used = true, min(100, b.UsedPercent)
+					s.AddSoon(b.ResetsAt)
+					s.Pace = max(0, 100-s.Used) / max(b.ResetsAt.Sub(now).Hours(), 1)
+				}
 			}
 		}
 		return s // unknown/stale budgets are never invented zero balances
@@ -797,11 +823,11 @@ func (p *Pool) seatLocked(cfg *config.Config, a config.Account, model string, no
 	if config.IsOpenCode(a.Provider) {
 		if snap != nil && snap.OpenCode.Fresh(now, stale) {
 			s.Known = true
-			for _, name := range []string{"monthly", "weekly", "rolling"} {
+			for _, name := range [3]string{"monthly", "weekly", "rolling"} {
 				w := snap.OpenCode.Usage[name]
 				if now.Before(w.ResetsAt) {
 					s.Used = max(s.Used, w.UsedPercent)
-					s.Soon = append(s.Soon, w.ResetsAt)
+					s.AddSoon(w.ResetsAt)
 				}
 			}
 			if w, ok := snap.OpenCode.Usage["weekly"]; ok && now.Before(w.ResetsAt) {
@@ -817,7 +843,14 @@ func (p *Pool) seatLocked(cfg *config.Config, a config.Account, model string, no
 			s.Known = true
 			switch src, _ := snap.OllamaFunding(now, stale); src {
 			case "included":
-				s.Used, s.Soon = snap.OllamaUsedShare(now), snap.OllamaRenewals(now)
+				s.Used = snap.OllamaUsedShare(now)
+				if b := snap.Ollama; b != nil {
+					for _, t := range [3]time.Time{b.PeriodUntil, b.WeeklyResetsAt, b.SessionResetsAt} {
+						if t.After(now) {
+							s.AddSoon(t)
+						}
+					}
+				}
 			case "purchased":
 				s.Fallback, s.Used = 2, 100
 			default:
@@ -831,13 +864,15 @@ func (p *Pool) seatLocked(cfg *config.Config, a config.Account, model string, no
 		switch src, _ := snap.FundingFor(now, stale, model, cfg.Routing.WalletFallback); src {
 		case "plan":
 			s.Used = snap.UsedShare(now)
-			s.Soon = snap.Renewals()
+			for _, w := range snap.Windows {
+				s.AddSoon(w.ResetsAt)
+			}
 			s.Pace = snap.Pace(now)
 		case "subscription":
 			// 套餐模型额度 doesn't carry over: the period's end is its reset
 			s.Fallback, s.Used = 1, 100
 			if snap.Summary != nil && !snap.Summary.PeriodEnd.IsZero() {
-				s.Soon = []time.Time{snap.Summary.PeriodEnd}
+				s.AddSoon(snap.Summary.PeriodEnd)
 			}
 		case "wallet":
 			s.Fallback, s.Used = 2, 100
@@ -891,30 +926,53 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 		}
 	}
 	var cands []candidate
-	details := map[string]int{}
+	var details map[string]int
+	addDetail := func(reason string) {
+		if details == nil {
+			details = map[string]int{}
+		}
+		details[reason]++
+	}
 	inGroup := 0
-	for i := range cfg.Accounts {
-		a := &cfg.Accounts[i]
+	visitAccount := func(a *config.Account) {
 		if a.Group != req.Group {
-			continue
+			return
 		}
 		inGroup++
 		if req.Excluded[a.ID] {
-			details["excluded"]++
-			continue
+			addDetail("excluded")
+			return
 		}
-		if why := p.unavailableLocked(cfg, *a, req.Model, now); why != "" {
-			details[why]++
-			continue
+		why, snap, src := p.unavailableWithSnapLocked(cfg, *a, req.Model, now)
+		if why != "" {
+			addDetail(why)
+			return
 		}
-		cands = append(cands, candidate{a: a})
+		cands = append(cands, candidate{a: a, snap: snap, source: src})
+	}
+	groupIndices, hasIndex := cfg.GroupAccountIndices(req.Group)
+	if hasIndex {
+		cands = make([]candidate, 0, len(groupIndices))
+		for _, i := range groupIndices {
+			visitAccount(&cfg.Accounts[i])
+		}
+	} else {
+		for i := range cfg.Accounts {
+			visitAccount(&cfg.Accounts[i])
+		}
 	}
 	if inGroup == 0 {
+		if details == nil {
+			details = map[string]int{}
+		}
 		return nil, &UnavailableError{Reason: "no-accounts", Details: details}
 	}
 	if len(cands) == 0 {
 		if req.RequireBinding {
 			return nil, &BindingError{Reason: "account unavailable"}
+		}
+		if details == nil {
+			details = map[string]int{}
 		}
 		ue := &UnavailableError{Reason: "all-unavailable", Details: details}
 		// Some are only cooling down or out of a spend window: say when the
@@ -923,9 +981,9 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 		// reporting only cooldowns would either invent a short wait or none.
 		if details["cooldown"]+details["model-cooldown"]+details["funding-cooldown"]+details["policy-paused"]+details["quota-exhausted"] > 0 {
 			var soonest time.Time
-			for _, a := range cfg.Accounts {
+			checkCooldown := func(a *config.Account) {
 				if a.Group != req.Group || req.Excluded[a.ID] {
-					continue
+					return
 				}
 				t := p.cooldownEndLocked(a.ID, req.Model, p.classLocked(cfg, req.Model, now))
 				if t.IsZero() && a.Provider == config.ProviderFactory {
@@ -937,6 +995,15 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 					soonest = t
 				}
 			}
+			if hasIndex {
+				for _, i := range groupIndices {
+					checkCooldown(&cfg.Accounts[i])
+				}
+			} else {
+				for i := range cfg.Accounts {
+					checkCooldown(&cfg.Accounts[i])
+				}
+			}
 			if !soonest.IsZero() {
 				ue.RetryAfter = max(soonest.Sub(now), time.Second)
 			}
@@ -946,12 +1013,15 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 	kept := cands[:0]
 	for _, c := range cands {
 		if p.healthExcludedLocked(cfg, c.a.ID, now) {
-			details["health"]++
+			addDetail("health")
 		} else {
 			kept = append(kept, c)
 		}
 	}
 	if len(kept) == 0 {
+		if details == nil {
+			details = map[string]int{}
+		}
 		return nil, &UnavailableError{Reason: "health-filter", Details: details}
 	}
 	cands = kept
@@ -962,7 +1032,15 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 	}
 	sticky := (cfg.Routing.Sticky || req.RequireBinding) && req.Affinity != ""
 	overflow := false
-	blocked := map[string]bool{}
+	var blockedOne string
+	blockedMixed := false
+	recordBlocked := func(by string) {
+		if blockedOne == "" {
+			blockedOne = by
+		} else if blockedOne != by {
+			blockedMixed = true
+		}
+	}
 	var retry time.Duration
 	if sticky {
 		d.BindingResult = "miss"
@@ -1012,13 +1090,13 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 				}
 				switch {
 				case req.PreserveBinding || req.RequireBinding || cfg.Routing.OnBindingBusy == "reject":
-					return nil, &CapacityError{BlockedBy: by, RetryAfter: ra}
+					return nil, &CapacityError{BlockedBy: by, RetryAfter: ra, accountID: a.ID}
 				case cfg.Routing.OnBindingBusy == "wait-overflow" && !forceOverflow:
-					return nil, &CapacityError{BlockedBy: "binding", RetryAfter: ra}
+					return nil, &CapacityError{BlockedBy: "binding", RetryAfter: ra, accountID: a.ID}
 				}
 				overflow = true
 				d.BindingResult = "temporary-overflow"
-				blocked[by] = true
+				recordBlocked(by)
 				retry = ra
 				cands = append(cands[:idx:idx], cands[idx+1:]...)
 			}
@@ -1027,7 +1105,7 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 
 	seats := make([]routes.Seat, len(cands))
 	for i, c := range cands {
-		seats[i] = p.seatLocked(cfg, *c.a, req.Model, now)
+		seats[i] = p.seatWithSnapLocked(cfg, *c.a, req.Model, now, c.snap, c.source)
 	}
 	p.cursor++
 	order := routes.Order(cfg.Routing.Strategy, req.Group, seats, routes.Params{
@@ -1055,6 +1133,7 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 			}
 		}
 	}
+	d.Order = make([]string, 0, min(len(order), 8))
 	for _, i := range order {
 		d.Order = append(d.Order, cands[i].a.ID)
 		if len(d.Order) >= 8 {
@@ -1068,7 +1147,7 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 			if a.ID == preferred {
 				d.CacheResult = "busy-fallback"
 			}
-			blocked[by] = true
+			recordBlocked(by)
 			if retry == 0 || ra < retry {
 				retry = ra
 			}
@@ -1091,10 +1170,8 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 		return l, nil
 	}
 	by := "mixed"
-	if len(blocked) == 1 {
-		for k := range blocked {
-			by = k
-		}
+	if !blockedMixed && blockedOne != "" {
+		by = blockedOne
 	}
 	if retry <= 0 {
 		retry = time.Second
@@ -1154,17 +1231,33 @@ func (p *Pool) Acquire(ctx context.Context, cfg *config.Config, req Request) (*L
 			w.count++
 			registered = w
 		}
-		ch := w.changed
+		ticket := w.enqueue(ce.accountID)
 		p.mu.Unlock()
 		t := time.NewTimer(min(left, max(ce.RetryAfter, 50*time.Millisecond)))
+		var timedOut, cancelled bool
 		select {
 		case <-ctx.Done():
-			t.Stop()
-			return nil, ctx.Err()
-		case <-ch:
+			cancelled = true
+		case <-ticket.ch:
 		case <-t.C:
+			timedOut = true
 		}
 		t.Stop()
+		if timedOut || cancelled {
+			p.mu.Lock()
+			w.remove(ticket)
+			// If a release woke this ticket right as we timed out or cancelled,
+			// pass the wakeup to the next waiter so no capacity signal is lost.
+			select {
+			case <-ticket.ch:
+				w.wakeReleased(ticket.accountID)
+			default:
+			}
+			p.mu.Unlock()
+			if cancelled {
+				return nil, ctx.Err()
+			}
+		}
 	}
 }
 
@@ -1174,24 +1267,35 @@ func (p *Pool) Preview(cfg *config.Config, group, model string) (cands []string,
 	defer p.mu.Unlock()
 	now := p.now()
 	excluded = map[string]string{}
-	var accs []config.Account
-	for _, a := range cfg.Accounts {
+	var accs []candidate
+	visit := func(a *config.Account) {
 		if a.Group != group {
-			continue
+			return
 		}
-		if why := p.unavailableLocked(cfg, a, model, now); why != "" {
+		why, snap, src := p.unavailableWithSnapLocked(cfg, *a, model, now)
+		if why != "" {
 			excluded[a.ID] = why
-			continue
+			return
 		}
 		if p.healthExcludedLocked(cfg, a.ID, now) {
 			excluded[a.ID] = "health"
-			continue
+			return
 		}
-		accs = append(accs, a)
+		accs = append(accs, candidate{a: a, snap: snap, source: src})
+	}
+	if groupIndices, ok := cfg.GroupAccountIndices(group); ok {
+		accs = make([]candidate, 0, len(groupIndices))
+		for _, i := range groupIndices {
+			visit(&cfg.Accounts[i])
+		}
+	} else {
+		for i := range cfg.Accounts {
+			visit(&cfg.Accounts[i])
+		}
 	}
 	seats := make([]routes.Seat, len(accs))
-	for i, a := range accs {
-		seats[i] = p.seatLocked(cfg, a, model, now)
+	for i, c := range accs {
+		seats[i] = p.seatWithSnapLocked(cfg, *c.a, model, now, c.snap, c.source)
 	}
 	// a copy of the round so preview doesn't advance weighted rotation
 	strategy := cfg.Routing.Strategy
@@ -1201,7 +1305,7 @@ func (p *Pool) Preview(cfg *config.Config, group, model string) (cands []string,
 	for _, i := range routes.Order(strategy, "preview/"+group, seats, routes.Params{
 		LowShare: cfg.Routing.LowShare, SpentShare: cfg.Routing.SpentShare, Cursor: p.cursor + 1,
 	}) {
-		cands = append(cands, accs[i].ID)
+		cands = append(cands, accs[i].a.ID)
 	}
 	return cands, excluded
 }
@@ -1272,10 +1376,10 @@ func (l *Lease) Release() {
 			}
 		}
 	}
-	p.notifyGroupLocked(l.Account.Group)
+	p.notifyAccountReleasedLocked(l.Account.Group, l.Account.ID)
 	if p.bindingConfig != nil {
 		if a, ok := p.bindingConfig.Account(l.Account.ID); ok && a.Group != l.Account.Group {
-			p.notifyGroupLocked(a.Group)
+			p.notifyAccountReleasedLocked(a.Group, l.Account.ID)
 		}
 	}
 }

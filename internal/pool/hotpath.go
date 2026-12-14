@@ -49,14 +49,90 @@ func (p *Pool) bindingLeaseLocked(a config.Account, d Decision, b *binding) *Lea
 	return l
 }
 
+type waiterTicket struct {
+	ch        chan struct{}
+	accountID string // non-empty when waiting specifically for one busy bound account
+}
+
 type groupWaiters struct {
 	changed chan struct{}
+	queue   []waiterTicket
 	count   int
+}
+
+func (w *groupWaiters) enqueue(accountID string) waiterTicket {
+	t := waiterTicket{ch: make(chan struct{}, 1), accountID: accountID}
+	w.queue = append(w.queue, t)
+	return t
+}
+
+func (w *groupWaiters) remove(t waiterTicket) {
+	for i, cur := range w.queue {
+		if cur.ch == t.ch {
+			w.queue = append(w.queue[:i], w.queue[i+1:]...)
+			return
+		}
+	}
+}
+
+func (w *groupWaiters) wakeAll() {
+	for _, t := range w.queue {
+		select {
+		case t.ch <- struct{}{}:
+		default:
+		}
+	}
+	w.queue = w.queue[:0]
+	if w.changed != nil {
+		close(w.changed)
+		w.changed = make(chan struct{})
+	}
+}
+
+// wakeReleased wakes at most one matching waiter when accountID releases a
+// lease, preventing thundering-herd lock contention under wait-overflow / full
+// concurrency. Legacy waiters watching w.changed directly (tests) are still
+// notified.
+func (w *groupWaiters) wakeReleased(accountID string) {
+	if len(w.queue) > 0 {
+		if accountID != "" {
+			for i, t := range w.queue {
+				if t.accountID == accountID {
+					w.queue = append(w.queue[:i], w.queue[i+1:]...)
+					select {
+					case t.ch <- struct{}{}:
+					default:
+					}
+					return
+				}
+			}
+		}
+		for i, t := range w.queue {
+			if t.accountID == "" {
+				w.queue = append(w.queue[:i], w.queue[i+1:]...)
+				select {
+				case t.ch <- struct{}{}:
+				default:
+				}
+				return
+			}
+		}
+		return
+	}
+	if w.changed != nil {
+		close(w.changed)
+		w.changed = make(chan struct{})
+	}
 }
 
 func (p *Pool) notifyGroupLocked(group string) {
 	if w := p.waiters[group]; w != nil {
-		close(w.changed)
-		w.changed = make(chan struct{})
+		w.wakeAll()
+	}
+}
+
+func (p *Pool) notifyAccountReleasedLocked(group, accountID string) {
+	if w := p.waiters[group]; w != nil {
+		w.wakeReleased(accountID)
 	}
 }

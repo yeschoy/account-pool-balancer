@@ -9,6 +9,20 @@ import (
 	"account-pool-balancer/internal/config"
 )
 
+var defaultTHIdentityHeaders = func() map[string]bool {
+	m := make(map[string]bool, len(sessionHeaders)+len(parentHeaders)+5)
+	for _, x := range sessionHeaders {
+		m[strings.ToLower(x.name)] = true
+	}
+	for _, x := range parentHeaders {
+		m[strings.ToLower(x)] = true
+	}
+	for _, x := range []string{"x-prompt-cache-key", "prompt-cache-key", "x-cache-key", "x-client-request-id", "x-affinity"} {
+		m[x] = true
+	}
+	return m
+}()
+
 func thIdentityValues(h http.Header, body map[string]any, extra []string) []string {
 	var out []string
 	add := func(v string) {
@@ -17,34 +31,27 @@ func thIdentityValues(h http.Header, body map[string]any, extra []string) []stri
 		}
 	}
 	for name, values := range h {
-		if !isSecretHeader(name) {
-			continue
-		}
-		for _, value := range values {
-			add(value)
-			if parts := strings.Fields(value); len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-				add(parts[1])
-			}
-			if strings.EqualFold(name, "cookie") {
-				for _, part := range strings.Split(value, ";") {
-					_, secret, ok := strings.Cut(part, "=")
-					if ok {
-						add(strings.TrimSpace(secret))
+		if isSecretHeader(name) {
+			for _, value := range values {
+				add(value)
+				if parts := strings.Fields(value); len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+					add(parts[1])
+				}
+				if strings.EqualFold(name, "cookie") {
+					for _, part := range strings.Split(value, ";") {
+						_, secret, ok := strings.Cut(part, "=")
+						if ok {
+							add(strings.TrimSpace(secret))
+						}
 					}
 				}
 			}
 		}
-	}
-	for _, x := range sessionHeaders {
-		add(headerValue(h, x.name))
-	}
-	for _, x := range parentHeaders {
-		add(headerValue(h, x))
+		if len(values) > 0 && defaultTHIdentityHeaders[strings.ToLower(name)] {
+			add(values[0])
+		}
 	}
 	for _, x := range extra {
-		add(headerValue(h, x))
-	}
-	for _, x := range []string{"X-Prompt-Cache-Key", "Prompt-Cache-Key", "X-Cache-Key", "X-Client-Request-Id", "X-Affinity"} {
 		add(headerValue(h, x))
 	}
 	for _, x := range bodyKeys {

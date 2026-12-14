@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"runtime/debug"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"account-pool-balancer/internal/config"
@@ -13,37 +15,88 @@ import (
 
 var errMistralBufferLimit = errors.New("Mistral gateway byte budget exhausted")
 
+const (
+	mistralEventPoolInitCap = 1024
+	mistralEventPoolMaxCap  = 64 << 10
+)
+
+var mistralEventBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, mistralEventPoolInitCap)
+		return &b
+	},
+}
+
 type mistralBuffer struct {
-	server *Server
-	cfg    *config.Config
-	bytes  int64
-	data   []byte
+	server    *Server
+	cfg       *config.Config
+	provider  string
+	counter   *atomic.Int64
+	bytes     int64
+	data      []byte
+	poolEvent bool
+}
+
+func (s *Server) mistralBufferCounter(provider string) *atomic.Int64 {
+	if provider == config.ProviderMistralVIP {
+		return &s.mistralVIPBuffered
+	}
+	return &s.mistralBuffered
 }
 
 func (s *Server) mistralBufferLimit(cfg *config.Config) int64 {
-	limit := int64(cfg.Mistral.EffectivePerformance().MaxBufferedMB) << 20
+	return s.mistralBufferLimitFor(cfg, config.ProviderMistral)
+}
+
+func (s *Server) mistralBufferLimitFor(cfg *config.Config, provider string) int64 {
+	limit := int64(cfg.MistralFor(provider).EffectivePerformance().MaxBufferedMB) << 20
 	if s.cfg != nil {
-		limit = min(limit, int64(s.cfg.Get().Mistral.EffectivePerformance().MaxBufferedMB)<<20)
+		limit = min(limit, int64(s.cfg.Get().MistralFor(provider).EffectivePerformance().MaxBufferedMB)<<20)
 	}
 	if soft := debug.SetMemoryLimit(-1); soft > 0 {
 		limit = min(limit, max(1<<20, soft/3))
 	}
 	return limit
 }
+
+func (b *mistralBuffer) budgetCounter() *atomic.Int64 {
+	if b.counter != nil {
+		return b.counter
+	}
+	return b.server.mistralBufferCounter(b.provider)
+}
+
 func (b *mistralBuffer) reserve(n int64) bool {
-	limit := b.server.mistralBufferLimit(b.cfg)
+	limit := b.server.mistralBufferLimitFor(b.cfg, b.provider)
+	counter := b.budgetCounter()
 	for {
-		used := b.server.mistralBuffered.Load()
+		used := counter.Load()
 		if n < 0 || n > limit-used {
 			return false
 		}
-		if b.server.mistralBuffered.CompareAndSwap(used, used+n) {
+		if counter.CompareAndSwap(used, used+n) {
 			b.bytes += n
 			return true
 		}
 	}
 }
-func (b *mistralBuffer) release() { b.server.mistralBuffered.Add(-b.bytes); b.bytes = 0; b.data = nil }
+func (b *mistralBuffer) release() {
+	if b.bytes != 0 {
+		b.budgetCounter().Add(-b.bytes)
+		b.bytes = 0
+	}
+	if b.poolEvent {
+		buf := b.data
+		b.poolEvent = false
+		b.data = nil
+		if cap(buf) > 0 && cap(buf) <= mistralEventPoolMaxCap {
+			buf = buf[:0]
+			mistralEventBufPool.Put(&buf)
+		}
+		return
+	}
+	b.data = nil
+}
 func (b *mistralBuffer) append(p []byte, maxBytes int64) error {
 	need := len(b.data) + len(p)
 	if int64(need) > maxBytes {
@@ -60,15 +113,24 @@ func (b *mistralBuffer) append(p []byte, maxBytes int64) error {
 		data := make([]byte, len(b.data), next)
 		copy(data, b.data)
 		old := int64(cap(b.data))
-		b.server.mistralBuffered.Add(-old)
-		b.bytes -= old
+		if old > 0 {
+			b.budgetCounter().Add(-old)
+			b.bytes -= old
+		}
+		if b.poolEvent && cap(b.data) > 0 && cap(b.data) <= mistralEventPoolMaxCap {
+			prev := b.data[:0]
+			mistralEventBufPool.Put(&prev)
+		}
 		b.data = data
 	}
 	b.data = append(b.data, p...)
 	return nil
 }
 func (s *Server) readMistralBody(w http.ResponseWriter, r *http.Request, cfg *config.Config) ([]byte, *mistralBuffer, error) {
-	b := &mistralBuffer{server: s, cfg: cfg}
+	return s.readMistralBodyFor(w, r, cfg, config.ProviderMistral)
+}
+func (s *Server) readMistralBodyFor(w http.ResponseWriter, r *http.Request, cfg *config.Config, provider string) ([]byte, *mistralBuffer, error) {
+	b := &mistralBuffer{server: s, cfg: cfg, provider: provider, counter: s.mistralBufferCounter(provider)}
 	limit := int64(cfg.Routing.MaxBodyMB) << 20
 	if r.ContentLength > limit {
 		return nil, b, &http.MaxBytesError{Limit: limit}
@@ -125,7 +187,10 @@ func (s *Server) readMistralBody(w http.ResponseWriter, r *http.Request, cfg *co
 	}
 }
 func (s *Server) readMistralResponse(rd io.Reader, cfg *config.Config) ([]byte, func(), error) {
-	b := &mistralBuffer{server: s, cfg: cfg}
+	return s.readMistralResponseFor(rd, cfg, config.ProviderMistral)
+}
+func (s *Server) readMistralResponseFor(rd io.Reader, cfg *config.Config, provider string) ([]byte, func(), error) {
+	b := &mistralBuffer{server: s, cfg: cfg, provider: provider, counter: s.mistralBufferCounter(provider)}
 	var chunk [32 << 10]byte
 	for {
 		n, err := rd.Read(chunk[:])
@@ -145,7 +210,17 @@ func (s *Server) readMistralResponse(rd io.Reader, cfg *config.Config) ([]byte, 
 	}
 }
 func (s *Server) readMistralEvent(rd *bufio.Reader, cfg *config.Config) ([]byte, func(), error) {
-	b := &mistralBuffer{server: s, cfg: cfg}
+	return s.readMistralEventFor(rd, cfg, config.ProviderMistral)
+}
+func (s *Server) readMistralEventFor(rd *bufio.Reader, cfg *config.Config, provider string) ([]byte, func(), error) {
+	b := &mistralBuffer{server: s, cfg: cfg, provider: provider, counter: s.mistralBufferCounter(provider), poolEvent: true}
+	bp := mistralEventBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	if b.reserve(int64(cap(buf))) {
+		b.data = buf
+	} else {
+		mistralEventBufPool.Put(bp)
+	}
 	for {
 		line, err := rd.ReadSlice('\n')
 		if e := b.append(line, maxEventBytes); e != nil {

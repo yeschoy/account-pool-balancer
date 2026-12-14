@@ -200,12 +200,22 @@ func FetchMistralBudget(ctx context.Context, hc *http.Client, base, key, seed st
 	if kind != "API" && kind != "CHAT" {
 		return nil, errors.New("Mistral Key 类型未知，不能选择套餐预算")
 	}
+	client.Base = base
+	// /billing/budget and /billing/subscription are independent reads on the
+	// same base URL; run them concurrently to save one round trip per refresh.
+	subCtx, subCancel := context.WithCancel(ctx)
+	subCh := make(chan *MistralSubscription, 1)
+	subClient := *client
+	go func() {
+		subCh <- fetchMistralSubscription(subCtx, &subClient, key, seed)
+	}()
 	var budgets struct {
 		API  *mistralBudgetWindow `json:"api_budget"`
 		Vibe *mistralBudgetWindow `json:"vibe_budget"`
 	}
-	client.Base = base
 	if err := client.get(ctx, key, "/billing/budget", "", seed, &budgets); err != nil {
+		subCancel()
+		<-subCh
 		return nil, fmt.Errorf("Mistral 套餐读取失败: %w", err)
 	}
 	// Both key types are billed from api_budget for traffic that comes from a
@@ -215,12 +225,16 @@ func FetchMistralBudget(ctx context.Context, hc *http.Client, base, key, seed st
 	// pool never spends.
 	api, err := mistralReadBudget(budgets.API)
 	if err != nil {
+		subCancel()
+		<-subCh
 		return nil, err
 	}
 	// vibe_budget is display-only. A missing or invalid one must not fail the
 	// read: a workspace without a Vibe plan is the normal case.
 	vibe, _ := mistralReadBudget(budgets.Vibe)
-	return &MistralState{Org: mistralOrgID(who.Customer), KeyType: kind, Plan: mistralPlanName(who.Plan), Subscription: fetchMistralSubscription(ctx, client, key, seed), Budget: api, VibeBudget: vibe}, nil
+	sub := <-subCh
+	subCancel()
+	return &MistralState{Org: mistralOrgID(who.Customer), KeyType: kind, Plan: mistralPlanName(who.Plan), Subscription: sub, Budget: api, VibeBudget: vibe}, nil
 }
 
 // mistralBudgetWindow is one of /v1/billing/budget's reset windows
@@ -272,8 +286,17 @@ func mistralOrgID(value string) string {
 
 func mistralPlanName(value string) string {
 	value = strings.TrimSpace(value)
-	if name := map[string]string{"FREE": "Free", "INDIVIDUAL": "Pro", "EDU": "Student", "TEAM": "Team", "ENTERPRISE": "Enterprise"}[strings.ToUpper(value)]; name != "" {
-		return name
+	switch strings.ToUpper(value) {
+	case "FREE":
+		return "Free"
+	case "INDIVIDUAL":
+		return "Pro"
+	case "EDU":
+		return "Student"
+	case "TEAM":
+		return "Team"
+	case "ENTERPRISE":
+		return "Enterprise"
 	}
 	if len(value) <= 64 && strings.IndexFunc(value, func(r rune) bool { return r < 32 || r == 127 }) < 0 {
 		return value

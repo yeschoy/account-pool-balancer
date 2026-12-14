@@ -17,73 +17,111 @@ func mistralChatResponse(body []byte, stream bool) ([]byte, error) {
 	if !mistralMayHaveContentList(body) {
 		return body, nil
 	}
-	var root map[string]json.RawMessage
-	if json.Unmarshal(body, &root) != nil {
+	if !json.Valid(body) {
 		return body, nil // errors and non-JSON events retain their native handling
 	}
-	var choices []map[string]json.RawMessage
-	if json.Unmarshal(root["choices"], &choices) != nil {
+	root := scanMistralObject(body)
+	if root == nil {
+		return body, nil
+	}
+	choicesRaw := root.get("choices")
+	if len(choicesRaw) == 0 || choicesRaw[0] != '[' {
 		return body, nil
 	}
 	field := "message"
 	if stream {
 		field = "delta"
 	}
-	changed := false
-	for _, choice := range choices {
-		var message map[string]json.RawMessage
-		if json.Unmarshal(choice[field], &message) != nil {
-			continue
+	var choicesOut bytes.Buffer
+	changed, last := false, 0
+	for i := skipSpace(choicesRaw, 1); i < len(choicesRaw) && choicesRaw[i] != ']'; {
+		end := skipValue(choicesRaw, i)
+		if end < 0 {
+			return body, nil
 		}
-		content := bytes.TrimSpace(message["content"])
-		if len(content) == 0 || content[0] != '[' {
-			continue
-		}
-		var chunks []map[string]json.RawMessage
-		if json.Unmarshal(content, &chunks) != nil {
-			return nil, errMistralContent
-		}
-		var answer, reasoning strings.Builder
-		hasThinking := false
-		for _, chunk := range chunks {
-			var typ string
-			_ = json.Unmarshal(chunk["type"], &typ)
-			switch typ {
-			case "text":
-				text, err := mistralTextChunk(chunk)
-				if err != nil {
-					return nil, err
+		choice := scanMistralObject(choicesRaw[i:end])
+		if choice != nil {
+			if message := scanMistralObject(choice.get(field)); message != nil {
+				content := bytes.TrimSpace(message.get("content"))
+				if len(content) > 0 && content[0] == '[' {
+					var answer, reasoning strings.Builder
+					hasThinking := false
+					for j := skipSpace(content, 1); j < len(content) && content[j] != ']'; {
+						cend := skipValue(content, j)
+						if cend < 0 {
+							return nil, errMistralContent
+						}
+						chunk := scanMistralObject(content[j:cend])
+						if chunk == nil {
+							return nil, errMistralContent
+						}
+						switch mistralString(chunk.get("type")) {
+						case "text":
+							text, err := mistralTextChunkView(chunk)
+							if err != nil {
+								return nil, err
+							}
+							answer.WriteString(text)
+						case "thinking":
+							parts, err := mistralThinkingPartsView(chunk)
+							if err != nil {
+								return nil, err
+							}
+							for _, text := range parts {
+								reasoning.WriteString(text)
+							}
+							hasThinking = true
+						default:
+							return nil, errMistralContent
+						}
+						j = skipSpace(content, cend)
+						if j < len(content) && content[j] == ',' {
+							j = skipSpace(content, j+1)
+						}
+					}
+					if hasThinking {
+						var existing string
+						if raw := message.get("reasoning_content"); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+							var ok bool
+							if existing, ok = mistralUnquoteString(raw); !ok {
+								return nil, errMistralContent
+							}
+						}
+						var rbuf bytes.Buffer
+						rbuf.Grow(len(existing) + reasoning.Len() + 16)
+						appendJSONString(&rbuf, existing+reasoning.String())
+						message.set("reasoning_content", rbuf.Bytes())
+					}
+					var abuf bytes.Buffer
+					abuf.Grow(answer.Len() + 16)
+					appendJSONString(&abuf, answer.String())
+					if cf, ok := message.field("content"); ok && !bytes.Equal(message.body[cf.start:cf.vs], []byte(`"content":`)) {
+						message.set("content", nil)
+						message.additions = append(message.additions, append([]byte(`"content":`), abuf.Bytes()...))
+					} else {
+						message.set("content", abuf.Bytes())
+					}
+					choice.set(field, message.render())
+					if !changed {
+						choicesOut.Grow(len(choicesRaw) + 64)
+					}
+					choicesOut.Write(choicesRaw[last:i])
+					choice.writeSplice(&choicesOut)
+					last, changed = end, true
 				}
-				answer.WriteString(text)
-			case "thinking":
-				parts, err := mistralThinkingTextParts(chunk)
-				if err != nil {
-					return nil, err
-				}
-				for _, text := range parts {
-					reasoning.WriteString(text)
-				}
-				hasThinking = true
-			default:
-				return nil, errMistralContent
 			}
 		}
-		if hasThinking {
-			var existing string
-			if raw := message["reasoning_content"]; len(raw) > 0 && json.Unmarshal(raw, &existing) != nil {
-				return nil, errMistralContent
-			}
-			message["reasoning_content"], _ = json.Marshal(existing + reasoning.String())
+		i = skipSpace(choicesRaw, end)
+		if i < len(choicesRaw) && choicesRaw[i] == ',' {
+			i = skipSpace(choicesRaw, i+1)
 		}
-		message["content"], _ = json.Marshal(answer.String())
-		choice[field], _ = json.Marshal(message)
-		changed = true
 	}
 	if !changed {
 		return body, nil
 	}
-	root["choices"], _ = json.Marshal(choices)
-	return json.Marshal(root)
+	choicesOut.Write(choicesRaw[last:])
+	root.set("choices", choicesOut.Bytes())
+	return root.render(), nil
 }
 
 // Native string deltas dominate streaming traffic. Avoid decoding maps just to
@@ -166,8 +204,15 @@ func mistralChatEvent(event []byte) ([]byte, error) {
 		return event, err
 	}
 	var out bytes.Buffer
+	out.Grow(len(normalized) + 32)
 	written := false
-	for _, line := range bytes.SplitAfter(event, []byte("\n")) {
+	for rest := event; len(rest) > 0; {
+		var line []byte
+		if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+			line, rest = rest[:nl+1], rest[nl+1:]
+		} else {
+			line, rest = rest, nil
+		}
 		if !bytes.HasPrefix(line, []byte("data:")) {
 			out.Write(line)
 			continue
