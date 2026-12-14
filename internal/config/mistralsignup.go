@@ -17,6 +17,13 @@ type MistralSignup struct {
 	CardLines []string `json:"cardLines"`
 	// MailboxProxy 可选，用于走 iCloud HME 轮询；留空表示直连。
 	MailboxProxy string `json:"mailboxProxy"`
+	// CaptchaToken / CaptchaProvider / TwoCaptchaToken 保留给线上 config.json
+	// 的严格解析（DisallowUnknownFields）。生产镜像曾在 Mistral 注册机里
+	// 写入过这三个字段；当前代码不读取它们，但删除会让已有配置启动即报
+	// "unknown field"，所以只做兼容保留，写盘时原样保留不丢用户配置。
+	CaptchaToken    string `json:"captchaToken,omitempty"`
+	CaptchaProvider string `json:"captchaProvider,omitempty"`
+	TwoCaptchaToken string `json:"twoCaptchaToken,omitempty"`
 	// WorkerPath / WorkerPython 覆盖镜像内默认值；留空用默认。
 	WorkerPath   string `json:"workerPath"`
 	WorkerPython string `json:"workerPython"`
