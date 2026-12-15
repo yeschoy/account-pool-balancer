@@ -38,6 +38,16 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+## Mistral 注册失败修复：Xvfb 被按进程组杀掉后残留死 socket（2026-12-15 19:29 UTC，6e536e4）
+
+- 现场：2026-12-16 03:22（北京时间）候选 `shakers-flyover.4u@icloud.com` 注册失败，日志 `TargetClosedError: BrowserType.launch` / `Missing X server or $DISPLAY`。容器内 `/tmp/.X99-lock` 记录的 PID 9504 已不在、`/tmp/.X11-unix/X99` 为死 socket、无 Xvfb 进程、镜像无 `xdpyinfo`；该候选日志无 `[display]` 行，说明 worker 复用了死显示。根因：Go `setupMistralCmd` 以 `Setpgid` 启 worker 并在取消/超时时 `kill(-pid, SIGKILL)`，Xvfb 继承 worker 进程组被一并杀掉；`_probe_display()` 在无 `xdpyinfo` 时直接返回 True，死 socket 被当作可用。
+- 修复（提交 `6e536e4`，已推送 origin/master）：`tools/mistral/worker.py` 的 `ensure_display()` 先校验锁文件 PID，清理残留 socket/lock 后重启 Xvfb，并以 `start_new_session=True` 启动使其脱离 worker 进程组；`_probe_display()` 在无 `xdpyinfo` 时实际连接 X11 Unix socket 判断存活；Xvfb 日志写 `/tmp/mistral-xvfb.log`。本地编译与死/活 socket、死/活锁测试通过。
+- 构建：以线上发布目录 `20261215T061118Z-befc005-over-bothpools` 为底复制 `20261215T192938Z-6e536e4-over-bothpools`，只覆盖 `tools/mistral/worker.py`（SHA256 `4cde77d773784b61…`，保留 bothpools 生产独有改动）；**19:29:38.6–19:31:16.8 UTC** 构建 `account-pool-balancer:release-6e536e4-20261215T192938Z`（`sha256:4af10c4e…`，revision `6e536e4+bothpools`，1000:1000，含 Xvfb）。旧镜像保留为 `account-pool-balancer:rollback-20261215T192938Z`（= `befc005+bothpools`）。
+- 切换：**19:31:34.777** 停旧，**19:31:35.979** 停稳，**19:31:37.656** 一致备份完成（`data.tgz` 91,736,336 字节，SHA256 前16位 `f5627f4bb2d21560`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`）存 `/home/ubuntu/backups/account-pool-balancer/20261215T192938Z-mistral-xvfb-6e536e4/`（0700），**19:31:37.978** 新实例启动，**19:31:38.288** 宿主机首次健康（停机约 3.5 秒），**19:32:08.579** Docker healthy；0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在。
+- 验收：`ai-internal` 双别名保留 `account-pool-balancer`、`opendesign-balancer`；`new-api` 容器经 bash `/dev/tcp` 到两个别名 `/healthz` 均 `{"ok":true}`（该容器无 curl）；公网 `https://ods.yeschoy.io/healthz` 200；`config.json` 386 账号 / 23 下游 Key / 3 导入 Key / revision 7363、Mistral 候选 9 个（8 ready + 1 failed）保留；容器内 `worker.py` SHA256 与发布一致；启动日志无 panic/fatal/error。
+- 修复功能验证（容器内模拟 Go 的进程组取消）：新容器起 worker 模拟进程（`start_new_session` 独立进程组）→ 启动 Xvfb（PID 55，SID=PGID=55，与 worker 进程组不同）→ `kill(-workerPid, SIGKILL)` 后 Xvfb 仍存活、`_probe_display(":99")` 为 True、下一个 worker 直接复用 `:99` 且未重启 Xvfb。
+- 未做：未触发真实 Mistral 注册（不消耗代理/验证码/卡）；失败候选仍为 failed，需在控制台重试。回退：把 `deploy-image.override.yml` 改回 `account-pool-balancer:rollback-20261215T192938Z` 后 `docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后写入。
+
 ## Mistral DeepSeek 未传思考等级时发送 none（2026-12-11 16:17 UTC，fc85b19）
 
 - 需求：DeepSeek 思考等级为空（缺失、`null`、空字符串）时改为 `none`，即不开启思考。实测（api.mistral.ai 直连）：`deepseek-v4-1-flash-1017` 的 `none` 在非流式/流式 Chat、带原生 thinking 的多轮历史、工具调用（含流式）和 Responses 均 200、思考 0 token；`zai-glm-5-3` / `zai-glm-5-3-flash` 拒绝 `none`（400，code 3051），按用户选择 GLM（含未实测的 GLM 5.4）保持 `high`。
