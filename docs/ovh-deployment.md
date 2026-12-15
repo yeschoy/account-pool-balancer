@@ -45,6 +45,17 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
 记录保留。清理前核对绝对路径，不触碰线上数据；仍需保留的临时产物登记
 `_tmp_artifacts.md`。清理不得省略备份与回退保护。
 
+## Mistral 开 Pro 被拒排查：当前卡是哈萨克斯坦 Bybit 预付卡（2026-12-15 20:00 UTC，6e536e4+bothpools+profix2）
+
+- 现场：修掉 JSON 截断后，2026-12-16 03:51（北京时间）`shakers-flyover.4u@icloud.com` 开 Pro 时 Stripe confirm 返回 402 `card_declined` / `generic_decline`（`Your card was declined.`）；代码随后仍去解 HCaptcha 再 confirm 一次，同样 402，最后报「Stripe 未生成支付方式」。`foreleg-44-keyword` 的报错是发卡行「balance, credit limit, or transaction amount limit exceeded」，都属于卡被拒，不是代码问题。
+- 卡：当前 `mistralSignup.cardLines` 只有一张，BIN `537872`（末四位 2826，有效期 12/28）。公共 BIN 查询（binlist）为 **Mastercard Prepaid（预付卡），发卡行 Bybit Limited，发卡国哈萨克斯坦（KZ）**；此前成功订阅的 1879/7897 是别的卡（7897 第二个账号也被额度/余额拒绝）。
+- 代码改进：① `confirm()` 的 `payment_method_data[billing_details]` 不再写死 `country=US` / `postal_code=20261`，改用账号页面默认展示的账单地址（line1/city/state/zipcode/country + 姓名/邮箱）；② confirm 返回明确 error（如 card_declined）时不再做无意义的 HCaptcha 重试（之前日志里 `[cf] HCaptcha ... rqdata_len=0` 就是这种情况）；③ 候选详情展示具体拒绝原因 `generic_decline / card_declined / Your card was declined.`。
+- 构建：以 `20261215T194712Z-6e536e4-over-bothpools` 为底复制 `20261215T195953Z-6e536e4-over-bothpools`，只覆盖 `tools/mistral/subscribe_pro.py`（SHA256 `5ec08991…`）；**19:59:53–20:00:24 UTC** 构建（image created 20:00:07）`account-pool-balancer:release-6e536e4-20261215T195953Z`（`revision=6e536e4+bothpools+profix2`）。旧镜像保留为 `rollback-20261215T195953Z`。
+- 切换：**约 20:00:33 停旧**，**20:00:33.550** 停稳，**20:00:36.102** 一致备份完成（`data.tgz` 91,745,943 字节，SHA256 前16位 `3d99cc273d5190b6`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`）存 `/home/ubuntu/backups/account-pool-balancer/20261215T195953Z-mistral-card-billing-6e536e4/`（0700），**20:00:36.530** 启动，**20:00:36.841** 宿主机首次健康（停机约 3.7 秒），**20:01:07.125** Docker healthy；0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在。
+- 验收：双别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`，公网 healthz 200；容器内 `subscribe_pro.py` SHA256 与发布一致；启动日志无 panic/fatal/error。
+- 回归/验证：容器内用 shakers 会话对同一张卡执行 `subscribe_pro.py` `dry_run=true`（只绑卡不订阅、不扣费）：改用页面默认账单地址后仍 `confirm1 402 generic_decline / card_declined / Your card was declined.`，`payment methods after bind: 0`，且不再触发 HCaptcha。**结论：拒绝来自发卡行/Stripe 对这张 KZ 预付卡本身，账单地址不是原因；代码无法绕过，需要换一张 Stripe/Mistral 接受的卡（此前成功过的是 1879/7897），或在 Bybit 端检查卡状态、线上支付开关、余额/限额与地区限制。** 候选详情现在会直接显示拒绝原因。
+- 产物清理：删除服务器 `/tmp` 构建日志与上传补丁；保留本次新增的 `20261215T195953Z-6e536e4-over-bothpools` 作为新运行基线，保留备份、运行/回退镜像。
+
 ## Mistral 开 Pro 失败修复：Stripe 响应截断导致 JSONDecodeError + 账单地址默认值（2026-12-15 19:47 UTC，6e536e4+bothpools+profix）
 
 - 现场：2026-12-16 03:39（北京时间）候选 `shakers-flyover.4u@icloud.com` 注册成功后开 Pro 报 `JSONDecodeError: Unterminated string starting at: line 45 column 29 (char 1195)`；日志最后停在 `[pro] setup intent 200` / `[pace] 提交订阅前`，没到 confirm 结果。`subscribe_pro.py` 的 `confirm()` 在浏览器 fetch 和 requests 回退里都把响应 `.slice(0,1200)` / `[:1200]` 截断后再 `json.loads`，本次 Stripe confirm 响应超过 1200 字符（next_action/error），在 char 1195 截断。第二个候选 `foreleg-44-keyword` 的报错是卡被拒（declined/amount limit/issuer），属于支付结果，不是本 bug。
