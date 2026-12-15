@@ -887,6 +887,26 @@
           <label for="liners-auto-bind">导入时自动绑定代理</label>
           <input id="liners-auto-bind" type="checkbox" checked>
 
+          <label for="liners-bind-card">建 Key 后自动绑卡（Paddle card setup，不扣款）</label>
+          <input id="liners-bind-card" type="checkbox" checked>
+          <span class="hint">绑卡走 Billing → Payment method → Paddle "Save card"。需要 headed Chrome（容器内 Xvfb）和可用的美国/干净代理；否则 Paddle 预检会被 Cloudflare 拦截。绑卡失败不撤销注册，Key 仍可用。</span>
+
+          <label for="liners-cards">卡池（每行一张，卡号只在服务端保存）</label>
+          <textarea id="liners-cards" rows="5" spellcheck="false" placeholder="5378xxxxxxxxxxxx----12/28----034----timstone----94612"></textarea>
+          <span class="hint">格式：<code>卡号----MM/YY----CVV----持卡人----邮编</code>（后两项可省，用下面默认值）。留空保存表示保持不变；粘贴新列表整体替换。卡号不会回显到前端，设置页只显示 ****后四位。</span>
+
+          <label for="liners-card-holder">持卡人（卡行未写时使用）</label>
+          <input id="liners-card-holder" value="timstone" autocomplete="off">
+
+          <label for="liners-card-country">账单国家</label>
+          <input id="liners-card-country" value="US" autocomplete="off">
+
+          <label for="liners-card-postal">账单邮编</label>
+          <input id="liners-card-postal" value="94612" autocomplete="off">
+
+          <label for="liners-bind-timeout">等绑卡结果超时（秒）</label>
+          <input id="liners-bind-timeout" type="number" min="30" max="600" step="1" value="150">
+
           <label for="liners-python-bin">注册 worker 解释器</label>
           <input id="liners-python-bin" placeholder="留空自动选择（镜像内 /opt/liner-signup）" autocomplete="off">
 

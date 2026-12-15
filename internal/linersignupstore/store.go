@@ -74,6 +74,13 @@ type Row struct {
 	AccessToken  string    `json:"access_token,omitempty"`
 	EgressIP     string    `json:"egress_ip,omitempty"`
 	KeyedAt      time.Time `json:"keyed_at,omitempty"`
+	// Card binding (Paddle card setup, no charge). Card numbers are never stored.
+	CardBound   bool      `json:"card_bound,omitempty"`
+	CardType    string    `json:"card_type,omitempty"`
+	CardLast4   string    `json:"card_last4,omitempty"`
+	CardError   string    `json:"card_error,omitempty"`
+	BonusState  string    `json:"bonus_state,omitempty"`
+	CardBoundAt time.Time `json:"card_bound_at,omitempty"`
 
 	// Error is the last failure reason. It never contains credentials.
 	Error string `json:"error,omitempty"`
@@ -123,6 +130,18 @@ type Settings struct {
 	// PythonBin optionally overrides the worker interpreter (absolute path wins).
 	PythonBin string `json:"python_bin,omitempty"`
 
+	// BindCard runs Paddle card setup after the API key is created. It is
+	// optional and non-fatal: a failed bind leaves the row Keyed with CardError.
+	BindCard bool `json:"bind_card"`
+	// CardLines is the card pool, one line per card:
+	//   number----MM/YY----CVV[----cardholder[----postal]]
+	CardLines []string `json:"card_lines,omitempty"`
+	// Cardholder / CardCountry / CardPostal fill the Paddle billing form.
+	Cardholder     string `json:"cardholder,omitempty"`
+	CardCountry    string `json:"card_country,omitempty"`
+	CardPostal     string `json:"card_postal,omitempty"`
+	BindTimeoutSec int    `json:"bind_timeout_sec,omitempty"`
+
 	// EntryURL is the promotion entry short link. The worker visits it first and
 	// follows the redirect to /redeem?code=..., so the gift credit is attached
 	// to the same session. Empty keeps the default link.
@@ -151,6 +170,11 @@ func DefaultSettings() Settings {
 		KeyName:           "liner-reg",
 		EntryURL:          "https://hey.liner.com/azr7vwx",
 		PaceScale:         1,
+		BindCard:          true,
+		Cardholder:        "timstone",
+		CardCountry:       "US",
+		CardPostal:        "94612",
+		BindTimeoutSec:    150,
 		AutoBindProxy:     true,
 		RedeemPath:        "/redeem",
 	}
@@ -259,6 +283,18 @@ func mergeSettings(in Settings) Settings {
 	}
 	if in.EntryURL == "" {
 		in.EntryURL = def.EntryURL
+	}
+	if in.Cardholder == "" {
+		in.Cardholder = def.Cardholder
+	}
+	if in.CardCountry == "" {
+		in.CardCountry = def.CardCountry
+	}
+	if in.CardPostal == "" {
+		in.CardPostal = def.CardPostal
+	}
+	if in.BindTimeoutSec <= 0 {
+		in.BindTimeoutSec = def.BindTimeoutSec
 	}
 	return in
 }

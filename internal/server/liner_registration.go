@@ -81,6 +81,11 @@ type linerRowView struct {
 	PromoExpiresAt string     `json:"promoExpiresAt,omitempty"`
 	PromoError     string     `json:"promoError,omitempty"`
 	EgressIP       string     `json:"egressIp,omitempty"`
+	CardBound      bool       `json:"cardBound"`
+	CardType       string     `json:"cardType,omitempty"`
+	CardLast4      string     `json:"cardLast4,omitempty"`
+	CardError      string     `json:"cardError,omitempty"`
+	BonusState     string     `json:"bonusState,omitempty"`
 	Error          string     `json:"error,omitempty"`
 	Attempts       int        `json:"attempts,omitempty"`
 	CreatedAt      time.Time  `json:"createdAt"`
@@ -108,6 +113,11 @@ func linerViewRow(r linersignupstore.Row) linerRowView {
 		PromoExpiresAt: r.PromoExpiresAt,
 		PromoError:     r.PromoError,
 		EgressIP:       r.EgressIP,
+		CardBound:      r.CardBound,
+		CardType:       r.CardType,
+		CardLast4:      r.CardLast4,
+		CardError:      r.CardError,
+		BonusState:     r.BonusState,
 		Error:          r.Error,
 		Attempts:       r.Attempts,
 		CreatedAt:      r.CreatedAt,
@@ -203,6 +213,12 @@ type linerJob struct {
 	RequestTimeoutSec int     `json:"request_timeout_sec,omitempty"`
 	PaceScale         float64 `json:"pace_scale"`
 	EntryURL          string  `json:"entry_url,omitempty"`
+	BindCard          bool    `json:"bind_card"`
+	CardLine          string  `json:"card_line,omitempty"`
+	Cardholder        string  `json:"cardholder,omitempty"`
+	CardCountry       string  `json:"card_country,omitempty"`
+	CardPostal        string  `json:"card_postal,omitempty"`
+	BindTimeoutSec    int     `json:"bind_timeout_sec,omitempty"`
 	PlatformBase      string  `json:"platform_base,omitempty"`
 	MailBase          string  `json:"mail_base,omitempty"`
 	RedeemPath        string  `json:"redeem_path,omitempty"`
@@ -232,6 +248,11 @@ type linerWorkerResult struct {
 	RefreshToken   string           `json:"refresh_token"`
 	AccessToken    string           `json:"access_token"`
 	EgressIP       string           `json:"egress_ip"`
+	CardBound      bool             `json:"card_bound"`
+	CardType       string           `json:"card_type"`
+	CardLast4      string           `json:"card_last4"`
+	CardError      string           `json:"card_error"`
+	BonusState     string           `json:"bonus_state"`
 	Stage          string           `json:"stage"`
 	Error          string           `json:"error"`
 	Elapsed        float64          `json:"elapsed"`
@@ -478,6 +499,12 @@ func (m *linerManager) startRows(ids []string, concurrency int, settings linersi
 			RequestTimeoutSec: settings.RequestTimeoutSec,
 			PaceScale:         settings.PaceScale,
 			EntryURL:          settings.EntryURL,
+			BindCard:          settings.BindCard,
+			CardLine:          linerCardForRow(settings.CardLines, row.ID),
+			Cardholder:        settings.Cardholder,
+			CardCountry:       settings.CardCountry,
+			CardPostal:        settings.CardPostal,
+			BindTimeoutSec:    settings.BindTimeoutSec,
 			PlatformBase:      settings.PlatformBase,
 			MailBase:          settings.MailBase,
 			RedeemPath:        settings.RedeemPath,
@@ -598,11 +625,25 @@ func (m *linerManager) runOne(ctx context.Context, id string, job linerJob) {
 		r.RefreshToken = res.RefreshToken
 		r.AccessToken = res.AccessToken
 		r.EgressIP = res.EgressIP
+		r.CardBound = res.CardBound
+		r.CardType = res.CardType
+		r.CardLast4 = res.CardLast4
+		r.CardError = res.CardError
+		r.BonusState = res.BonusState
+		if res.CardBound {
+			r.CardBoundAt = now
+		}
 		r.KeyedAt = now
 		r.Stage = "done"
 	})
 	m.addLog("ok", job.Email, fmt.Sprintf("注册完成，余额 %s，Key %s…%s",
 		orDash(res.BalanceDisplay), linerKeyPrefix(res.APIKey), "…"))
+	if res.CardBound {
+		m.addLog("ok", job.Email, fmt.Sprintf("绑卡成功 %s ****%s",
+			orDash(res.CardType), res.CardLast4))
+	} else if res.CardError != "" {
+		m.addLog("warn", job.Email, "绑卡失败（账号已注册）: "+res.CardError)
+	}
 }
 
 func (m *linerManager) dropRunning(id string) {
@@ -772,6 +813,13 @@ func (s *Server) linerSettingsView() map[string]any {
 		"autoBindProxy":      set.AutoBindProxy,
 		"pythonBin":          set.PythonBin,
 		"entryUrl":           set.EntryURL,
+		"bindCard":           set.BindCard,
+		"cardCount":          len(set.CardLines),
+		"cards":              linerCardMasks(set.CardLines),
+		"cardholder":         set.Cardholder,
+		"cardCountry":        set.CardCountry,
+		"cardPostal":         set.CardPostal,
+		"bindTimeoutSec":     set.BindTimeoutSec,
 		"platformBase":       set.PlatformBase,
 		"mailBase":           set.MailBase,
 		"redeemPath":         set.RedeemPath,
@@ -1073,6 +1121,12 @@ func (s *Server) apiLinerSaveSettings(w http.ResponseWriter, r *http.Request) {
 		AutoBindProxy     *bool    `json:"autoBindProxy"`
 		PythonBin         *string  `json:"pythonBin"`
 		EntryURL          *string  `json:"entryUrl"`
+		BindCard          *bool    `json:"bindCard"`
+		Cards             []string `json:"cards"`
+		Cardholder        *string  `json:"cardholder"`
+		CardCountry       *string  `json:"cardCountry"`
+		CardPostal        *string  `json:"cardPostal"`
+		BindTimeoutSec    *int     `json:"bindTimeoutSec"`
 		PlatformBase      *string  `json:"platformBase"`
 		MailBase          *string  `json:"mailBase"`
 		RedeemPath        *string  `json:"redeemPath"`
@@ -1143,6 +1197,24 @@ func (s *Server) apiLinerSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if in.EntryURL != nil {
 		set.EntryURL = strings.TrimSpace(*in.EntryURL)
 	}
+	if in.BindCard != nil {
+		set.BindCard = *in.BindCard
+	}
+	if in.Cards != nil {
+		set.CardLines = normalizeCardLines(in.Cards)
+	}
+	if in.Cardholder != nil {
+		set.Cardholder = strings.TrimSpace(*in.Cardholder)
+	}
+	if in.CardCountry != nil {
+		set.CardCountry = strings.ToUpper(strings.TrimSpace(*in.CardCountry))
+	}
+	if in.CardPostal != nil {
+		set.CardPostal = strings.TrimSpace(*in.CardPostal)
+	}
+	if in.BindTimeoutSec != nil {
+		set.BindTimeoutSec = *in.BindTimeoutSec
+	}
 	if in.PlatformBase != nil {
 		set.PlatformBase = strings.TrimRight(strings.TrimSpace(*in.PlatformBase), "/")
 	}
@@ -1165,6 +1237,58 @@ func (s *Server) apiLinerSaveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.linerSettingsView())
+}
+
+// normalizeCardLines removes comments/empty lines/duplicates from the card pool.
+func normalizeCardLines(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, raw := range in {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if seen[line] {
+			continue
+		}
+		seen[line] = true
+		out = append(out, line)
+	}
+	return out
+}
+
+// linerCardMasks projects the card pool without revealing the PAN/CVV.
+func linerCardMasks(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		parts := strings.Split(line, "----")
+		digits := strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, parts[0])
+		if len(digits) >= 4 {
+			out = append(out, "****"+digits[len(digits)-4:])
+		} else {
+			out = append(out, "****")
+		}
+	}
+	return out
+}
+
+// linerCardForRow deterministically assigns a card by row id so parallel runs
+// spread across the pool without sharing mutable state.
+func linerCardForRow(cards []string, rowID string) string {
+	if len(cards) == 0 {
+		return ""
+	}
+	var h uint32 = 2166136261
+	for i := 0; i < len(rowID); i++ {
+		h ^= uint32(rowID[i])
+		h *= 16777619
+	}
+	return cards[int(h%uint32(len(cards)))]
 }
 
 // apiLinerExport writes finished accounts as "email<TAB>apiKey<TAB>balance".

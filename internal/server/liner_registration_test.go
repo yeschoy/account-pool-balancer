@@ -79,6 +79,8 @@ print(json.dumps({
   "promo": {"amount": 20000000, "amountDisplay": "$20.000000", "label": "Test Promo",
             "expiresAt": "2026-12-28T00:00:00Z"},
   "promo_error": "", "refresh_token": "rt", "access_token": "at",
+  "card_bound": True, "card_type": "mastercard", "card_last4": "1879",
+  "card_error": "", "bonus_state": "OFFER",
   "egress_ip": job.get("entry_url", ""), "stage": "done", "error": ""
 }))
 `
@@ -119,6 +121,10 @@ print(json.dumps({
 	if got.KeyID != "key_1" || got.UserID != "usr_1" || got.AccountID != "acct_1" {
 		t.Fatalf("ids lost: %+v", got)
 	}
+	if !got.CardBound || got.CardType != "mastercard" || got.CardLast4 != "1879" ||
+		got.BonusState != "OFFER" || got.CardError != "" {
+		t.Fatalf("card state lost: %+v", got)
+	}
 	if len(m.Logs()) == 0 {
 		t.Fatal("no progress logs captured")
 	}
@@ -126,6 +132,31 @@ print(json.dumps({
 	n, err = m.startRows([]string{row.ID}, 1, set)
 	if err != nil || n != 0 {
 		t.Fatalf("keyed row restarted: %d %v", n, err)
+	}
+}
+
+func TestLinerCardHelpers(t *testing.T) {
+	lines := normalizeCardLines([]string{
+		"  ",
+		"# comment",
+		"5378727166231879----12/28----034----timstone----94612",
+		"5378727166231879----12/28----034----timstone----94612",
+		"4633433883347213----05/28----913",
+	})
+	if len(lines) != 2 {
+		t.Fatalf("normalized = %v", lines)
+	}
+	masks := linerCardMasks(lines)
+	if len(masks) != 2 || masks[0] != "****1879" || masks[1] != "****7213" {
+		t.Fatalf("masks = %v", masks)
+	}
+	a := linerCardForRow(lines, "row-1")
+	b := linerCardForRow(lines, "row-1")
+	if a != b || a == "" {
+		t.Fatalf("assignment not deterministic: %q %q", a, b)
+	}
+	if linerCardForRow(nil, "row-1") != "" {
+		t.Fatal("empty pool should yield empty card")
 	}
 }
 

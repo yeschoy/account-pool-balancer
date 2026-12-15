@@ -86,16 +86,21 @@ function renderLinerRows(rows) {
     const proxy = r.proxyBound
       ? `<span class="small" title="${linerEsc(r.proxyLabel)}">${linerEsc(r.proxyLabel.split('@').pop())}</span>`
       : '<span class="muted">直连</span>';
+    const card = r.cardBound
+      ? `<br><span class="ok small">已绑卡 ${linerEsc(r.cardType || 'card')} ****${linerEsc(r.cardLast4 || '')}</span>`
+      : '';
     const key = r.hasKey
       ? `<code class="small">${linerEsc(r.keyPrefix)}…</code><br>`
         + `<span class="muted small">${linerEsc(r.balanceDisplay || '')}`
-        + `${r.promoDisplay ? ' · promo ' + linerEsc(r.promoDisplay) : ''}</span>`
+        + `${r.promoDisplay ? ' · promo ' + linerEsc(r.promoDisplay) : ''}</span>${card}`
       : (r.hasSession ? '<span class="muted small">有会话 · 无 Key</span>' : '<span class="muted">—</span>');
     const note = r.error
       ? `<span class="error small">${linerEsc(r.error)}</span>`
-      : (r.promoError
-        ? `<span class="warn small">promo: ${linerEsc(r.promoError)}</span>`
-        : (r.egressIp ? `<span class="muted small">${linerEsc(r.egressIp)}</span>` : ''));
+      : (r.cardError
+        ? `<span class="warn small">绑卡: ${linerEsc(r.cardError)}</span>`
+        : (r.promoError
+          ? `<span class="warn small">promo: ${linerEsc(r.promoError)}</span>`
+          : (r.egressIp ? `<span class="muted small">${linerEsc(r.egressIp)}</span>` : '')));
     const canRun = r.status === 'queued' || r.status === 'failed' || r.status === 'cancelled';
     const busy = r.status === 'running' || r.status === 'waiting' || r.status === 'verified';
     return `<tr>
@@ -194,6 +199,19 @@ async function loadLinerSettings() {
     set('liners-mail-base', settings.mailBase || '');
     set('liners-redeem-path', settings.redeemPath || '/redeem');
     set('liners-python-bin', settings.pythonBin || '');
+    set('liners-card-holder', settings.cardholder || 'timstone');
+    set('liners-card-country', settings.cardCountry || 'US');
+    set('liners-card-postal', settings.cardPostal || '94612');
+    set('liners-bind-timeout', settings.bindTimeoutSec ?? 150);
+    const bind = document.getElementById('liners-bind-card');
+    if (bind) bind.checked = settings.bindCard !== false;
+    const cardsEl = document.getElementById('liners-cards');
+    if (cardsEl && document.activeElement !== cardsEl) {
+      cardsEl.value = '';
+      cardsEl.placeholder = settings.cardCount
+        ? `已保存 ${settings.cardCount} 张卡（${(settings.cards || []).join(', ')}）。粘贴新列表可整体替换。`
+        : '5378xxxxxxxxxxxx----12/28----034----timstone----94612';
+    }
     const redeem = document.getElementById('liners-redeem');
     if (redeem) redeem.checked = settings.redeemPromo !== false;
     const auto = document.getElementById('liners-auto-bind');
@@ -235,6 +253,11 @@ function linerCollectSettings(includeProxies) {
     paceScale: Number(val('liners-pace-scale')),
     autoBindProxy: document.getElementById('liners-auto-bind')?.checked !== false,
     pythonBin: val('liners-python-bin').trim(),
+    bindCard: document.getElementById('liners-bind-card')?.checked !== false,
+    cardholder: val('liners-card-holder').trim(),
+    cardCountry: val('liners-card-country').trim().toUpperCase() || 'US',
+    cardPostal: val('liners-card-postal').trim(),
+    bindTimeoutSec: Number(val('liners-bind-timeout')) || 150,
     entryUrl: val('liners-entry-url').trim(),
     platformBase: val('liners-platform-base').trim(),
     mailBase: val('liners-mail-base').trim(),
@@ -249,6 +272,9 @@ function linerCollectSettings(includeProxies) {
     const text = el ? el.value.trim() : '';
     if (text) out.proxies = text.split('\n').map((s) => s.trim()).filter(Boolean);
   }
+  const cardsEl = document.getElementById('liners-cards');
+  const cardsText = cardsEl ? cardsEl.value.trim() : '';
+  if (cardsText) out.cards = cardsText.split('\n').map((s) => s.trim()).filter(Boolean);
   return out;
 }
 
@@ -390,6 +416,11 @@ function initLinerPage() {
       if (px && payload.proxies) {
         px.value = '';
         px.placeholder = `已保存 ${r.proxyPoolCount} 个代理（凭据不回显）。`;
+      }
+      const cardsEl = document.getElementById('liners-cards');
+      if (cardsEl && payload.cards) {
+        cardsEl.value = '';
+        cardsEl.placeholder = `已保存 ${r.cardCount} 张卡（${(r.cards || []).join(', ')}）。`;
       }
       toast('已保存');
     } catch (e) {

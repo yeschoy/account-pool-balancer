@@ -77,7 +77,7 @@ RUN chmod -R a+rX /usr/local/share/altapi-signup
 # 同一 Turnstile token，requests(LibreSSL) 提交 403 HUMAN_VERIFICATION_FAILED，
 # curl_cffi(impersonate=chrome) 才 200。因此注册流程必须走这个 venv。
 RUN python3 -m venv /opt/liner-signup \
-    && /opt/liner-signup/bin/pip install --no-cache-dir curl_cffi requests
+    && /opt/liner-signup/bin/pip install --no-cache-dir curl_cffi requests playwright
 COPY tools/liner/ /usr/local/share/liner-signup/
 RUN chmod -R a+rX /usr/local/share/liner-signup
 

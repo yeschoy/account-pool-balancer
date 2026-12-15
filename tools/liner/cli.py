@@ -49,7 +49,8 @@ def read_lines(path: str) -> list:
     return out
 
 
-def run_single(args, email: str, mailbox: str, proxy: str) -> dict:
+def run_single(args, email: str, mailbox: str, proxy: str, card_index: int = 0) -> dict:
+    card_lines = read_lines(args.cards) if getattr(args, "cards", "") else []
     payload = {
         "email": email,
         "mailbox_url": mailbox,
@@ -70,6 +71,14 @@ def run_single(args, email: str, mailbox: str, proxy: str) -> dict:
         "entry_url": args.entry_url,
         "mail_base": args.mail_base,
         "redeem_path": args.redeem_path,
+        "bind_card": not getattr(args, "no_bind_card", False),
+        "card_line": getattr(args, "card_line", ""),
+        "card_lines": card_lines,
+        "card_index": card_index,
+        "cardholder": getattr(args, "card_holder", ""),
+        "card_country": getattr(args, "card_country", "US"),
+        "card_postal": getattr(args, "card_postal", ""),
+        "bind_timeout_sec": getattr(args, "bind_timeout", 150),
     }
     prefix = "[%s] " % email
 
@@ -107,7 +116,7 @@ def cmd_batch(args):
         else:
             email, mailbox = line.split("----", 1)
             proxy = proxies[idx % len(proxies)] if proxies else ""
-            res = run_single(args, email.strip(), mailbox.strip(), proxy)
+            res = run_single(args, email.strip(), mailbox.strip(), proxy, card_index=idx)
             res.setdefault("proxy", mask_proxy(proxy))
         with lock:
             results.append(res)
@@ -191,6 +200,13 @@ def main():
                        help="活动入口短链（默认 https://hey.liner.com/azr7vwx）；先访问它解析落地 code")
         p.add_argument("--mail-base", default="")
         p.add_argument("--redeem-path", default="/redeem")
+        p.add_argument("--no-bind-card", action="store_true", help="跳过注册后的 Paddle 绑卡")
+        p.add_argument("--card-line", default="", help="单张卡：卡号----MM/YY----CVV[----持卡人[----邮编]]")
+        p.add_argument("--cards", default="", help="卡池文件（每行一张卡，格式同 --card-line）")
+        p.add_argument("--card-holder", default="", help="持卡人姓名（卡行未写时使用，默认 timstone）")
+        p.add_argument("--card-country", default="US")
+        p.add_argument("--card-postal", default="", help="账单邮编（卡行未写时使用，默认 94612）")
+        p.add_argument("--bind-timeout", type=int, default=150)
         if not batch:
             p.add_argument("--email", required=True)
             p.add_argument("--mailbox", required=True)

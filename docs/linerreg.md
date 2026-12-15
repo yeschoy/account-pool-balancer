@@ -46,6 +46,42 @@
 6. **promo 额度不是长期保证**：`LNR-PW6Y-JAZD` 在 2026-12-15 实测每个新账号 `$20`、14 天过期；以实际 `balance` 为准。promo 领取失败不影响注册成功（记录在 `promoError`）。
 7. **余额接口需要会话而不是 API Key**：`/api/billing/*` 依赖 `access_token`；注册机已把 `refresh_token` 存入候选行（0600 明文），供未来号池额度刷新使用，当前没有刷新 UI/调度。
 
+
+## 二点五、绑卡（Paddle card setup，2026-12-15 实测）
+
+Liner Billing 页的 「Payment method」 按钮会：
+
+1. `POST https://platform.liner.com/api/billing/payment-method/register`（带 Liner 会话 cookie）
+   → `{"checkoutUrl":"https://app.liner.com/?_ptxn=txn_...","transactionId":"txn_..."}`。
+2. 前端用 Paddle.js 打开 inline checkout（iframe `buy.paddle.com/checkout/che_...`）。
+   该 checkout 是 **card setup only**：按钮文案是 **Save card**，页面没有金额，不扣款。
+3. 表单字段：`cardHolder`、`cardNumber`、`expiry`（MM/YY）、`cvv`、`countryCode`（Paddle 原生 select，默认美国）、`postcode`。
+4. 点 Save card 前 Paddle 会先算税；过早点击会出现 `Tax calculated! Click 'Save card' to try again.`，需要再点一次。
+5. 提交后 `POST checkout-service.paddle.com/transaction-checkout/che_.../pay`。
+   若卡需要 3DS，会进入 `We are contacting your bank...` / `authentication-devices.checkout.com` → `api.checkout.com/3ds/sid_...`，
+   自动（frictionless）完成后回到 Paddle；本模块等待它完成，不做人工 OTP。
+6. 成功后 `GET /api/billing/payment-method` 从 `{"registered":false}` 变成
+   `{"registered":true,"type":"card","cardType":"mastercard","cardLast4":"1879"}`（示例值来自 HAR）。
+7. 绑卡不等于首充：`GET /api/promotions/first-payment-bonus/me` 在绑卡后仍是 `state:"OFFER"`，
+   `grantAmount=10000000`（$10）、`minChargeAmount=10000000`；需要实际充值/扣款才会触发，绑卡本身不发 $10。
+
+### 实现与硬约束
+
+- 控制台设置页新增：`bindCard`、`cards`（卡池）、`cardholder`、`cardCountry`、`cardPostal`、`bindTimeoutSec`；
+  候选行新增 `cardBound/cardType/cardLast4/cardError/bonusState`。绑卡失败**不撤销注册**，行仍为 `keyed`，只记录 `cardError`。
+- 卡池每行：`卡号----MM/YY----CVV----持卡人----邮编`（后两项可省）。卡号/CVV 只保存于 `<data>/liner-signup.json`（0600），
+  控制台只回掩码；设置页不回显卡号。随机按候选行 id 哈希分配卡，尽量让并发任务分散到不同卡。
+- worker 在注册完成后用 Liner `access_token/refresh_token` 启动 **headed Chrome**（Linux 容器里自动起 Xvfb），
+  填表并提交；卡绑定需要可用的美国/干净代理（设置页代理池；Go 会为每行固定一个并传给 worker）。
+- 实测 Cloudflare 行为：同一请求在 **headless Chrome**、**OVH 直连 headed Chrome** 下，`POST .../pay` 的 preflight 都被
+  Cloudflare 403（浏览器 console 报 CORS blocked / ERR_FAILED）；**美国住宅代理（zooproxy）+ headed Chrome** 下 preflight 通过。
+  所以线上必须同时满足 headed Chrome 和可用代理，否则 cardError 会提示 Paddle 预检被拦截。
+- 浏览器依赖：Liner worker venv 增加 `playwright`；镜像已有 Chrome/Xvfb（与 Mistral worker 复用）。
+- 测试边界：已完整验证到 Paddle 表单和 `POST .../pay`；用 HAR 中卡和线上配置卡分别测试，Paddle 都返回
+  `401 transaction-checkout-payment-error`（“We are unable to take payment...”），因此**真实绑卡成功尚未完成验收**，
+  需要用户提供一张在当前代理出口可用的卡（或更换卡池）后再跑一轮确认 `registered:true`。
+- 代理补充：zooproxy 在 OVH 上可正常工作（`curl_cffi` proxy 实测出口为美国 IP），卡绑定走同一代理池；本机 IP 仍被网关拒绝。
+
 ## 三、代理
 
 - 注册机设置页可填代理池；一个账号导入/启动时按最小负载绑定一个代理并写入该行，重试沿用同一出口。
@@ -118,6 +154,6 @@ stderr：进度日志；`STAGE <name> <message>` 行用于控制台进度。
 
 - **真实注册 4 个试用 iCloud 账号**：四个均拿到 `sk_live_...` Key、`$20.000000` promo、`balance=20000000`（router/searchApi 可用，modelApi=0）。前 3 个分别经独立 worker 与控制台 API（Go 子进程 worker）；第 4 个按新入口流程注册，日志显示 `[entry] 经活动入口 hey.liner.com/azr7vwx 进入，落地 code=LNR-PW6Y-JAZD`、`[entry] 入口优惠 $20.000000`，建 Key 后实际领取 `$20.000000`。该次首个 Turnstile token 被拒（403 `HUMAN_VERIFICATION_FAILED`），自动换新 token 后第 2 次成功，证明换 token 重试有效。
 - **推理验证**：用拿到的 Key 调 `/api/v1/models` 与 `/api/v1/chat/completions`（`liner-gemini-router-1.0`），返回正常。
-- **Go 测试**：`go test ./internal/config ./internal/linersignupstore ./internal/server` 通过；`internal/server/pool_navigation_web_test.js` 通过（16 个池）。
+- **Go 测试**：`go test ./internal/config ./internal/linersignupstore ./internal/server` 通过；`internal/server/pool_navigation_web_test.js` 通过（17 个池）。
 - **浏览器操作**：本地启动服务，登录后切到 Liner 标签，页面落在 `#linerreg`；账号行显示；进入「Liner 注册设置」保存 `paceScale=0.7`，刷新页面后值保留、打码令牌仍显示掩码，无新增业务 JS 报错。
 - **未做**：没有部署到线上，没有加 Liner 推理号池，没有接入额度刷新/自动入池；提供的 zooproxy 代理因 IP 白名单在本机不可用，未做代理出口实测。

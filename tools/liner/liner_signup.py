@@ -382,6 +382,17 @@ class LinerConfig:
     mail_base: str = ""
     mail_api_base: str = ""
     redeem_path: str = DEFAULT_REDEEM_PATH
+    # 绑卡（Paddle card setup only，不扣款）。卡池每行：
+    #   卡号----MM/YY----CVV[----持卡人[----邮编]]
+    # Go 控制台一般直接传单张 card_line；CLI 也可以传 card_lines + card_index。
+    bind_card: bool = True
+    card_line: str = ""
+    card_lines: list = field(default_factory=list)
+    card_index: int = 0
+    cardholder: str = ""
+    card_country: str = "US"
+    card_postal: str = ""
+    bind_timeout_sec: int = 150
     log: Callable = field(default=_noop, repr=False)
     progress: Callable = field(default=_noop, repr=False)
 
@@ -397,9 +408,11 @@ class LinerConfig:
         if "mail_api_base" in d and d["mail_api_base"]:
             f["mail_base"] = d["mail_api_base"]
         for k in ("captcha_attempts", "mail_timeout_sec", "mail_poll_sec",
-                  "request_timeout_sec"):
+                  "request_timeout_sec", "card_index", "bind_timeout_sec"):
             if k in f:
                 f[k] = int(f[k])
+        if "bind_card" in f:
+            f["bind_card"] = bool(f["bind_card"])
         if "pace_scale" in f:
             f["pace_scale"] = float(f["pace_scale"])
         if "redeem_promo" in f:
@@ -770,6 +783,51 @@ def register(cfg: LinerConfig) -> dict:
     except Exception:
         pass
 
+    card_bound = False
+    card_type = ""
+    card_last4 = ""
+    card_error = ""
+    bonus_state = ""
+    payment_method = {}
+    if cfg.bind_card:
+        card_line = (cfg.card_line or "").strip()
+        if not card_line and cfg.card_lines:
+            try:
+                idx = int(cfg.card_index or 0) % len(cfg.card_lines)
+                card_line = str(cfg.card_lines[idx] or "").strip()
+            except Exception:
+                card_line = ""
+        if card_line:
+            progress("bind_card", "绑定支付卡（Paddle Save card，不扣款）")
+            try:
+                from liner_bind import bind_card as _bind_card
+                br = _bind_card({
+                    "email": email,
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "card_line": card_line,
+                    "holder": cfg.cardholder or "",
+                    "country": cfg.card_country or "US",
+                    "postal": cfg.card_postal or "",
+                    "proxy": chosen or cfg.proxy or "",
+                    "timeout_sec": cfg.bind_timeout_sec or 150,
+                }, log=log, progress=progress)
+                card_bound = bool(br.get("card_bound"))
+                card_type = str(br.get("card_type") or "")
+                card_last4 = str(br.get("card_last4") or "")
+                card_error = str(br.get("card_error") or "")
+                payment_method = br.get("payment_method") or {}
+                bonus_state = str((br.get("bonus") or {}).get("state") or "")
+                if card_bound:
+                    log("[bind] 已绑卡 %s ****%s" % (card_type or "card", card_last4))
+                else:
+                    log("[bind] 绑卡失败（账号仍注册成功）: %s" % card_error[:200])
+            except Exception as e:
+                card_error = str(e)[:300]
+                log("[bind] 绑卡异常（账号仍注册成功）: %s" % card_error)
+        else:
+            log("[bind] 未配置卡池，跳过绑卡")
+
     progress("done", "注册完成")
     usable = balance.get("usableByProduct") or {}
     return {
@@ -805,6 +863,12 @@ def register(cfg: LinerConfig) -> dict:
         "refresh_token": refresh_token,
         "access_token": access_token,
         "egress_ip": egress_ip,
+        "card_bound": card_bound,
+        "card_type": card_type,
+        "card_last4": card_last4,
+        "card_error": card_error,
+        "payment_method": payment_method,
+        "bonus_state": bonus_state,
         "proxy": mask_proxy(chosen),
         "request_id": request_id,
         "elapsed": round(time.time() - started, 1),
