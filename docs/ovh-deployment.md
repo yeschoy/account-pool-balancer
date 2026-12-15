@@ -207,6 +207,16 @@
 - 回退：把 `deploy-image.override.yml` 的 image 改回 `account-pool-balancer:rollback-20261214T221920Z`，沿原 Compose `up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后写入。旧镜像标签保留；新镜像标签 `account-pool-balancer:release-f79d513-20261214T223500Z`。
 - 未做：尚未用管理员会话在真实浏览器点击 Liner 注册机/设置页并跑一次线上注册（本轮验证到公网页面/静态资源、容器路由与 worker 依赖；真实注册链路在本地同代码已跑通 4 个试用账号）。未新增 Liner 推理号池/自动入池。生产 `bothpools` 未提交改动仍不在 origin/master（本轮仅补了配置兼容字段）；下次从 origin 重新构建前应先收编这些改动或继续以生产发布目录为底。
 
+## Liner 注册机绑卡上线（2026-12-15 06:13 UTC，befc005+bothpools）
+
+- 目标：在 Liner 注册机加入可选 Paddle 绑卡（card setup only，不扣款），设置页支持 `bindCard`、卡池 `cards`、持卡人/国家/邮编/超时，候选行记录 `cardBound/cardType/cardLast4/cardError/bonusState`；绑卡失败不撤销注册。提交 `befc005` 已推送 origin/master（基于 `3a70d0e`）。
+- 构建源：以线上发布目录 `20261214T223500Z-f79d513-over-bothpools` 为底复制 `20261215T061118Z-befc005-over-bothpools`，只覆盖本次 Liner 文件；`index.html`/`Dockerfile` 用补丁叠加，保留 bothpools 的 Mistral 改动（如 PySocks）。构建镜像 `account-pool-balancer:release-befc005-20261215T061118Z`，最终带 `org.opencontainers.image.revision=befc005+bothpools` 标签；旧镜像保留为 `rollback-20261215T061118Z`（`f79d513+bothpools`）。
+- 切换：**06:13:43.887** 停旧，**06:13:44.269** 开始一致备份，`data.tgz` 91,816,759 字节（SHA256 前16位 `b31e544b6bd440b4`，`gzip -t` 通过，含 `.env`/compose/override/config），存 `/home/ubuntu/backups/account-pool-balancer/20261215T061118Z-befc005-card-binding/`（0700）；**06:13:46.842** 备份完成，**06:13:47.163** 新实例启动。为补齐 revision 标签，**06:14:59.567–06:15:00.184** 重建并 force-recreate，最终容器 healthy、0 重启、非 OOM、1000:1000、8GiB。
+- 验收：`ai-internal` 双别名保留，`new-api` 到 `account-pool-balancer:8790/healthz` 与 `opendesign-balancer:8790/healthz` 均 `{"ok":true}`；宿主机/公网 `https://ods.yeschoy.io/healthz` 200；公网 `/assets/liner.js` SHA256 前16位 `c5631e31004780a2` 与容器内资源一致（含 `cardBound/bindCard`）；未登录 `/api/liner/settings` 401；`config.json` SHA256 前16位 `db60941500e27bac`，386 账号 / 23 下游 Key / revision 7360 保留；新镜像 `/opt/liner-signup` 可 `import playwright, curl_cffi` 且 `/usr/local/share/liner-signup/liner_bind.py`、Chrome 157、Xvfb 均存在。
+- 绑卡实测边界：本地和 OVH 直连、headless Chrome 下 Paddle `POST .../pay` 预检被 Cloudflare 403；在 OVH 用美国 zooproxy + headed Chrome（Xvfb）预检通过并到达 Paddle 支付接口。用 HAR 卡和线上配置卡分别测试，Paddle 均返回 `401 transaction-checkout-payment-error`（“We are unable to take payment...”），**尚未验证到 `registered:true` 的成功绑卡**；需要在线上控制台添加一张 Paddle 可接受的卡后复测。线上 `data/liner-signup.json` 当前不存在（0 个 Liner 候选），因此本版本不会自动发起绑卡。
+- 回退：把 `deploy-image.override.yml` 的 image 改回 `account-pool-balancer:rollback-20261215T061118Z`，沿原 Compose `up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后写入。
+- 未做：线上未用管理员会话实际点击 Liner 设置/注册并完成真实卡绑定；未新增 Liner 推理号池/自动入池。仍有 bothpools 生产独有改动未收编到 origin/master，后续继续以生产发布目录为底叠加。
+
 ## Factory 协议兼容补强：beta 过滤、thinking 规范化、订阅状态（2026-12-02 05:12 UTC，37622e2）
 
 - 内容见 `docs/factory-pool.md` 首节（对照 cpa-plugin-factory-droid v0.4.2）。只提交 Factory 相关 17 个文件；工作区其它未提交改动（Mistral、searchgateway、websearch 等）不在本提交内。提交前在干净 worktree 跑 `go vet ./...` 与 `go test ./...` 全通过。
