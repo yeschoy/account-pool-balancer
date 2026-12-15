@@ -38,6 +38,13 @@
 公网验收分别记录时间。必要验收通过立即告知用户，再补最小部署记录，
 不要让写文档或提交耗时变成用户等待上线结果的时间。只改记录不重新部署。
 
+**产物清理（用户明确要求，2026-12-16）**：每次部署验收通过并反馈后，及时清理
+本次产生的构建/部署临时产物：新建的 release 构建源副本（生产独有改动仍以保留的
+运行基线发布目录为准）、服务器 `/tmp` 的构建日志/上传补丁/临时脚本、本地临时
+worktree 与调试文件。正式数据备份、回退镜像、运行镜像、部署记录与 Trellis
+记录保留。清理前核对绝对路径，不触碰线上数据；仍需保留的临时产物登记
+`_tmp_artifacts.md`。清理不得省略备份与回退保护。
+
 ## Mistral 注册失败修复：Xvfb 被按进程组杀掉后残留死 socket（2026-12-15 19:29 UTC，6e536e4）
 
 - 现场：2026-12-16 03:22（北京时间）候选 `shakers-flyover.4u@icloud.com` 注册失败，日志 `TargetClosedError: BrowserType.launch` / `Missing X server or $DISPLAY`。容器内 `/tmp/.X99-lock` 记录的 PID 9504 已不在、`/tmp/.X11-unix/X99` 为死 socket、无 Xvfb 进程、镜像无 `xdpyinfo`；该候选日志无 `[display]` 行，说明 worker 复用了死显示。根因：Go `setupMistralCmd` 以 `Setpgid` 启 worker 并在取消/超时时 `kill(-pid, SIGKILL)`，Xvfb 继承 worker 进程组被一并杀掉；`_probe_display()` 在无 `xdpyinfo` 时直接返回 True，死 socket 被当作可用。
@@ -47,6 +54,7 @@
 - 验收：`ai-internal` 双别名保留 `account-pool-balancer`、`opendesign-balancer`；`new-api` 容器经 bash `/dev/tcp` 到两个别名 `/healthz` 均 `{"ok":true}`（该容器无 curl）；公网 `https://ods.yeschoy.io/healthz` 200；`config.json` 386 账号 / 23 下游 Key / 3 导入 Key / revision 7363、Mistral 候选 9 个（8 ready + 1 failed）保留；容器内 `worker.py` SHA256 与发布一致；启动日志无 panic/fatal/error。
 - 修复功能验证（容器内模拟 Go 的进程组取消）：新容器起 worker 模拟进程（`start_new_session` 独立进程组）→ 启动 Xvfb（PID 55，SID=PGID=55，与 worker 进程组不同）→ `kill(-workerPid, SIGKILL)` 后 Xvfb 仍存活、`_probe_display(":99")` 为 True、下一个 worker 直接复用 `:99` 且未重启 Xvfb。
 - 未做：未触发真实 Mistral 注册（不消耗代理/验证码/卡）；失败候选仍为 failed，需在控制台重试。回退：把 `deploy-image.override.yml` 改回 `account-pool-balancer:rollback-20261215T192938Z` 后 `docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后写入。
+- **产物清理**（用户要求，验收后立即执行）：删除本次新增的 release 构建源副本 `20261215T192938Z-6e536e4-over-bothpools`、服务器 `/tmp/build-20261215T192938Z.log` 与 `/tmp/worker_patched_6e536e4.py`、本地 `/tmp` 临时 worker 副本与构建 worktree；保留旧基线发布目录（bothpools 生产独有改动来源）、正式数据备份、运行/回退镜像与部署记录。
 
 ## Mistral DeepSeek 未传思考等级时发送 none（2026-12-11 16:17 UTC，fc85b19）
 
