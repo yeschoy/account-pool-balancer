@@ -54,8 +54,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -76,6 +78,42 @@ def emit_progress(msg: str):
 # 与画像声称的真实 GPU 直接矛盾，一条 getParameter(37446) 就判死。
 # Linux 容器里用 Xvfb 提供一个无头显示，Chrome 自己以为是 headed。
 _XVFB: subprocess.Popen | None = None
+_XVFB_LOG = "/tmp/mistral-xvfb.log"
+
+
+def _x11_socket(num: int) -> str:
+    return f"/tmp/.X11-unix/X{num}"
+
+
+def _lock_owner_alive(num: int) -> bool:
+    """Xvfb 锁文件里的 PID 是否还在（区分「另一个 worker 正在启动」与残留）。"""
+    try:
+        with open(f"/tmp/.X{num}-lock", "r", encoding="ascii", errors="ignore") as f:
+            pid = int(f.read().strip() or "0")
+    except Exception:
+        return False
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+    return True
+
+
+def _clean_stale_display(num: int) -> None:
+    """Xvfb 被 SIGKILL（例如 Go 按进程组取消 worker）后会留下死 socket/lock。"""
+    for path in (_x11_socket(num), f"/tmp/.X{num}-lock"):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            emit_progress(f"[display] 清理残留 {path} 失败: {e}")
 
 
 def ensure_display() -> str:
@@ -95,42 +133,73 @@ def ensure_display() -> str:
 
     num = int(os.environ.get("MISTRAL_XVFB_DISPLAY") or 99)
     for _ in range(20):
-        sock = f"/tmp/.X11-unix/X{num}"
+        sock = _x11_socket(num)
         if os.path.exists(sock) and _probe_display(f":{num}"):
             os.environ["DISPLAY"] = f":{num}"
             return f":{num}"
+        if _lock_owner_alive(num):
+            # 另一个 worker 正在启动这个 DISPLAY：等它就绪，不要删它的锁。
+            for _ in range(30):
+                time.sleep(0.1)
+                if os.path.exists(sock) and _probe_display(f":{num}"):
+                    os.environ["DISPLAY"] = f":{num}"
+                    return f":{num}"
+            num += 1
+            continue
+        _clean_stale_display(num)
         try:
-            proc = subprocess.Popen(
-                [xvfb, f":{num}", "-screen", "0", "1920x1080x24", "-nolisten", "tcp"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with open(_XVFB_LOG, "ab") as log:
+                proc = subprocess.Popen(
+                    [xvfb, f":{num}", "-screen", "0", "1920x1080x24", "-nolisten", "tcp"],
+                    stdout=log, stderr=subprocess.STDOUT,
+                    # 独立会话：Go 取消 worker 时 kill(-workerPid) 不能连 Xvfb 一起杀掉，
+                    # 否则会留下死 socket，后面所有 headed Chrome 都起不来。
+                    start_new_session=True)
         except Exception as e:
             emit_progress(f"[display] Xvfb 启动失败: {e}")
             return ""
-        import time as _t
-        for _ in range(30):
-            _t.sleep(0.1)
-            if os.path.exists(sock) and proc.poll() is None:
+        for _ in range(50):
+            time.sleep(0.1)
+            if os.path.exists(sock) and proc.poll() is None and _probe_display(f":{num}"):
                 _XVFB = proc
                 os.environ["DISPLAY"] = f":{num}"
                 emit_progress(f"[display] Xvfb 已启动 DISPLAY=:{num}")
                 return f":{num}"
-        if proc.poll() is not None:
-            num += 1
-            continue
-        break
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        num += 1
     emit_progress("[display] Xvfb 起不来，退到 headless")
     return ""
 
 
 def _probe_display(disp: str) -> bool:
     xdpy = shutil.which("xdpyinfo")
-    if not xdpy:
-        return True  # 没有探测工具就假设可用
-    try:
-        r = subprocess.run([xdpy, "-display", disp], capture_output=True, timeout=5)
-        return r.returncode == 0
-    except Exception:
+    if xdpy:
+        try:
+            r = subprocess.run([xdpy, "-display", disp], capture_output=True, timeout=5)
+            return r.returncode == 0
+        except Exception:
+            return False
+    # 容器里通常没有 xdpyinfo：直接连 X11 的 Unix socket。
+    # 只看 socket 文件是否存在是不够的——Xvfb 被 SIGKILL 后死 socket 还在，
+    # 后续 worker 会误以为显示可用，headed Chrome 启动直接报 Missing X server。
+    if not disp.startswith(":"):
         return False
+    num = disp[1:].split(".", 1)[0]
+    if not num.isdigit():
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(2)
+        s.connect(_x11_socket(int(num)))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
 
 
 def stop_display():
