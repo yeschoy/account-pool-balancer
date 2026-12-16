@@ -2,6 +2,7 @@ package server
 
 import (
 	"account-pool-balancer/internal/fsutil"
+	"context"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -20,17 +21,47 @@ import (
 )
 
 const (
-	pbkdf2Iter    = 600000
-	sessionCookie = "odb_session"
-	sessionTTL    = 24 * time.Hour
+	pbkdf2Iter       = 600000
+	maxPBKDF2Iter    = 2000000
+	maxPasswordBytes = 256
+	sessionCookie    = "odb_session"
+	sessionTTL       = 24 * time.Hour
+
+	failWindowShort   = time.Minute
+	failLimitShort    = 5
+	failWindowUser    = 15 * time.Minute
+	failLimitUser     = 10
+	maxFailBuckets    = 10000
+	maxConcurrentKDF  = 4
+	kdfWaitTimeout    = 250 * time.Millisecond
 )
+
+var (
+	dummyHashOnce sync.Once
+	dummyHashVal  string
+)
+
+func dummyPasswordHash() string {
+	dummyHashOnce.Do(func() {
+		h, err := hashPassword("dummy-constant-time-pad")
+		if err == nil {
+			dummyHashVal = h
+		}
+	})
+	return dummyHashVal
+}
 
 func hashPassword(pw string) (string, error) {
 	if len(pw) < 8 {
 		return "", errors.New("password must be at least 8 characters")
 	}
+	if len(pw) > maxPasswordBytes {
+		return "", errors.New("password must be at most 256 bytes")
+	}
 	salt := make([]byte, 16)
-	_, _ = rand.Read(salt)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
 	key, err := pbkdf2.Key(sha256.New, pw, salt, pbkdf2Iter, 32)
 	if err != nil {
 		return "", err
@@ -39,17 +70,20 @@ func hashPassword(pw string) (string, error) {
 }
 
 func checkPassword(stored, pw string) bool {
+	if len(pw) == 0 || len(pw) > maxPasswordBytes {
+		return false
+	}
 	parts := strings.Split(stored, "$")
 	if len(parts) != 4 || parts[0] != "pbkdf2-sha256" {
 		return false
 	}
 	iter, err := strconv.Atoi(parts[1])
-	if err != nil || iter < 1000 {
+	if err != nil || iter < 1000 || iter > maxPBKDF2Iter {
 		return false
 	}
 	salt, err1 := hex.DecodeString(parts[2])
 	want, err2 := hex.DecodeString(parts[3])
-	if err1 != nil || err2 != nil {
+	if err1 != nil || err2 != nil || len(salt) == 0 || len(want) == 0 {
 		return false
 	}
 	got, err := pbkdf2.Key(sha256.New, pw, salt, iter, len(want))
@@ -64,18 +98,26 @@ type adminSession struct {
 }
 
 type adminAuth struct {
-	mu       sync.Mutex
-	sessions map[string]*adminSession // by sha256 of the cookie token, so the file never holds a usable token
-	fails    map[string][]time.Time   // failed logins per client IP, last loginBanWindow
-	path     string                   // sessions file; empty: sessions live in memory only
-	bans     map[string]loginBan
-	banPath  string // ip-bans.json next to the sessions file
+	mu        sync.Mutex
+	sessions  map[string]*adminSession // by sha256 of the cookie token, so the file never holds a usable token
+	fails     map[string][]time.Time   // failed logins per client IP, last loginBanWindow
+	userFails map[string][]time.Time   // failed logins per username, last failWindowUser
+	kdfSem    chan struct{}
+	path      string // sessions file; empty: sessions live in memory only
+	bans      map[string]loginBan
+	banPath   string // ip-bans.json next to the sessions file
 }
 
 // newAdminAuth makes the login state; with a path, sessions survive restarts
 // (a redeploy would otherwise log everyone out).
 func newAdminAuth(path string) *adminAuth {
-	a := &adminAuth{sessions: map[string]*adminSession{}, fails: map[string][]time.Time{}, path: path}
+	a := &adminAuth{
+		sessions:  map[string]*adminSession{},
+		fails:     map[string][]time.Time{},
+		userFails: map[string][]time.Time{},
+		kdfSem:    make(chan struct{}, maxConcurrentKDF),
+		path:      path,
+	}
 	if path != "" {
 		a.banPath = filepath.Join(filepath.Dir(path), "ip-bans.json")
 	}
@@ -135,6 +177,11 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+func isTrustedProxy(r *http.Request) bool {
+	p := net.ParseIP(clientIP(r))
+	return p != nil && (p.IsLoopback() || p.IsPrivate())
+}
+
 // requestIP is the caller's address for the records. Behind cloudflared or a
 // proxy on this host or the docker network the TCP peer is the proxy, so for
 // a loopback or private peer CF-Connecting-IP, X-Real-IP or the last
@@ -142,7 +189,7 @@ func clientIP(r *http.Request) string {
 // the TCP peer when it differs from ip.
 func requestIP(r *http.Request) (ip, peer string) {
 	peer = clientIP(r)
-	if p := net.ParseIP(peer); p == nil || !(p.IsLoopback() || p.IsPrivate()) {
+	if !isTrustedProxy(r) {
 		return peer, ""
 	}
 	cands := []string{r.Header.Get("CF-Connecting-IP"), r.Header.Get("X-Real-IP")}
@@ -158,14 +205,38 @@ func requestIP(r *http.Request) (ip, peer string) {
 	return peer, ""
 }
 
-// recentFails drops failures older than loginBanWindow (caller holds the lock).
-func (a *adminAuth) recentFails(ip string, now time.Time) []time.Time {
-	kept := a.fails[ip][:0]
-	for _, t := range a.fails[ip] {
-		if now.Sub(t) < loginBanWindow {
+func pruneTimes(ts []time.Time, now time.Time, window time.Duration) []time.Time {
+	kept := ts[:0]
+	for _, t := range ts {
+		if now.Sub(t) < window {
 			kept = append(kept, t)
 		}
 	}
+	return kept
+}
+
+func pruneFailMap(m map[string][]time.Time, now time.Time, window time.Duration) {
+	for k, ts := range m {
+		kept := pruneTimes(ts, now, window)
+		if len(kept) == 0 {
+			delete(m, k)
+		} else {
+			m[k] = kept
+		}
+	}
+	if len(m) >= maxFailBuckets {
+		for k := range m {
+			delete(m, k)
+			if len(m) < maxFailBuckets/2 {
+				break
+			}
+		}
+	}
+}
+
+// recentFails drops failures older than loginBanWindow (caller holds the lock).
+func (a *adminAuth) recentFails(ip string, now time.Time) []time.Time {
+	kept := pruneTimes(a.fails[ip], now, loginBanWindow)
 	if len(kept) == 0 {
 		delete(a.fails, ip)
 		return nil
@@ -176,25 +247,59 @@ func (a *adminAuth) recentFails(ip string, now time.Time) []time.Time {
 
 // limited: 5 failed logins per IP per 60 s.
 func (a *adminAuth) limited(ip string) bool {
+	blocked, _ := a.limitedLogin(ip, "")
+	return blocked
+}
+
+func (a *adminAuth) limitedLogin(ip, user string) (bool, int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
 	n := 0
 	for _, t := range a.recentFails(ip, now) {
-		if now.Sub(t) < time.Minute {
+		if now.Sub(t) < failWindowShort {
 			n++
 		}
 	}
-	return n >= 5
+	if n >= failLimitShort {
+		return true, int(failWindowShort.Seconds())
+	}
+	if u := strings.ToLower(strings.TrimSpace(user)); u != "" {
+		if ts := a.userFails[u]; len(ts) > 0 {
+			kept := pruneTimes(ts, now, failWindowUser)
+			if len(kept) == 0 {
+				delete(a.userFails, u)
+			} else {
+				a.userFails[u] = kept
+				if len(kept) >= failLimitUser {
+					return true, int(failWindowUser.Seconds())
+				}
+			}
+		}
+	}
+	return false, 0
 }
 
 // fail records a failed login and reports whether it got the address banned.
 func (a *adminAuth) fail(ip string) bool {
+	return a.failLogin(ip, "")
+}
+
+func (a *adminAuth) failLogin(ip, user string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
+	if len(a.fails) >= maxFailBuckets {
+		pruneFailMap(a.fails, now, loginBanWindow)
+	}
 	fails := append(a.recentFails(ip, now), now)
 	a.fails[ip] = fails
+	if u := strings.ToLower(strings.TrimSpace(user)); u != "" {
+		if len(a.userFails) >= maxFailBuckets {
+			pruneFailMap(a.userFails, now, failWindowUser)
+		}
+		a.userFails[u] = append(pruneTimes(a.userFails[u], now, failWindowUser), now)
+	}
 	if len(fails) < loginBanFailures || !bannableIP(ip) {
 		return false
 	}
@@ -202,6 +307,33 @@ func (a *adminAuth) fail(ip string) bool {
 	delete(a.fails, ip)
 	a.saveBans()
 	return true
+}
+
+func (a *adminAuth) clearLoginFails(ip, user string) {
+	a.mu.Lock()
+	delete(a.fails, ip)
+	if u := strings.ToLower(strings.TrimSpace(user)); u != "" {
+		delete(a.userFails, u)
+	}
+	a.mu.Unlock()
+}
+
+func (a *adminAuth) acquireKDF(ctx context.Context) (func(), bool) {
+	select {
+	case a.kdfSem <- struct{}{}:
+		return func() { <-a.kdfSem }, true
+	default:
+	}
+	t := time.NewTimer(kdfWaitTimeout)
+	defer t.Stop()
+	select {
+	case a.kdfSem <- struct{}{}:
+		return func() { <-a.kdfSem }, true
+	case <-t.C:
+		return nil, false
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 func (a *adminAuth) create(w http.ResponseWriter, r *http.Request) *adminSession {
@@ -229,7 +361,7 @@ func (a *adminAuth) createFor(w http.ResponseWriter, r *http.Request, user strin
 }
 
 func isHTTPS(r *http.Request) bool {
-	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	return r.TLS != nil || (isTrustedProxy(r) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
 }
 
 func (a *adminAuth) get(r *http.Request) (string, *adminSession) {
@@ -276,21 +408,36 @@ func (a *adminAuth) destroyAll() {
 	a.mu.Unlock()
 }
 
-// sameOrigin: a present Origin header must name this host.
+// sameOrigin: a present Origin header must name r.Host directly (never trust
+// client-controllable X-Forwarded-Host), and cross-site Fetch Metadata is refused.
 func sameOrigin(r *http.Request) bool {
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		return false
+	}
 	o := r.Header.Get("Origin")
 	if o == "" {
 		return true
 	}
 	u, err := url.Parse(o)
-	if err != nil {
+	if err != nil || u.Host == "" {
 		return false
 	}
-	host := r.Host
-	if fh := r.Header.Get("X-Forwarded-Host"); fh != "" {
-		host = fh
-	}
-	return strings.EqualFold(u.Host, host)
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/open/") {
+			h.Set("Cache-Control", "no-store")
+			h.Set("Pragma", "no-cache")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // adminOnly requires a session, and for writes the CSRF token and origin.

@@ -50,6 +50,7 @@ const RT_HINT = { opendesign: 'sk-amr-…', river: 'rv_…', ollama: 'ollama.com
 const withPool = (path) => path + (path.includes('?') ? '&' : '?') + 'provider=' + pool;
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const safeHref = (u) => { try { const p = new URL(String(u ?? '')); return (p.protocol === 'https:' || p.protocol === 'http:') ? p.href : '#'; } catch { return '#'; } };
 const num = (v) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : Number(v).toLocaleString('en-US');
 const pct = (v) => (v === null || v === undefined) ? '—' : (v * 100).toFixed(1) + '%';
 const usd = (s) => { const f = parseFloat(s); return Number.isFinite(f) ? '$' + f.toFixed(2) : '—'; };
@@ -232,21 +233,26 @@ function showAuth() {
   $('#app').classList.add('hidden');
   $('#auth').classList.remove('hidden');
   const setup = authMode === 'setup';
-  $('#auth-hint').textContent = setup ? '首次使用：设置管理员密码（至少 8 位）。' : '管理员只填密码；子账号填用户名和密码。';
-  $('#auth-username').classList.toggle('hidden', setup);
+  $('#auth-hint').textContent = setup ? '首次使用：设置管理员账号和密码（密码至少 8 位）。' : '请输入用户名和密码登录。';
+  $('#auth-username').classList.remove('hidden');
+  $('#auth-username').required = true;
+  $('#auth-username').placeholder = setup ? '管理员用户名' : '用户名';
   $('#auth-password2').classList.toggle('hidden', !setup);
   $('#auth-password2').required = setup;
   $('#auth-password').autocomplete = setup ? 'new-password' : 'current-password';
   $('#auth-submit').textContent = setup ? '设置并进入' : '登录';
-  $('#auth-password').focus();
+  $('#auth-username').focus();
 }
 $('#auth-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   $('#auth-error').textContent = '';
+  const username = $('#auth-username').value.trim();
   const pw = $('#auth-password').value;
+  if (!username) { $('#auth-error').textContent = '请输入用户名'; return; }
+  if (!pw) { $('#auth-error').textContent = '请输入密码'; return; }
   if (authMode === 'setup' && pw !== $('#auth-password2').value) { $('#auth-error').textContent = '两次输入不一致'; return; }
   try {
-    const r = await api('POST', authMode === 'setup' ? '/api/setup' : '/api/login', authMode === 'setup' ? { password: pw } : { username: $('#auth-username').value.trim(), password: pw });
+    const r = await api('POST', authMode === 'setup' ? '/api/setup' : '/api/login', { username, password: pw });
     csrf = r.csrf;
     me = await api('GET', '/api/session');
     $('#auth-password').value = $('#auth-password2').value = '';
@@ -1443,7 +1449,7 @@ async function deviceAuth(opts = {}) {
     const st = { pending: '等待批准…', approved: '已批准', expired: '已过期', failed: '失败', cancelled: '已取消' }[flow.status] || flow.status;
     $('#da-flow').innerHTML = `<p>在<b>已登录目标账号</b>的浏览器中打开激活页，确认验证码后批准：</p>
       <div class="code-big">${esc(flow.userCode)}</div>
-      <p><a href="${esc(flow.activationUrl)}" target="_blank" rel="noopener noreferrer" class="btn primary">打开激活页</a>
+      <p><a href="${esc(safeHref(flow.activationUrl))}" target="_blank" rel="noopener noreferrer" class="btn primary">打开激活页</a>
       <button type="button" class="btn ghost small" id="da-copy">复制链接</button></p>
       <p>状态：<span class="badge ${flow.status === 'approved' ? 'ok' : flow.status === 'pending' ? 'accent' : 'bad'}">${esc(st)}</span>
       ${flow.email ? ' · ' + esc(flow.email) : ''}${flow.error ? ' · ' + esc(flow.error) : ''}</p>
@@ -1495,7 +1501,7 @@ async function factoryLogin(opts = {}) {
     const url = flow.verificationUriComplete || flow.verificationUri;
     $('#fl-flow').innerHTML = `<p>在浏览器打开 Factory 授权页，确认下面的代码：</p>
       <div class="code-big">${esc(flow.userCode)}</div>
-      <p><a href="${esc(url)}" target="_blank" rel="noopener noreferrer" class="btn primary">打开 Factory 授权页</a>
+      <p><a href="${esc(safeHref(url))}" target="_blank" rel="noopener noreferrer" class="btn primary">打开 Factory 授权页</a>
       <button type="button" class="btn ghost small" id="fl-copy">复制链接</button></p>
       <p>状态：<span class="badge ${flow.status === 'approved' ? 'ok' : flow.status === 'pending' ? 'accent' : 'bad'}">${esc(st)}</span>
       ${flow.email ? ' · ' + esc(flow.email) : ''}${flow.error ? ' · ' + esc(flow.error) : ''}</p>

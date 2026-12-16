@@ -1191,8 +1191,9 @@ func (s *Server) apiLinerSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if in.AutoBindProxy != nil {
 		set.AutoBindProxy = *in.AutoBindProxy
 	}
-	if in.PythonBin != nil {
-		set.PythonBin = strings.TrimSpace(*in.PythonBin)
+	if in.PythonBin != nil && strings.TrimSpace(*in.PythonBin) != strings.TrimSpace(set.PythonBin) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "出于安全限制，不允许通过 Web API 修改解释器路径"})
+		return
 	}
 	if in.EntryURL != nil {
 		set.EntryURL = strings.TrimSpace(*in.EntryURL)

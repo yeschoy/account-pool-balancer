@@ -630,9 +630,19 @@ func BalancePath(provider string) string {
 	return ""
 }
 
+const DefaultAdminUsername = "werelay12580"
+
 type Admin struct {
+	Username string `json:"username,omitempty"`
 	// PasswordHash is "pbkdf2-sha256$<iter>$<salt hex>$<hash hex>".
 	PasswordHash string `json:"passwordHash,omitempty"`
+}
+
+func (a Admin) EffectiveUsername() string {
+	if u := strings.TrimSpace(a.Username); u != "" {
+		return u
+	}
+	return DefaultAdminUsername
 }
 
 // Viewer pages a sub-account can be granted. They are read-only views; no
@@ -685,12 +695,17 @@ func (c *Config) ViewerByName(name string) (Viewer, bool) {
 }
 
 func (c *Config) normalizeViewers() error {
+	c.Admin.Username = strings.TrimSpace(c.Admin.Username)
+	adminName := strings.ToLower(c.Admin.EffectiveUsername())
 	seenID, seenName := map[string]bool{}, map[string]bool{}
 	for i := range c.Viewers {
 		v := &c.Viewers[i]
 		v.Username = strings.TrimSpace(v.Username)
 		if v.ID == "" || v.Username == "" || v.PasswordHash == "" {
 			return fmt.Errorf("viewers[%d]: id, username and password are required", i)
+		}
+		if strings.ToLower(v.Username) == adminName {
+			return fmt.Errorf("viewers: username %q conflicts with admin", v.Username)
 		}
 		if seenID[v.ID] || seenName[strings.ToLower(v.Username)] {
 			return fmt.Errorf("viewers: duplicate user %q", v.Username)

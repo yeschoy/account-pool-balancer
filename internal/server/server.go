@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -205,6 +206,8 @@ const (
 
 // Options for New; zero values are fine.
 type Options struct {
+	// AdminUsername initializes the admin username when none is set yet.
+	AdminUsername string
 	// AdminPassword initializes the admin password when none is set yet.
 	AdminPassword          string
 	TokenHarborBufferedMB  int    // 0 uses 2048 MiB, capped at a third of GOMEMLIMIT
@@ -321,6 +324,15 @@ func New(dataDir string, opt Options) (*Server, error) {
 	}
 	if s.imports, err = loadImportLog(importLogPath(dataDir)); err != nil {
 		return nil, err
+	}
+	if opt.AdminUsername != "" && store.Get().Admin.Username == "" {
+		u := strings.TrimSpace(opt.AdminUsername)
+		if !viewerNameRe.MatchString(u) {
+			return nil, errors.New("invalid AdminUsername")
+		}
+		if _, err := store.Update(-1, func(c *config.Config) error { c.Admin.Username = u; return nil }); err != nil {
+			return nil, err
+		}
 	}
 	if opt.AdminPassword != "" && store.Get().Admin.PasswordHash == "" {
 		hash, err := hashPassword(opt.AdminPassword)
@@ -597,7 +609,7 @@ func (s *Server) Handler() http.Handler {
 	// rather than an API key, so it has its own endpoint.
 	mux.HandleFunc("POST /open/v1/perch/import", s.apiPerchOpenImport)
 	s.registerAdmin(mux)
-	return s.trackRequests(mux)
+	return s.trackRequests(securityHeaders(mux))
 }
 
 func (s *Server) trackRequests(next http.Handler) http.Handler {

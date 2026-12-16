@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -158,7 +159,11 @@ func (s *Server) registerAdmin(mux *http.ServeMux) {
 }
 
 func readBody(r *http.Request, v any) error {
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
+	return readBodyLimit(r, v, 4<<20)
+}
+
+func readBodyLimit(r *http.Request, v any, limit int64) error {
+	dec := json.NewDecoder(io.LimitReader(r.Body, limit))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return errors.New("invalid JSON body: " + err.Error())
@@ -195,16 +200,19 @@ func (s *Server) configError(w http.ResponseWriter, err error) {
 
 func (s *Server) apiSession(w http.ResponseWriter, r *http.Request) {
 	_, sess := s.admin.get(r)
-	out := map[string]any{"initialized": s.cfg.Get().Admin.PasswordHash != "", "authenticated": sess != nil}
+	cfg := s.cfg.Get()
+	out := map[string]any{"initialized": cfg.Admin.PasswordHash != "", "authenticated": sess != nil}
 	if sess != nil {
 		out["csrf"] = sess.csrf
 		out["role"] = "admin"
+		out["username"] = cfg.Admin.EffectiveUsername()
 		if sess.user != "" {
-			v, ok := s.cfg.Get().ViewerByID(sess.user)
+			v, ok := cfg.ViewerByID(sess.user)
 			if !ok || !v.Enabled {
 				out["authenticated"] = false
 				delete(out, "csrf")
 				delete(out, "role")
+				delete(out, "username")
 			} else {
 				out["role"], out["username"], out["pools"], out["pages"] = "viewer", v.Username, v.Pools, v.Pages
 			}
@@ -218,15 +226,67 @@ func (s *Server) apiSetup(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusForbidden, errors.New("origin mismatch"))
 		return
 	}
+	ip, _ := requestIP(r)
+	if s.admin.banned(ip) {
+		apiError(w, http.StatusForbidden, errLoginBanned)
+		return
+	}
+	if limited, retryAfter := s.admin.limitedLogin(ip, ""); limited {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		apiError(w, http.StatusTooManyRequests, fmt.Errorf("请求过于频繁，请 %d 秒后再试", retryAfter))
+		return
+	}
 	var in struct {
+		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := readBody(r, &in); err != nil {
+	if err := readBodyLimit(r, &in, 4<<10); err != nil {
+		if s.admin.fail(ip) {
+			log.Printf("setup: banned %s after %d failed attempts within %s", ip, loginBanFailures, loginBanWindow)
+			apiError(w, http.StatusForbidden, errLoginBanned)
+			return
+		}
 		apiError(w, http.StatusBadRequest, err)
 		return
 	}
+	username := strings.TrimSpace(in.Username)
+	if username == "" {
+		if s.admin.fail(ip) {
+			log.Printf("setup: banned %s after %d failed attempts within %s", ip, loginBanFailures, loginBanWindow)
+			apiError(w, http.StatusForbidden, errLoginBanned)
+			return
+		}
+		apiError(w, http.StatusBadRequest, errors.New("请输入用户名"))
+		return
+	}
+	if !viewerNameRe.MatchString(username) {
+		if s.admin.fail(ip) {
+			log.Printf("setup: banned %s after %d failed attempts within %s", ip, loginBanFailures, loginBanWindow)
+			apiError(w, http.StatusForbidden, errLoginBanned)
+			return
+		}
+		apiError(w, http.StatusBadRequest, errors.New("用户名需为 2–64 位字母、数字或 _ . @ -"))
+		return
+	}
+	if len(in.Password) < 8 || len(in.Password) > maxPasswordBytes {
+		if s.admin.fail(ip) {
+			log.Printf("setup: banned %s after %d failed attempts within %s", ip, loginBanFailures, loginBanWindow)
+			apiError(w, http.StatusForbidden, errLoginBanned)
+			return
+		}
+		apiError(w, http.StatusBadRequest, errors.New("密码长度需为 8–256 字节"))
+		return
+	}
+	releaseKDF, acquired := s.admin.acquireKDF(r.Context())
+	if !acquired {
+		w.Header().Set("Retry-After", "5")
+		apiError(w, http.StatusTooManyRequests, errors.New("认证服务繁忙，请稍后再试"))
+		return
+	}
+	defer releaseKDF()
 	hash, err := hashPassword(in.Password)
 	if err != nil {
+		s.admin.fail(ip)
 		apiError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -234,13 +294,20 @@ func (s *Server) apiSetup(w http.ResponseWriter, r *http.Request) {
 		if c.Admin.PasswordHash != "" {
 			return errors.New("already initialized")
 		}
+		c.Admin.Username = username
 		c.Admin.PasswordHash = hash
 		return nil
 	})
 	if err != nil {
+		if s.admin.fail(ip) {
+			log.Printf("setup: banned %s after %d failed attempts within %s", ip, loginBanFailures, loginBanWindow)
+			apiError(w, http.StatusForbidden, errLoginBanned)
+			return
+		}
 		apiError(w, http.StatusConflict, err)
 		return
 	}
+	s.admin.clearLoginFails(ip, username)
 	sess := s.admin.create(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"csrf": sess.csrf})
 }
@@ -257,64 +324,116 @@ func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusForbidden, errLoginBanned)
 		return
 	}
-	if s.admin.limited(ip) {
-		w.Header().Set("Retry-After", "60")
-		apiError(w, http.StatusTooManyRequests, errors.New("登录失败次数过多，请 60 秒后再试"))
+	if limited, retryAfter := s.admin.limitedLogin(ip, ""); limited {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		apiError(w, http.StatusTooManyRequests, fmt.Errorf("登录失败次数过多，请 %d 秒后再试", retryAfter))
 		return
 	}
 	var in struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := readBody(r, &in); err != nil {
-		apiError(w, http.StatusBadRequest, err)
-		return
-	}
-	cfg := s.cfg.Get()
-	// An empty username is the admin login, as before sub-accounts existed.
-	hash, user := cfg.Admin.PasswordHash, ""
-	if name := strings.TrimSpace(in.Username); name != "" {
-		v, ok := cfg.ViewerByName(name)
-		hash, user = v.PasswordHash, v.ID
-		if !ok || !v.Enabled {
-			hash = ""
-		}
-	}
-	if hash == "" || !checkPassword(hash, in.Password) {
+	if err := readBodyLimit(r, &in, 4<<10); err != nil {
 		if s.admin.fail(ip) {
 			log.Printf("login: banned %s after %d failed logins within %s", ip, loginBanFailures, loginBanWindow)
 			apiError(w, http.StatusForbidden, errLoginBanned)
 			return
 		}
+		apiError(w, http.StatusBadRequest, err)
+		return
+	}
+	name := strings.TrimSpace(in.Username)
+	if limited, retryAfter := s.admin.limitedLogin(ip, name); limited {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		apiError(w, http.StatusTooManyRequests, fmt.Errorf("登录失败次数过多，请 %d 秒后再试", retryAfter))
+		return
+	}
+	if name == "" || len(in.Password) < 8 || len(in.Password) > maxPasswordBytes {
+		if s.admin.failLogin(ip, name) {
+			log.Printf("login: banned %s after %d failed logins within %s", ip, loginBanFailures, loginBanWindow)
+			apiError(w, http.StatusForbidden, errLoginBanned)
+			return
+		}
+		log.Printf("auth: failed login from %s for user %q", ip, name)
 		apiError(w, http.StatusUnauthorized, errors.New("用户名或密码错误"))
 		return
 	}
+	releaseKDF, acquired := s.admin.acquireKDF(r.Context())
+	if !acquired {
+		w.Header().Set("Retry-After", "5")
+		apiError(w, http.StatusTooManyRequests, errors.New("认证服务繁忙，请稍后再试"))
+		return
+	}
+	defer releaseKDF()
+	cfg := s.cfg.Get()
+	adminUser := cfg.Admin.EffectiveUsername()
+	hash, user := "", ""
+	if subtle.ConstantTimeCompare([]byte(strings.ToLower(name)), []byte(strings.ToLower(adminUser))) == 1 {
+		hash = cfg.Admin.PasswordHash
+	} else if v, ok := cfg.ViewerByName(name); ok && v.Enabled {
+		hash, user = v.PasswordHash, v.ID
+	}
+	ok := false
+	if hash != "" {
+		ok = checkPassword(hash, in.Password)
+	} else {
+		_ = checkPassword(dummyPasswordHash(), in.Password)
+	}
+	if !ok {
+		if s.admin.failLogin(ip, name) {
+			log.Printf("login: banned %s after %d failed logins within %s", ip, loginBanFailures, loginBanWindow)
+			apiError(w, http.StatusForbidden, errLoginBanned)
+			return
+		}
+		log.Printf("auth: failed login from %s for user %q", ip, name)
+		apiError(w, http.StatusUnauthorized, errors.New("用户名或密码错误"))
+		return
+	}
+	s.admin.clearLoginFails(ip, name)
 	sess := s.admin.createFor(w, r, user)
 	writeJSON(w, http.StatusOK, map[string]any{"csrf": sess.csrf})
 }
 
 func (s *Server) apiLogout(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		apiError(w, http.StatusForbidden, errors.New("origin mismatch"))
+		return
+	}
 	if tok, _ := s.admin.get(r); tok != "" {
 		s.admin.destroy(tok)
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: isHTTPS(r)})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) apiPassword(w http.ResponseWriter, r *http.Request) {
+	ip, _ := requestIP(r)
+	if s.admin.limited(ip) {
+		w.Header().Set("Retry-After", "60")
+		apiError(w, http.StatusTooManyRequests, errors.New("密码验证失败次数过多，请 60 秒后再试"))
+		return
+	}
 	var in struct {
 		Old string `json:"old"`
 		New string `json:"new"`
 	}
-	if err := readBody(r, &in); err != nil {
+	if err := readBodyLimit(r, &in, 4<<10); err != nil {
 		apiError(w, http.StatusBadRequest, err)
 		return
 	}
+	releaseKDF, acquired := s.admin.acquireKDF(r.Context())
+	if !acquired {
+		w.Header().Set("Retry-After", "5")
+		apiError(w, http.StatusTooManyRequests, errors.New("认证服务繁忙，请稍后再试"))
+		return
+	}
+	defer releaseKDF()
 	if v, ok := s.sessionViewer(r); ok {
 		s.viewerPassword(w, r, v, in.Old, in.New)
 		return
 	}
 	if !checkPassword(s.cfg.Get().Admin.PasswordHash, in.Old) {
+		s.admin.fail(ip)
 		apiError(w, http.StatusUnauthorized, errors.New("原密码错误"))
 		return
 	}

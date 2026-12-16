@@ -254,7 +254,7 @@ func (s *Server) importKeyFromRequest(r *http.Request) (config.ImportKey, bool) 
 
 func (s *Server) handleOpenImport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	ip := clientIP(r)
+	ip, _ := requestIP(r)
 	if s.openAuth.limited(ip) {
 		w.Header().Set("Retry-After", "60")
 		apiError(w, http.StatusTooManyRequests, errors.New("too many failed authentications, retry in 60s"))

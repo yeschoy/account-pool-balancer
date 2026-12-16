@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -576,10 +577,21 @@ func (s *Server) apiMistralSaveSettings(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	next := *in.Settings
-	// 代理 URL 列表：去空行
+	cur := s.cfg.Get().MistralSignup
+	if strings.TrimSpace(next.WorkerPython) != strings.TrimSpace(cur.WorkerPython) ||
+		strings.TrimSpace(next.WorkerPath) != strings.TrimSpace(cur.WorkerPath) {
+		apiError(w, http.StatusBadRequest, errors.New("出于安全限制，不允许通过 Web API 修改解释器或脚本路径"))
+		return
+	}
+	next.WorkerPython, next.WorkerPath = cur.WorkerPython, cur.WorkerPath
+	// 代理 URL 列表：去空行并校验格式
 	urls := make([]string, 0, len(next.ProxyURLs))
 	for _, u := range next.ProxyURLs {
 		if u = strings.TrimSpace(u); u != "" {
+			if err := config.ValidateProxyURL(u); err != nil {
+				apiError(w, http.StatusBadRequest, fmt.Errorf("无效代理 URL: %w", err))
+				return
+			}
 			urls = append(urls, u)
 		}
 	}
@@ -651,16 +663,39 @@ func (s *Server) apiMistralTestProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	proxyURL := urls[idx]
 	sid := fmt.Sprintf("#%d", idx)
+	if err := config.ValidateProxyURL(proxyURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "sid": sid, "error": err.Error(),
+		})
+		return
+	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "curl", "-s", "-m", "30",
-		"-x", proxyURL, "https://api.ipify.org?format=json")
-	out, err := cmd.Output()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.ipify.org?format=json", nil)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": false, "sid": sid, "error": err.Error(),
+		})
+		return
+	}
+	resp, err := s.httpClient(proxyURL).Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": false, "sid": sid, "error": redactSecrets(s.cfg.Get(), err.Error()),
+		})
+		return
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		msg := fmt.Sprintf("HTTP %d", resp.StatusCode)
+		if err != nil {
+			msg = err.Error()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": false, "sid": sid, "error": msg,
 		})
 		return
 	}

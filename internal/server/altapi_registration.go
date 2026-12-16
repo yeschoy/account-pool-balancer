@@ -542,7 +542,7 @@ func (s *Server) apiALTAPICandidateAdd(w http.ResponseWriter, r *http.Request) {
 		Username   string `json:"username"`
 		Password   string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -574,7 +574,7 @@ func (s *Server) apiALTAPICandidateBulk(w http.ResponseWriter, r *http.Request) 
 		// 里存好代理池，导入时新候选仍然全是直连，得再手动改一遍。
 		Proxies []string `json:"proxies"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -665,7 +665,7 @@ func (s *Server) apiALTAPICandidateUpdate(w http.ResponseWriter, r *http.Request
 		TokenID    *string `json:"tokenId"`
 		Status     *string `json:"status"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -745,7 +745,7 @@ func (s *Server) apiALTAPIBulkRegister(w http.ResponseWriter, r *http.Request) {
 		IDs []string `json:"ids"`
 		All bool     `json:"all"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&in)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in)
 	ids := in.IDs
 	if in.All || len(ids) == 0 {
 		ids = nil
@@ -816,7 +816,7 @@ func (s *Server) apiALTAPIImportAll(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		IDs []string `json:"ids"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&in)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in)
 	want := map[string]bool{}
 	for _, id := range in.IDs {
 		want[id] = true
@@ -921,7 +921,7 @@ func (s *Server) apiALTAPISettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiALTAPISaveSettings(w http.ResponseWriter, r *http.Request) {
 	var in altapisignupstore.Settings
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -930,6 +930,12 @@ func (s *Server) apiALTAPISaveSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	cur := m.store.Settings()
+	if strings.TrimSpace(in.PythonBin) != strings.TrimSpace(cur.PythonBin) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "出于安全限制，不允许通过 Web API 修改解释器路径"})
+		return
+	}
+	in.PythonBin = cur.PythonBin
 	if err := m.store.SaveSettings(in); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1042,7 +1048,7 @@ func (s *Server) apiALTAPIAssignProxy(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		IDs []string `json:"ids"` // 空表示全部符合条件的
 	}
-	_ = json.NewDecoder(r.Body).Decode(&in)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in)
 	want := map[string]bool{}
 	for _, id := range in.IDs {
 		want[id] = true
@@ -1140,7 +1146,7 @@ func (s *Server) apiALTAPIReturnToRegistrar(w http.ResponseWriter, r *http.Reque
 	var in struct {
 		IDs []string `json:"ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

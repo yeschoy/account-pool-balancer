@@ -440,12 +440,22 @@ func (s *Server) apiDeployResendVerification(w http.ResponseWriter, r *http.Requ
 		}},
 	}
 	raw, _ := json.Marshal(job)
-	jobPath := filepath.Join(os.TempDir(), fmt.Sprintf("deploy-resend-%d.json", now.UnixNano()))
-	if err := os.WriteFile(jobPath, raw, 0o600); err != nil {
+	tmp, err := os.CreateTemp("", "deploy-resend-*.json")
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写任务文件失败: " + err.Error()})
 		return
 	}
+	jobPath := tmp.Name()
 	defer os.Remove(jobPath)
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写任务文件失败: " + err.Error()})
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写任务文件失败: " + err.Error()})
+		return
+	}
 	_, _ = m.store.Update(id, func(x *deploysignupstore.Candidate) error {
 		// 不动 RegisterAttemptAt：这次没有提交注册，它仍是上次注册的时刻。
 		x.LastResendAt = now
@@ -545,6 +555,12 @@ func (s *Server) apiDeploySaveSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
+	cur := m.store.Settings()
+	if strings.TrimSpace(in.PythonBin) != strings.TrimSpace(cur.PythonBin) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "出于安全限制，不允许通过 Web API 修改解释器路径"})
+		return
+	}
+	in.PythonBin = cur.PythonBin
 	// 卡列表逐行校验：无效行整行丢弃并回报原因，不阻塞其余行。
 	validCards, cardErrs := validateDeployCards(in.Cards)
 	in.Cards = validCards
@@ -699,12 +715,22 @@ func (m *deployManager) runBatchMode(ids []string, resumeOnly bool) {
 		"items":    items,
 	}
 	raw, _ := json.Marshal(job)
-	jobPath := filepath.Join(os.TempDir(), fmt.Sprintf("deploy-job-%d.json", time.Now().UnixNano()))
-	if err := os.WriteFile(jobPath, raw, 0o600); err != nil {
+	tmp, err := os.CreateTemp("", "deploy-job-*.json")
+	if err != nil {
 		m.addLog("error", "", "写 job 文件失败: "+err.Error())
 		return
 	}
+	jobPath := tmp.Name()
 	defer os.Remove(jobPath)
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		m.addLog("error", "", "写 job 文件失败: "+err.Error())
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		m.addLog("error", "", "写 job 文件失败: "+err.Error())
+		return
+	}
 
 	for _, id := range validIDs {
 		id := id

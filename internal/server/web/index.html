@@ -19,7 +19,7 @@
   <form id="auth-form" class="auth-card">
     <div class="brand"><span class="logo"><svg viewBox="0 0 24 24" width="22" height="22" fill="none"><path d="M12 3v15M6 18h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M4 8.5C7.5 7.5 16.5 7.5 20 8.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M4 8.5v3M20 8.5v3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M2 11.5c0 3.5 4 3.5 4 0Z" fill="currentColor" fill-opacity="0.2" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M18 11.5c0 3.5 4 3.5 4 0Z" fill="currentColor" fill-opacity="0.2" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="12" cy="7.8" r="1.8" fill="currentColor"/></svg></span> Account Pool Balancer</div>
     <p id="auth-hint" class="muted"></p>
-    <input id="auth-username" autocomplete="username" placeholder="用户名（管理员留空）" maxlength="64">
+    <input id="auth-username" autocomplete="username" placeholder="用户名" maxlength="64" required>
     <input id="auth-password" type="password" autocomplete="current-password" placeholder="密码" required minlength="8">
     <input id="auth-password2" type="password" autocomplete="new-password" placeholder="再次输入密码" class="hidden" minlength="8">
     <button class="btn primary" type="submit" id="auth-submit">登录</button>

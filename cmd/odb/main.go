@@ -36,7 +36,12 @@ func main() {
 	auditKeyID := flag.String("mistral-cache-audit-key-id", env("ODB_MISTRAL_CACHE_AUDIT_KEY_ID", ""), "opt-in Mistral cache fingerprints for one enabled client key ID (30 minutes / 128 requests; no bodies)")
 	flag.Parse()
 
-	srv, err := server.New(*dataDir, server.Options{AdminPassword: os.Getenv("ODB_ADMIN_PASSWORD"), TokenHarborBufferedMB: *bufferMB, MistralCacheAuditKeyID: *auditKeyID})
+	srv, err := server.New(*dataDir, server.Options{
+		AdminUsername:          os.Getenv("ODB_ADMIN_USERNAME"),
+		AdminPassword:          os.Getenv("ODB_ADMIN_PASSWORD"),
+		TokenHarborBufferedMB:  *bufferMB,
+		MistralCacheAuditKeyID: *auditKeyID,
+	})
 	if err != nil {
 		log.Fatalf("startup: %v", err)
 	}
@@ -58,7 +63,13 @@ func main() {
 	done := make(chan struct{})
 	go func() { srv.Run(ctx); close(done) }()
 
-	hs := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 30 * time.Second}
+	hs := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
 	go func() {
 		<-ctx.Done()
 		shut, cancel := context.WithTimeout(context.Background(), 30*time.Second)

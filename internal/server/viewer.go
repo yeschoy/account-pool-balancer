@@ -193,6 +193,9 @@ func (s *Server) apiCreateViewer(w http.ResponseWriter, r *http.Request) {
 	}
 	v := config.Viewer{ID: "usr_" + randHex(8), Username: in.Username, PasswordHash: hash, Enabled: in.Enabled == nil || *in.Enabled, Pools: in.Pools, Pages: in.Pages, CreatedAt: time.Now().UTC()}
 	c, err := s.cfg.Update(-1, func(c *config.Config) error {
+		if strings.EqualFold(v.Username, c.Admin.EffectiveUsername()) {
+			return errors.New("用户名与管理员账号冲突")
+		}
 		if _, dup := c.ViewerByName(v.Username); dup {
 			return errors.New("用户名已存在")
 		}
@@ -221,6 +224,9 @@ func (s *Server) apiUpdateViewer(w http.ResponseWriter, r *http.Request) {
 			v := &c.Viewers[i]
 			if v.ID != id {
 				continue
+			}
+			if strings.EqualFold(in.Username, c.Admin.EffectiveUsername()) {
+				return errors.New("用户名与管理员账号冲突")
 			}
 			if o, dup := c.ViewerByName(in.Username); dup && o.ID != id {
 				return errors.New("用户名已存在")
@@ -258,6 +264,8 @@ var errViewerNotFound = errors.New("子账号不存在")
 // sessions end, the current one is replaced.
 func (s *Server) viewerPassword(w http.ResponseWriter, r *http.Request, v config.Viewer, old, next string) {
 	if !checkPassword(v.PasswordHash, old) {
+		ip, _ := requestIP(r)
+		s.admin.fail(ip)
 		apiError(w, http.StatusUnauthorized, errors.New("原密码错误"))
 		return
 	}
