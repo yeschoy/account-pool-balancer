@@ -100,6 +100,7 @@ trap cleanup EXIT INT TERM
 # 注意 sameOrigin：apiLogin 在 Origin 存在时要求它的 host 与 r.Host 一致。
 # 我们从 127.0.0.1 直连，所以显式发 Origin: http://127.0.0.1:8790 即可匹配。
 login() {
+  local user="${ODB_ADMIN_USERNAME:-werelay12580}"
   local pw="${ODB_ADMIN_PASSWORD:-}"
   [[ -n "$pw" ]] || die "未设置 ODB_ADMIN_PASSWORD。
   这个脚本需要管理员密码才能读 /api/perch/fingerprint（该接口是 adminOnly）。
@@ -120,7 +121,7 @@ login() {
   while :; do
     # -w 取 HTTP 状态，body 单独接。临时文件放 jar 旁边，失败时一并清掉。
     local out_file; out_file="$(mktemp "${TMPDIR:-/tmp}/odb-delta-resp.XXXXXX")"
-    http_code=$(printf '{"password":%s}' "$(printf '%s' "$pw" | jq -Rs .)" \
+    http_code=$(jq -nc --arg u "$user" --arg p "$pw" '{username:$u,password:$p}' \
       | curl -sS -m 10 -o "$out_file" -w '%{http_code}' \
           -X POST "$BASE_URL/api/login" \
           -H 'Content-Type: application/json' \
@@ -516,6 +517,7 @@ perch-delta-observe.sh — 观察 account-pool-balancer 有没有在发 held-con
   ODB_ADMIN_PASSWORD    管理台密码（从容器环境取，别写进命令行）
 
 可选环境变量：
+  ODB_ADMIN_USERNAME        管理员用户名，默认 werelay12580
   ODB_BASE_URL              默认 http://127.0.0.1:8790
   ODB_DELTA_INTERVAL        watch 间隔秒数，默认 60
   ODB_DELTA_ROUNDS          watch 轮数，默认 0（不限）
