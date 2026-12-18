@@ -89,7 +89,8 @@ func TestMistralDeepSeekAnnotationsScopeAndMeaningfulValues(t *testing.T) {
 		{"deepseek-v4-1-flash-1017", "/v1/responses", "assistant", `{"type":"text","text":"answer","annotations":[]}`},
 		{"deepseek-v4-1-flash-1017", "/v1/fim/completions", "assistant", `{"type":"text","text":"answer","annotations":[]}`},
 		{"deepseek-v4-1-flash-1017", "/v1/chat/completions", "user", `{"type":"text","text":"question","annotations":[]}`},
-		{"deepseek-v4-1-flash-1017", "/v1/chat/completions", "system", `{"type":"text","text":"system","annotations":[]}`},
+		// A system text chunk is joined into the instruction string for exact
+		// DeepSeek Chat; its empty annotations travel with the text, not dropped.
 		{"deepseek-v4-1-flash-1017", "/v1/chat/completions", "assistant", `{"type":"thinking","thinking":[{"type":"text","text":"thought","annotations":[]}]}`},
 	} {
 		control := `"reasoning_effort":"high"`

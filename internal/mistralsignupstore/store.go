@@ -71,10 +71,26 @@ type Candidate struct {
 	// Country 是出口 IP 所在国，设备画像与账单地址都按它生成。
 	Country string `json:"country,omitempty"`
 	// ImportedAccountID 是入池后的账号 ID，空表示未入池。
-	ImportedAccountID string    `json:"imported_account_id,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
-	CreatedBy         string    `json:"created_by,omitempty"`
+	ImportedAccountID string `json:"imported_account_id,omitempty"`
+	// ImportedPool 记录入的是 mistral 还是 mistral-vip。
+	ImportedPool string `json:"imported_pool,omitempty"`
+	// CardAssigned 表示已经给这个账号分配过银行卡（一张卡最多 3 个账号）。
+	CardAssigned bool   `json:"card_assigned,omitempty"`
+	CardIndex    int    `json:"card_index,omitempty"`
+	CardMasked   string `json:"card_masked,omitempty"`
+	// Session 是注册时的浏览器 storage_state（cookies），
+	// 用于统一解绑支付方式等需要登录态的操作。
+	Session json.RawMessage `json:"session,omitempty"`
+	// Log 是最近一次注册的 worker 日志（最后 N 行），供界面实时展示。
+	Log string `json:"log,omitempty"`
+	// Plan 是最近一次刷新到的订阅套餐（Free/Pro/API/...）。
+	Plan          string    `json:"plan,omitempty"`
+	PlanStatus    string    `json:"plan_status,omitempty"`
+	PlanRenew     string    `json:"plan_renew,omitempty"`
+	PlanCheckedAt time.Time `json:"plan_checked_at,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	CreatedBy     string    `json:"created_by,omitempty"`
 }
 
 // Store is a single plaintext JSON file.

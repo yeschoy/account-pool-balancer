@@ -33,13 +33,16 @@ type SearchConfig struct {
 	key        string
 }
 type Route struct {
-	ID                 string   `json:"id"`
-	TokenEnv           string   `json:"tokenEnv"`
-	UpstreamBaseURL    string   `json:"upstreamBaseUrl"`
-	UpstreamKeyEnv     string   `json:"upstreamKeyEnv"`
-	Mode               string   `json:"mode"` // native | compat | disabled
-	AllowedModels      []string `json:"allowedModels,omitempty"`
-	RequirePoolOwner   bool     `json:"requirePoolOwner,omitempty"`
+	ID               string   `json:"id"`
+	TokenEnv         string   `json:"tokenEnv"`
+	UpstreamBaseURL  string   `json:"upstreamBaseUrl"`
+	UpstreamKeyEnv   string   `json:"upstreamKeyEnv"`
+	Mode             string   `json:"mode"` // native | compat | disabled
+	AllowedModels    []string `json:"allowedModels,omitempty"`
+	RequirePoolOwner bool     `json:"requirePoolOwner,omitempty"`
+	// AlphaSearch opts a compat route into the standalone Codex /v1/alpha/search
+	// endpoint. It never calls the upstream model, only the search backend.
+	AlphaSearch        bool `json:"alphaSearch,omitempty"`
 	token, upstreamKey string
 }
 
@@ -108,6 +111,9 @@ func (c *Config) resolve(getenv func(string) string) error {
 		}
 		if r.RequirePoolOwner && r.Mode != "compat" {
 			return fmt.Errorf("requirePoolOwner is supported only on compat routes")
+		}
+		if r.AlphaSearch && r.Mode != "compat" {
+			return fmt.Errorf("alphaSearch is supported only on compat routes")
 		}
 		if r.Mode == "compat" {
 			needSearch = true

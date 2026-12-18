@@ -1,0 +1,4 @@
+# 账号文件：每行 email----iCloud 接码链接
+# 以 # 开头的行会被忽略
+# 示例：
+# user@icloud.com----https://icloud.mida.vip/messages/user%40icloud.com?token=xxxxx

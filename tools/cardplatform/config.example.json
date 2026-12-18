@@ -1,0 +1,12 @@
+{
+  "base_url": "https://testapi.amzkeys.com",
+  "app_id": "PUT_TEST_APPID",
+  "app_key": "PUT_TEST_APPKEY",
+  "private_key_path": "secrets/test_private_key.pem",
+  "timeout": 30,
+  "proxy": "",
+  "ram_mode": "rsa_private",
+  "card_type": 467845,
+  "open_amount": 10,
+  "max_binds": 3
+}

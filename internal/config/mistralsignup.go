@@ -17,13 +17,16 @@ type MistralSignup struct {
 	CardLines []string `json:"cardLines"`
 	// MailboxProxy 可选，用于走 iCloud HME 轮询；留空表示直连。
 	MailboxProxy string `json:"mailboxProxy"`
-	// CaptchaToken / CaptchaProvider / TwoCaptchaToken 保留给线上 config.json
-	// 的严格解析（DisallowUnknownFields）。生产镜像曾在 Mistral 注册机里
-	// 写入过这三个字段；当前代码不读取它们，但删除会让已有配置启动即报
-	// "unknown field"，所以只做兼容保留，写盘时原样保留不丢用户配置。
-	CaptchaToken    string `json:"captchaToken,omitempty"`
-	CaptchaProvider string `json:"captchaProvider,omitempty"`
-	TwoCaptchaToken string `json:"twoCaptchaToken,omitempty"`
+	// CaptchaToken 是 captcharun 的 API token。仅当浏览器遇到 Cloudflare
+	// challenge（5s 盾 / Turnstile）时才会调用；Mistral 现在的注册端点
+	// 是 WAF ruleId 直接 403，那类拦截靠换浏览器/换 IP，不是靠解盾。
+	// 留空表示不启用自动过盾。
+	CaptchaToken string `json:"captchaToken"`
+	// CaptchaProvider 选择验证码平台：captcharun（默认）或 2captcha。
+	// 留空时按历史行为走 captcharun。
+	CaptchaProvider string `json:"captchaProvider"`
+	// TwoCaptchaToken 是 2captcha 的 clientKey，用于 Stripe hCaptcha 备用识别。
+	TwoCaptchaToken string `json:"twoCaptchaToken"`
 	// WorkerPath / WorkerPython 覆盖镜像内默认值；留空用默认。
 	WorkerPath   string `json:"workerPath"`
 	WorkerPython string `json:"workerPython"`

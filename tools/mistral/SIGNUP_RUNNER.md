@@ -1,14 +1,34 @@
 # Mistral 注册机（任务2）
 
+## 2026-12-13 流程变更（当前线上流程）
+
+实测结论：
+
+| 变化 | 现象 | 处理 |
+|---|---|---|
+| 注册/验证端点加了 Cloudflare 自定义规则 | `GET /self-service/registration/browser`、`/verification/browser` 对 curl/requests 返回 `403 {"ruleId":"qubu-20261209f"}`；同一套 cookie + 同一 UA 仍然 403 | 注册和验证改在真浏览器里做；`cf_clearance` 对自定义规则无效 |
+| 验证码改为注册时自动发送 | 提交 Signup 后直接进 `/verification`，页面提示 `Check your inbox`，不再需要点 `Send me a code by email` | 注册前先取邮箱基线，提交后只认新到的 Mistral 邮件 |
+| 验证码输入框自动提交 | 连续输入 6 位数字后自动提交，出现 `Email successfully verified` | 不需要点按钮；轮询页面文本确认 |
+| 登录探测返回 400 | 邮箱不存在时 `POST /self-service/login` 返回 400，但 UI 会切到 Signup 表单 | 只以页面结构（是否出现 `firstName`）判断账号是否存在 |
+| admin 业务接口仍可协议 | `meSession`、`billing/api-keys` 通过 curl + 浏览器 cookie 正常 200 | 协议侧保留 admin，注册/验证走浏览器 |
+
+captcharun（Cloudflare 兜底）：
+
+- Token 走 `CAPTCHARUN_TOKEN`（Go 侧设置项 `captchaToken` 注入）。
+- 只在页面真的出现 challenge（`Just a moment` / `cf-chl` / `challenge-platform`）时调用 `CloudFlare5s`，拿 `cf_clearance` 注入 context 后重载。
+- 页面出现 Turnstile 组件时用 `Turnstile` 任务换 token，写进 `cf-turnstile-response` 再提交。
+- Mistral 当前的 `ruleId` 403 属于 WAF 直接拦截，不是 challenge，解盾不生效；遇到时直接换 IP/浏览器（代码会抛出明确错误）。
+- `CloudFlare5s` 会用传入的上游代理去解码，要求出口 IP 一致；zooproxy 开了 IP 白名单时 captcharun 的出口可能不在名单里，失败不要重试太多次。
+
 ## 已实测跑通
 
 | 阶段 | 状态 | 证据 |
 |---|---|---|
 | 代理链（本地→zooproxy→住宅IP） | ✅ | `66.131.78.121` Canada Videotron |
 | 指纹伪装（UA+12 Client Hints+时区+语言） | ✅ | `en-CA / America/Winnipeg / macOS` |
-| Kratos 注册（邮箱→Signup表单） | ✅ | `ruddier-hits2i` 成功 |
+| 浏览器注册（邮箱→Signup表单） | ✅ | 2026-12-13 复测通过 |
 | iCloud HME 接码 | ✅ | 自动取 6 位码 |
-| 邮箱验证 | ✅ | `Email successfully verified` |
+| 邮箱验证（注册时自动发码） | ✅ | `Email successfully verified` |
 | admin 登录 + 会话保持 | ✅ | 同 context 内保持 |
 | org/workspace UUID 提取 | ✅ | `f9e0f82e...` / `453e2580...` |
 | **三把 Key 生成** | ✅ | API/Vibe/Studio 全部拿到明文 |

@@ -1,0 +1,12 @@
+{
+  "base_url": "https://actcard.xyz",
+  "proxy": "",
+  "channel_id": "",
+  "preferred_card_head": "",
+  "codes_file": "secrets/actcard_codes.txt",
+  "state_file": "data/actcard_codes.json",
+  "max_binds": 1,
+  "max_attempts": 3,
+  "min_remaining_minutes": 2,
+  "timeout": 70
+}

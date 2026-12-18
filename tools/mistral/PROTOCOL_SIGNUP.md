@@ -1,13 +1,14 @@
 # 纯协议 / 混合注册机（任务2 补充）
 
 > 目标：尽可能走协议而非 UI，提升速度与稳定性。
-> 实测日期：2026-11-08
+> 实测日期：2026-11-08（2026-12-13 更新：注册/验证端点已被 CF 规则拦截）
 
 ## 一、域能力矩阵（决定性结论）
 
 | 域名 | 纯协议 | 原因 |
 |---|---|---|
-| `auth.mistral.ai` | ✅ 可用 | 无严格 CF 挑战 |
+| `auth.mistral.ai`（注册/验证） | ❌ 403 | 2026-12-13 起 `/self-service/registration/browser` 与 `/verification/browser` 被 CF 自定义规则拦（`ruleId qubu-20261209f`）；同 cookie 同 UA 仍 403，判定依据是 TLS/HTTP2 指纹；`cf_clearance` 对自定义规则无效，只能真实浏览器 |
+| `auth.mistral.ai`（login） | ✅ 可用 | `login/browser` 仍 303，未拦 |
 | `admin.mistral.ai` | ✅ 可用 | 同上 |
 | `console.mistral.ai` | ❌ 403 | CF 校验 JA3 |
 | `chat.mistral.ai` | ❌ 403 | CF 校验 JA3 |
@@ -30,7 +31,11 @@
 
 ## 二、协议侧完整流程（auth + admin）
 
-### 1. 注册
+### 1. 注册（⚠️ 2026-12-13 起协议不可用，改用浏览器）
+
+> 下面这段仅作历史记录；现在 `registration/browser` 对非浏览器客户端固定 403。
+> 实际实现见 `core/hybrid.py::_register_browser` / `_verify_browser`。
+
 ```
 GET  /self-service/registration/browser
      ?return_to=https://admin.mistral.ai/subscriptions/upgrade/plans

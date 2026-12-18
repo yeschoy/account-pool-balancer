@@ -3,6 +3,8 @@ services:
     build: .
     image: account-pool-balancer:latest
     container_name: account-pool-balancer
+    # tini 作为 PID 1 回收 Chrome/Xvfb 退出后遗留给 PID1 的孤儿进程
+    init: true
     restart: unless-stopped
     # Initial budget for the high-context gateway, not an upstream TPM guarantee.
     # Keep 2 GiB outside the Go soft limit for stacks, sockets and runtime overhead.

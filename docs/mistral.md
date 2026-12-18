@@ -65,6 +65,35 @@ Mistral 预算按工作区计费，但每次预算读取要 3 个上游请求（
 - 除上述明确的缓存补齐、思考格式及精确模型参数兼容外，原生字段/工具/模型ID/实际客户端UA保持不变；没有转换的正文保留原字节。精确 DeepSeek Flash 1017、GLM 5.3、GLM 5.3 Flash 和 GLM 5.4 的 Chat 仅省略不支持的根 `store:false/null`，`store:true`、错误类型和重复字段本地拒绝；不修改缓存键或 `metadata.store`，其他模型/协议不套用该规则。未知字段不静默丢弃，不支持时明确报错。
 - 401 隔离失效 Key；402 冷却——其中精确 `402` + 顶层 code `2303`（`billing_api_budget_exhausted`）命中默认规则 `mistral-api-budget-exhausted`，**冷却到该工作区 `api_budget.reset_at` 后自动恢复**，不 hard-quarantine、不扣全局健康、不累加翻倍；上游这份错误不带时间，快照里没有可用重置时间时按最长 24 小时兜底，账号状态行会注明「未读取到重置时间，按最长兜底冷却（估计值）」。其他 402 仍按原规则 10 分钟起逐次翻倍、最长 6 小时。429 尊重完整 `Retry-After`；其他临时 5xx 短冷却。明确的503+顶层code3800视为模型服务不可用，不扣账号健康、不重复换号，并保留上游Retry-After；旧的完整出厂规则自动升级，任何自定义规则/顺序/备注/空列表保留。确定性请求/权限错误不遍历账号。固定代理失败不回退直连；已发送且结果未知或流已输出的请求不重放；凭证请求不跟随重定向。
 
+## 指令块的 chunk 数组 422（2026-12-01 修复，2026-12-18 补 developer 并部署）
+
+**2026-12-18 复发与补充**：12-01 的修复一直只在本地工作区，未提交、未部署。OVH 北京时间 13:14–22:24 又出现 30 次同类 422（全部 `deepseek-v4-1-flash-1017` `/v1/chat/completions`，同期 13,097 次成功）；错误日志坐标为 `messages[2].system.content / string_type` 与 `content[0].text.<字段> / extra_forbidden`，即指令出现在会话中段、文本块还带了额外字段（如 `cache_control`）。规则 `mistral-request-error` 正确地 `stop` / `none`、不换号。本次随生产独有改动一起入库，并修正：`developer` 指令先被改名为 `system`，但旧接线把原角色 `developer` 传给适配函数，导致这类数组不被拼接；现在按上行角色传入。新增 `TestMistralDeepSeekLaterSystemChunkWithCacheHint`（system/developer 两种），`TestMistralDeveloperRoleOnlyAndCombinedWirePreservation` 的期望改为指令数组拼成字符串、其余字节不变。
+OVH 北京时间 11:36–12:36 的 Mistral 请求日志里有 **152 次上游 422**，全部是 `deepseek-v4-1-flash-1017` 的 `/v1/chat/completions`；账号只是被会话绑定命中（`kevin-11.26-01` 148 次、`-02` 4 次），**换号/刷新额度/重置隔离都不能解决**，错误规则 `mistral-request-error` 正确地 `retryDecision=stop`、`healthAction=none`。
+
+错误日志的 `mistralValidation` 结构性坐标（824 条，脱敏后只保留 loc/type）：
+
+| 次数 | 坐标 | 类型 |
+|---|---|---|
+| 604 | `messages[0].system.content` | `string_type`，同时 `content[1].text` / `content[2].text` 为 `extra_forbidden` |
+| 326 | `messages[1].user.content` | `string_type` |
+| 96 | `messages[2].user.content` | `string_type`，同时 `content[0].image_url.image_url` 为 `extra_forbidden` / `string_type` |
+| 4 | `messages[2].system.content` | `string_type`，同时 `content[0].text` 为 `extra_forbidden` |
+| 2 | `messages[1].user.content` | `string_type`，同时 `content[1].image_url` 为 `extra_forbidden` |
+
+下游客户端（UA `node`）把历史整体发成 OpenAI 的 chunk 数组。指令位置（`system`）被上游**同时**以两个理由拒绝：该位置类型是 `string`，且 chunk 对象本身 `extra_forbidden`——所以任何 chunk 形态都无法存活，拼接文本是唯一可表示的形状。既有适配只解包 `image_url` 对象，从未改写指令数组。
+
+**修复范围（仅精确 `deepseek-v4-1-flash-1017` Chat）**：新增 `internal/server/mistral_content_shape.go`，挂在 `mistralChatMessages` 的 role 别名之后、图片边界之前，**只处理 `system` 角色**：
+
+- `system.content` 为非空 text chunk 数组 → 按原顺序拼接全部 `text` 成一个字符串；文本不 trim、不重排、不丢弃
+- 数组里出现任何非 `text` 块（图片/未知类型/思考）→ **整条消息字节不变**，交上游明确报错，绝不靠删内容换 200
+- 空数组、`text` 非字符串、重复 `content`（含转义键）→ 分别保留/本地 400，零上游尝试
+
+**`user` 的 chunk 数组刻意不动**：96+2 次 `user.content` 的 `string_type` 属于同一类，但 user 数组是图片唯一能存在的位置，且图片对象、缓存提示、思考格式都已由各自边界处理；本轮收窄时确认，`TestMistralDeepSeekTextBlockScopeAndUnknownHints`、`TestMistralUnchangedHistoryKeepsInputSlice`、`TestMistralHTTPGrowingHistoryKeepsFullWirePrefix` 等既有契约要求 user 文本块**保持原字节**。把 user 一并拍平会改写这些契约保护的历史，而问题尚未在"图片边界无法修复的纯文本 user 轮"上被单变量证实，因此留待新的证据。**若线上仍有 user 侧 422，先取一条真实失败请求体再决定。**
+
+回归：`mistral_content_shape_test.go` 覆盖指令拼接/顺序/长历史/工具/大整数/缓存键不变、mock 对残留数组回 422 而新版单次 200、保守边界九例、三条本地 400、模型·协议·其他号池隔离。`TestMistralDeepSeekTextBlockScopeAndUnknownHints` 与 `TestMistralDeepSeekAnnotationsScopeAndMeaningfulValues` 的 `system` 行移交给新适配（user/assistant/其他模型不变）。`gofmt`、`go vet ./...`、`go build ./cmd/odb`、`go test ./internal/...`、`node internal/server/mistral_web_test.js` 全部通过。**本轮只改代码与文档，未部署、未重放线上请求。**
+
+另记两件本轮未解决的事：`mistral.detailLog` 经管理 API 保存恒 200 且 revision 递增，但落盘始终为 `false`（本地 `Store.Update` 单测可正确持久化 `true`），因此本轮**无法**通过详情开关抓原始请求体；该现象待单独排查。
+
 ## DeepSeek 用户历史的 1h 缓存提示 422（2026-11-24，已部署）
 
 北京时间 19:01–19:09，NewAPI 渠道 180 的 16 次上游 422 均确认是 `deepseek-v4-1-flash-1017` Chat 用户文本块的 `cache_control:{"type":"ephemeral","ttl":"1h"}` 被 Mistral 以 `extra_forbidden` 拒绝。既有适配只处理不带 TTL 的 `ephemeral` 提示；换号不能解决请求格式错误。

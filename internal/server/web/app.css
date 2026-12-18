@@ -634,6 +634,20 @@ tr[data-id]:hover { background: var(--surface); }
 .mr-status.mr-cancelled { background: var(--line2); color: var(--muted); }
 
 .mr-keys { font-size: 12px; }
+
+.mr-log {
+  margin: 0;
+  padding: 12px 14px;
+  max-height: 340px;
+  overflow: auto;
+  background: #0d1117;
+  color: #c9d1d9;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
 .mr-key { display: flex; gap: 6px; align-items: baseline; }
 .mr-key + .mr-key { margin-top: 2px; }
 .mr-key-label {
@@ -777,3 +791,27 @@ tr[data-id]:hover { background: var(--surface); }
 .alt-mode-body { margin: 4px 0 14px 26px; }
 .alt-mode-body[hidden] { display: none; }
 .alt-mode label.check { font-weight: 600; }
+
+/* Mistral 注册列表 / 已入池 切换 */
+.mr-scope-tabs {
+  display: flex;
+  gap: 6px;
+  margin: 0 0 12px;
+}
+.mr-scope-tab {
+  border: 1px solid var(--border, #e5e7eb);
+  background: transparent;
+  color: inherit;
+  border-radius: 8px;
+  padding: 6px 14px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.mr-scope-tab.active {
+  background: #111;
+  border-color: #111;
+  color: #fff;
+}
+
+#mr-log-dock .mr-log { max-height: calc(62vh - 64px); overflow: auto; margin: 0; }
+#mr-log-dock .dr-log-badge[data-zero="1"] { display: none; }

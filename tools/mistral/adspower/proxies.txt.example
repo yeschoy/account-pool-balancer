@@ -1,0 +1,5 @@
+# 代理文件：每行一个代理
+# 支持 socks5://user:pass@host:port 和 http://user:pass@host:port
+# 注意：zooproxy 的 5000 端口实际是 HTTP CONNECT，脚本会自动识别，不需要改协议
+# 示例：
+# socks5://user-region-DE-sid-xxxx-t-20:pass@us-eu.zooproxy.com:5000

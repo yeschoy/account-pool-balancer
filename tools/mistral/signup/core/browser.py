@@ -124,6 +124,11 @@ class SignupBrowser:
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-infobars",
+            # 防原始 IP 泄露：禁止 QUIC(UDP)、DNS 预取、WebRTC 非代理 UDP
+            "--disable-quic",
+            "--dns-prefetch-disable",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--enforce-webrtc-ip-permission-check",
             f"--lang={profile.locale}",
             "--window-size={},{}".format(self.viewport_w, self.viewport_h + self.chrome_px),
         ]
@@ -200,6 +205,28 @@ class SignupBrowser:
         )
         # 注入指纹覆写（在页面脚本前执行）
         self.context.add_init_script(self.profile.console_js())
+        # 阻断 WebRTC 直连 STUN 泄露原始出口 IP：清空 iceServers 并强制 relay，
+        # 没有 TURN 时不会产生任何候选地址。
+        self.context.add_init_script("""
+            (() => {
+              const Orig = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+              if (!Orig) return;
+              const Patched = function(config, ...rest) {
+                const cfg = Object.assign({}, config || {});
+                cfg.iceServers = [];
+                cfg.iceTransportPolicy = 'relay';
+                return new Orig(cfg, ...rest);
+              };
+              Patched.prototype = Orig.prototype;
+              if (Orig.generateCertificate) {
+                Patched.generateCertificate = Orig.generateCertificate.bind(Orig);
+              }
+              window.RTCPeerConnection = Patched;
+              if ('webkitRTCPeerConnection' in window) {
+                window.webkitRTCPeerConnection = Patched;
+              }
+            })();
+        """)
         # 抹除 webdriver 痕迹
         #
         # 注意：不要写 window.chrome = window.chrome || { runtime: {} }。

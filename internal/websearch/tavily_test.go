@@ -76,6 +76,31 @@ func TestTavilyFailurePrivacyNoRedirectNoRetry(t *testing.T) {
 		t.Fatal("credential-bearing redirect was followed")
 	}
 }
+func TestTavilyRecencyAndExcludedDomains(t *testing.T) {
+	var body map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []Source{
+			{Title: "keep", URL: "https://example.com/a", Content: "x"},
+			{Title: "drop", URL: "https://sub.bad.example/b", Content: "x"},
+		}})
+	}))
+	defer server.Close()
+	backend := Tavily{Endpoint: server.URL, APIKey: "fake-search-credential"}
+	result, err := backend.Search(context.Background(), Request{Query: "q", ExcludedDomains: []string{"bad.example"}, RecencyDays: 3})
+	if err != nil || len(result.Sources) != 1 || result.Sources[0].Title != "keep" {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	want := time.Now().UTC().AddDate(0, 0, -3).Format("2006-01-02")
+	excluded, _ := body["exclude_domains"].([]any)
+	if body["start_date"] != want || len(excluded) != 1 || excluded[0] != "bad.example" {
+		t.Fatalf("body=%v", body)
+	}
+	if _, err := backend.Search(context.Background(), Request{Query: "q", RecencyDays: -1}); err == nil {
+		t.Fatal("negative recency accepted")
+	}
+}
+
 func TestTavilyTimeoutAndCancellation(t *testing.T) {
 	canceled := make(chan struct{}, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -961,6 +961,15 @@ func mistralChatMessagesWithLayout(raw []byte, deepSeek, reasoningAlias bool, la
 			if (deepSeek || reasoningAlias) && role == "developer" {
 				message.set("role", []byte(`"system"`))
 			}
+			if deepSeek {
+				shapeRole := role
+				if role == "developer" {
+					shapeRole = "system" // already renamed on the wire just above
+				}
+				if err := mistralDeepSeekContentShape(message, shapeRole); err != nil {
+					return nil, false, err
+				}
+			}
 			if deepSeek && role == "user" {
 				if err := mistralUserImages(message); err != nil {
 					return nil, false, err

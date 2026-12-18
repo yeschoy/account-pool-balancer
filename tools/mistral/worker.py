@@ -276,18 +276,19 @@ def main() -> int:
         start = int(req.get("proxy_index") or 0)
 
         pool = ProxyPool()
-        gw_pool = GatewayPool()
+        # 本机调试时可以用 MISTRAL_PRE_PROXY 走一层本地出口（OVH 直连留空）。
+        gw_pool = GatewayPool(pre_proxy=os.environ.get("MISTRAL_PRE_PROXY", "").strip())
         chosen, geo = "", {}
 
         if explicit:
             local = gw_pool.get(explicit)
             geo = probe_exit(local)
-            if geo.get("ip") and geo["ip"] in used:
-                raise RuntimeError(
-                    f"出口 IP {geo['ip']} 已被其他账号使用（一 IP 一号），拒绝复用")
+            # 一个账号绑定一个代理；同一代理可被多个账号复用
             chosen = explicit
             emit_progress(f"[proxy] 指定代理 exit={geo.get('ip')} country={geo.get('country')}")
         else:
+            # 按账号顺序轮询分配：第 n 个账号取第 n % len 个代理；
+            # 代理可重复绑定，探测失败时才顺延下一个。
             for attempt in range(8):
                 px = pool.by_index(start + attempt)
                 if not px:
@@ -297,20 +298,24 @@ def main() -> int:
                 if not geo.get("ok"):
                     emit_progress(f"[proxy] {px.sid} 探测失败: {geo.get('error')}")
                     continue
-                if geo["ip"] in used:
-                    emit_progress(f"[proxy] {px.sid} exit={geo['ip']} 已用过，跳过")
-                    continue
                 chosen = px.url
                 emit_progress(
                     f"[proxy] index={start + attempt} sid={px.sid} "
-                    f"exit={geo['ip']} country={geo.get('country')}")
+                    f"exit={geo.get('ip')} country={geo.get('country')}")
                 break
             if not chosen:
-                raise RuntimeError("没有可用的未占用出口 IP（一 IP 一号）")
+                raise RuntimeError("没有可用的代理（全部探测失败）")
 
-        # headless=False：走 xvfb 里的 headed 真 Chrome，WebGL 是真 GPU
-        runner = HybridRunner(pool=pool, gw=gw_pool, headless=False)
-        runner.debug(True)
+        # headless=False：走 xvfb 里的 headed 真 Chrome，WebGL 是真 GPU；
+        # 本机调试可设 MISTRAL_HEADLESS=1 避免弹窗（会牺牲部分指纹真实性）。
+        headless = os.environ.get("MISTRAL_HEADLESS", "").strip() == "1"
+        runner = HybridRunner(pool=pool, gw=gw_pool, headless=headless)
+        runner.debug(True, stream=sys.stderr)
+        from core.cf import provider_from_env, token_from_env
+        emit_progress("[cf] %s %s" % (
+            provider_from_env(),
+            "已配置（仅在触发 Cloudflare challenge / Turnstile 时调用）"
+            if token_from_env() else "未配置：出现盾会直接失败"))
 
         res = runner.run(
             email=email,
@@ -334,10 +339,13 @@ def main() -> int:
             "keys": res.keys or {},
             "vibe_cli_key": res.vibe_cli_key,
             "sid": res.sid,
+            "proxy": chosen,
             "exit_ip": res.exit_ip,
             "country": res.country,
             "status": res.status,
             "error": res.error,
+            "cf_solved": res.cf_hits,
+            "session": res.session,
             # 分配到的卡（脱敏，仅用于展示与后续订阅关联）
             "card_masked": card.masked() if card else "",
             "card_expiry": card.expiry if card else "",
@@ -357,7 +365,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    finally:
-        stop_display()
+    # Xvfb 是容器级共享显示，不在单次任务结束时销毁，避免并发任务互相打断显示。
+    sys.exit(main())

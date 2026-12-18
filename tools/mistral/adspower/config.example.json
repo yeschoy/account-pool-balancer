@@ -1,0 +1,9 @@
+{
+  "adspower_base": "http://local.adspower.net:50325",
+  "adspower_api_key": "PUT_YOUR_ADSPOWER_API_KEY_HERE",
+  "group_name": "mistral",
+  "password": "PUT_YOUR_UNIFIED_PASSWORD",
+  "redeem_code": "MISTRALVIBE",
+  "max_card_uses": 3,
+  "pre_proxy": ""
+}

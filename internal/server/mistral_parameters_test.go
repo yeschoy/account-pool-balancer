@@ -156,7 +156,9 @@ func TestMistralDeveloperRoleOnlyAndCombinedWirePreservation(t *testing.T) {
 	messages := `[ { "role" : "developer", "content" : [{"type":"text","text":"original"}], "n":9007199254740993, "tag":1,"tag":2 }, {"role":"user","content":"q"}, {"role":"developer","content":"late","tool_call_id":"opaque"}, {"role":"assistant","tool_calls":[{"id":"tool-id","function":{"arguments":"{\"large\":9007199254740993}"}}]}, {"role":"tool","tool_call_id":"tool-id","content":"result"} ]`
 	body := []byte(`{ "model":"deepseek-v4-1-flash-1017", "reasoning_effort":"low", "messages":` + messages + `, "prompt_cache_key":null }`)
 	out, _, err := prepareMistralRequest(body, "/v1/chat/completions", "scope")
-	want := strings.ReplaceAll(string(body), `"developer"`, `"system"`)
+	// The renamed instruction's text chunks are joined like any DeepSeek system
+	// turn (mistral_content_shape.go); every other byte stays as sent.
+	want := strings.Replace(strings.ReplaceAll(string(body), `"developer"`, `"system"`), `[{"type":"text","text":"original"}]`, `"original"`, 1)
 	if err != nil || string(out) != want {
 		t.Fatalf("developer changed more than role: %s %v", out, err)
 	}
@@ -190,7 +192,7 @@ func TestMistralDeveloperRoleOnlyAndCombinedWirePreservation(t *testing.T) {
 					t.Fatalf("neighbor wire bytes changed: %s", k)
 				}
 			}
-			if string(got["messages"]) != strings.ReplaceAll(messages, `"developer"`, `"system"`) {
+			if string(got["messages"]) != strings.Replace(strings.ReplaceAll(messages, `"developer"`, `"system"`), `[{"type":"text","text":"original"}]`, `"original"`, 1) {
 				t.Fatal("message order/tool/number bytes changed")
 			}
 		}

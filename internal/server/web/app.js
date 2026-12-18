@@ -1337,7 +1337,7 @@ function accountForm(a) {
     <label>权重</label><input id="f-weight" type="number" min="1" max="100" value="${v('weight', 1)}">
     <label>优先级</label><input id="f-prio" type="number" min="1" max="100" value="${v('priority', 50)}">
     <span class="hint">数字越小越优先，同优先级内按策略排序</span>
-    <label>出站代理</label><input id="f-proxy" type="text" autocomplete="off" value="${v('proxyUrl')}" placeholder="http:// 或 socks5://（留空不变）">
+    <label>出站代理（大模型 API 调用）</label><input id="f-proxy" type="text" autocomplete="off" value="${v('proxyUrl')}" placeholder="http:// 或 socks5://（留空不变）">
     ${isFactory() ? `<label>推理 UA</label><input id="f-ua" type="text" autocomplete="off" value="${v('userAgent')}" placeholder="留空使用默认/UA池">` : ''}
     ${pool === 'tokenharbor' ? '<span></span><span class="hint">号池与注册机代理独立设置，此处修改不影响原注册记录；新建入池时默认沿用注册代理。换出口后旧套餐/周用量失效，重新检测通过前暂停调度。</span>' : ''}
   ${pool === 'opencode-go' ? '<span></span><span class="hint">支持 HTTP/HTTPS、SOCKS5/SOCKS5H 的 IPv6 代理，例如 socks5h://[2001:db8::10]:1080（示例地址须替换）。IPv6 主机须带方括号；代理入口地址不代表它的实际出口。</span>' : ''}
@@ -2441,6 +2441,8 @@ boot();
 // Mistral 注册机
 // ===================================================================
 let mistralPollTimer = null;
+let mistralRows = [];
+let mistralLogId = '';
 
 const MR_STATUS_LABEL = {
   queued: '排队中',
@@ -2476,7 +2478,7 @@ async function loadMistralRegistrations() {
   stopMistralPolling();
   mistralPollTimer = setInterval(() => {
     loadMistralCandidates().catch(() => {});
-  }, 5000);
+  }, 3000);
 }
 
 async function loadMistralStatus() {
@@ -2494,16 +2496,29 @@ async function loadMistralStatus() {
   }
 }
 
+let mrScope = 'active';
+let mrSelected = new Set();
+
 async function loadMistralCandidates() {
   const tbody = document.getElementById('mr-rows');
   const errEl = document.getElementById('mr-poll-error');
+  const apiProxyPanel = document.getElementById('mr-api-proxy-panel');
+  if (apiProxyPanel) apiProxyPanel.style.display = mrScope === 'imported' ? '' : 'none';
+  const unsubPanel = document.getElementById('mr-unsub-panel');
+  if (unsubPanel) unsubPanel.style.display = mrScope === 'imported' ? '' : 'none';
+  const settingsPanel = document.getElementById('mr-settings-panel');
+  if (settingsPanel) settingsPanel.style.display = mrScope === 'imported' ? 'none' : '';
+  const regForm = document.getElementById('mr-form');
+  if (regForm) regForm.style.display = mrScope === 'imported' ? 'none' : '';
   if (!tbody) return;
   try {
-    const d = await api('GET', '/api/mistral/candidates');
+    const d = await api('GET', '/api/mistral/candidates?scope=' + encodeURIComponent(mrScope));
     const rows = d.candidates || [];
+    mistralRows = rows;
     const active = new Set(d.active || []);
     if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无任务。</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="7" class="muted">' +
+        (mrScope === 'imported' ? '还没有已入池的账号。' : '暂无任务。') + '</td></tr>';
       if (errEl) errEl.textContent = '';
       return;
     }
@@ -2515,23 +2530,100 @@ async function loadMistralCandidates() {
         ? `<button type="button" class="btn small" data-mr-cancel="${c.id}">取消</button>`
         : `<button type="button" class="btn small primary" data-mr-run="${c.id}">开始</button>`;
       const err = c.error ? `<div class="error">${escapeHtml(c.error)}</div>` : '';
+      const bind = c.proxy_url
+        ? `<div class="muted small">${c.exit_ip ? 'IP ' + escapeHtml(c.exit_ip) : '代理已绑定'}</div>`
+        : '';
+      const plan = c.plan
+        ? `<b>${escapeHtml(c.plan)}</b>` +
+          (c.plan_status || c.plan_renew
+            ? `<div class="muted small">${escapeHtml(c.plan_status || '')}${c.plan_renew ? ' · ' + escapeHtml(c.plan_renew) : ''}</div>`
+            : '')
+        : '<span class="muted">—</span>';
+      const imported = !!c.imported_account_id;
+      const sel = `<input type="checkbox" class="mr-sel" data-mr-sel="${c.id}" ${mrSelected.has(c.id) ? 'checked' : ''}>`;
+      const poolBtn = imported
+        ? `<button type="button" class="btn small ghost" data-mr-unimport="${c.id}">回退</button>`
+        : (c.keys && c.keys.api
+          ? `<button type="button" class="btn small" data-mr-import="${c.id}">入池</button>`
+          : '');
       return `<tr>
-        <td>${escapeHtml(c.email)}${err}</td>
-        <td><span class="mr-status mr-${c.status}">${label}</span></td>
+        <td>${sel}</td>
+        <td>${escapeHtml(c.email)}${err}${bind}</td>
+        <td><span class="mr-status mr-${c.status}">${label}</span>${c.detail ? `<div class="muted small">${escapeHtml(c.detail)}</div>` : ''}</td>
+        <td class="mr-plan">${plan}${c.card_masked ? `<div class="muted small">${c.card_assigned ? '卡' : '待绑卡'} ****${escapeHtml(c.card_masked)}</div>` : ''}</td>
         <td class="mr-keys">${mistralKeySummary(c.keys)}</td>
-        <td>${c.imported_account_id
-          ? '<span class="mr-status mr-ready">已入池</span>'
+        <td>${imported
+          ? `<span class="mr-status mr-ready">已入池${c.imported_pool === 'mistral-vip' ? ' · VIP' : (c.imported_pool === 'both' ? ' · Mistral+VIP' : '')}${(c.imported_account_id || '').includes(',') ? ' · Vibe+Studio' : ''}</span>`
           : (c.import_to_pool ? '<span class="muted">待入池</span>' : '<span class="muted">—</span>')}</td>
         <td class="actions">
-          ${act}
+          ${imported ? '' : act}
+          <button type="button" class="btn small ghost" data-mr-log="${c.id}">日志</button>
+          <button type="button" class="btn small ghost" data-mr-plan="${c.id}">套餐</button>
+          ${(c.plan || '').toLowerCase() === 'pro' ? '' : `<button type="button" class="btn small ghost" data-mr-card="${c.id}">选卡</button>`}
+          <button type="button" class="btn small" data-mr-pro="${c.id}">开 Pro</button>
+          ${poolBtn}
+          ${imported ? '' : `<button type="button" class="btn small ghost" data-mr-ip="${c.id}">换 IP</button>`}
           <button type="button" class="btn small ghost" data-mr-del="${c.id}">删除</button>
         </td>
       </tr>`;
     }).join('');
+    renderMistralLog();
+    loadMistralLogs().catch(() => {});
     if (errEl) errEl.textContent = '';
   } catch (e) {
     if (errEl) errEl.textContent = '刷新失败：' + e.message;
   }
+}
+
+let mrLogSeq = 0;
+let mrLogLines = [];
+let mrLogUnread = 0;
+
+function setMistralLogOpen(open) {
+  const dock = document.getElementById('mr-log-dock');
+  const btn = document.getElementById('mr-log-toggle');
+  if (!dock) return;
+  if (open) mrLogUnread = 0;
+  dock.classList.toggle('expanded', !!open);
+  dock.classList.toggle('collapsed', !open);
+  if (btn) btn.setAttribute('aria-expanded', String(!!open));
+  renderMistralLog();
+  if (open) loadMistralLogs().catch(() => {});
+}
+
+async function loadMistralLogs() {
+  try {
+    const first = mrLogSeq === 0 && mrLogLines.length === 0;
+    const d = await api('GET', '/api/mistral/logs?after=' + mrLogSeq);
+    const entries = d.entries || [];
+    if (d.last_seq != null) mrLogSeq = Math.max(mrLogSeq, d.last_seq);
+    if (!entries.length) return;
+    for (const e of entries) {
+      mrLogLines.push(`${e.time} [${e.email || e.id}] ${e.line}`);
+      if (mrLogLines.length > 1500) mrLogLines.shift();
+    }
+    const dock = document.getElementById('mr-log-dock');
+    const open = dock && dock.classList.contains('expanded');
+    if (!open && !first) mrLogUnread += entries.length;
+    renderMistralLog();
+  } catch (e) { /* 轮询失败忽略 */ }
+}
+
+function renderMistralLog() {
+  const dock = document.getElementById('mr-log-dock');
+  const pre = document.getElementById('mr-log');
+  const title = document.getElementById('mr-log-title');
+  const badge = document.getElementById('mr-log-badge');
+  if (!dock || !pre) return;
+  if (title) title.textContent = 'Mistral 统一日志';
+  if (badge) {
+    badge.textContent = mrLogUnread > 99 ? '99+' : String(mrLogUnread);
+    badge.dataset.zero = mrLogUnread ? '0' : '1';
+  }
+  const log = mrLogLines.length ? mrLogLines.join('\n') : '（暂无日志，开始注册后会实时输出）';
+  const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+  if (pre.textContent !== log) pre.textContent = log;
+  if (atBottom) pre.scrollTop = pre.scrollHeight;
 }
 
 function escapeHtml(s) {
@@ -2576,17 +2668,217 @@ document.addEventListener('DOMContentLoaded', () => {
   const refresh = document.getElementById('mr-refresh');
   if (refresh) refresh.addEventListener('click', () => loadMistralRegistrations());
 
+  const logClose = document.getElementById('mr-log-close');
+  if (logClose) {
+    logClose.addEventListener('click', () => setMistralLogOpen(false));
+  }
+  const logToggle = document.getElementById('mr-log-toggle');
+  if (logToggle) {
+    logToggle.addEventListener('click', () => {
+      const dock = document.getElementById('mr-log-dock');
+      setMistralLogOpen(!(dock && dock.classList.contains('expanded')));
+    });
+  }
+
+  const planRefresh = document.getElementById('mr-plan-refresh');
+  if (planRefresh) {
+    planRefresh.addEventListener('click', async () => {
+      planRefresh.disabled = true;
+      const msg = document.getElementById('mr-settings-msg');
+      if (msg) { msg.textContent = '刷新套餐中…'; msg.className = 'muted'; }
+      try {
+        const d = await api('POST', '/api/mistral/refresh-plans', {});
+        const text = `套餐已刷新：${d.accounts || 0} 个账号`;
+        if (msg) { msg.textContent = text; msg.className = 'muted'; }
+        toast(text);
+        loadMistralCandidates();
+      } catch (e) {
+        if (msg) { msg.textContent = '刷新套餐失败：' + e.message; msg.className = 'error'; }
+        toast('刷新套餐失败：' + e.message);
+      } finally {
+        planRefresh.disabled = false;
+      }
+    });
+  }
+
+  const unbind = document.getElementById('mr-unbind');
+  if (unbind) {
+    unbind.addEventListener('click', async () => {
+      if (!confirm('对已保存会话的账号删除全部支付方式？此操作会调用 Stripe 解绑。')) return;
+      unbind.disabled = true;
+      const msg = document.getElementById('mr-settings-msg');
+      if (msg) { msg.textContent = '解绑中…'; msg.className = 'muted'; }
+      try {
+        const d = await api('POST', '/api/mistral/unbind', {});
+        const text = `解绑完成：${d.accounts || 0} 个账号，删除 ${d.removed || 0} 个支付方式`;
+        if (msg) { msg.textContent = text; msg.className = 'muted'; }
+        toast(text);
+        loadMistralCandidates();
+      } catch (e) {
+        if (msg) { msg.textContent = '解绑失败：' + e.message; msg.className = 'error'; }
+        toast('解绑失败：' + e.message);
+      } finally {
+        unbind.disabled = false;
+      }
+    });
+  }
+
   document.addEventListener('click', async (ev) => {
     const t = ev.target;
     if (!(t instanceof HTMLElement)) return;
 
-    if (t.dataset.mrRun) {
+    if (t.id === 'mr-bulk-unsub') {
+      ev.preventDefault();
+      const importedRows = mistralRows.filter((x) => x.imported_account_id);
+      const targets = importedRows.filter((x) => mrSelected.has(x.id));
+      if (!targets.length) { toast('请先在已入池勾选要取消订阅的账号'); return; }
+      if (!confirm(`确认取消所选 ${targets.length} 个已入池账号的 Pro 订阅？`)) return;
+      const check = prompt('二次确认：输入“取消”后才会执行，取消后订阅不会自动恢复', '');
+      if (check !== '取消') { toast('已放弃'); return; }
+      t.disabled = true;
+      try {
+        const d = await api('POST', '/api/mistral/candidates/bulk-unsubscribe', {
+          ids: targets.map((x) => x.id),
+        });
+        toast(`已取消 ${d.succeeded} 个，失败 ${d.failed} 个`);
+        mrSelected.clear();
+        loadMistralCandidates();
+      } catch (e) {
+        toast('取消订阅失败：' + e.message);
+      } finally { t.disabled = false; }
+    } else if (t.id === 'mr-api-assign') {
+      ev.preventDefault();
+      const importedRows = mistralRows.filter((x) => x.imported_account_id);
+      let targets = importedRows.filter((x) => mrSelected.has(x.id));
+      if (!targets.length) targets = importedRows;
+      if (!targets.length) { toast('已入池列表为空'); return; }
+      const proxies = document.getElementById('mr-api-proxies').value
+        .split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+      t.disabled = true;
+      try {
+        const d = await api('POST', '/api/mistral/candidates/assign-proxy', {
+          ids: targets.map((x) => x.id), proxies,
+        });
+        toast(`已更新 ${d.updated} 个，失败 ${d.failed} 个`);
+        mrSelected.clear();
+        loadMistralCandidates();
+      } catch (e) {
+        toast('设置代理失败：' + e.message);
+      } finally { t.disabled = false; }
+    } else if (t.id === 'mr-bulk-import') {
+      ev.preventDefault();
+      const ids = Array.from(mrSelected);
+      if (!ids.length) { toast('请先勾选账号'); return; }
+      const choice = prompt('批量入池到哪个池？\n输入 mistral = Mistral 池\n输入 vip = Mistral VIP 池\n输入 both = 两个池都入', '');
+      if (choice === null) return;
+      const p = choice.trim().toLowerCase();
+      if (p !== 'mistral' && p !== 'vip' && p !== 'both') { toast('请输入 mistral、vip 或 both'); return; }
+      const pool = p;
+      t.disabled = true;
+      try {
+        const d = await api('POST', '/api/mistral/candidates/bulk-import', { ids, pool });
+        toast(`已入池 ${d.imported} 个，跳过 ${d.skipped} 个，失败 ${d.failed} 个`);
+        mrSelected.clear();
+        loadMistralCandidates();
+      } catch (e) {
+        toast('批量入池失败：' + e.message);
+      } finally { t.disabled = false; }
+    } else if (t.dataset.mrScope) {
+      ev.preventDefault();
+      mrScope = t.dataset.mrScope;
+      mrSelected.clear();
+      document.querySelectorAll('.mr-scope-tab').forEach((el) => {
+        el.classList.toggle('active', el.dataset.mrScope === mrScope);
+      });
+      loadMistralCandidates();
+    } else if (t.dataset.mrImport) {
+      ev.preventDefault();
+      const choice = prompt('入池到哪个池？\n输入 mistral = Mistral 池\n输入 vip = Mistral VIP 池\n输入 both = 两个池都入', '');
+      if (choice === null) return;
+      const p = choice.trim().toLowerCase();
+      if (p !== 'mistral' && p !== 'vip' && p !== 'both') { toast('请输入 mistral、vip 或 both'); return; }
+      const pool = p;
+      try {
+        const d = await api('POST', '/api/mistral/candidates/' + t.dataset.mrImport + '/import',
+          { pool });
+        toast('已入池：' + (d.pool === 'mistral-vip' ? 'Mistral VIP' : 'Mistral'));
+        loadMistralCandidates();
+      } catch (e) { toast('入池失败：' + e.message); }
+    } else if (t.dataset.mrUnimport) {
+      ev.preventDefault();
+      if (!confirm('把该账号从 Mistral 账号池回退？')) return;
+      try {
+        await api('POST', '/api/mistral/candidates/' + t.dataset.mrUnimport + '/unimport', {});
+        toast('已回退');
+        loadMistralCandidates();
+      } catch (e) { toast('回退失败：' + e.message); }
+    } else if (t.dataset.mrPlan) {
+      ev.preventDefault();
+      t.disabled = true;
+      try {
+        const d = await api('POST', '/api/mistral/candidates/' + t.dataset.mrPlan + '/refresh-plan', {});
+        toast('套餐：' + (d.plan || '未知') + (d.status ? ' · ' + d.status : ''));
+        loadMistralCandidates();
+      } catch (e) { toast('刷新套餐失败：' + e.message); }
+      finally { t.disabled = false; }
+    } else if (t.dataset.mrLog) {
+      ev.preventDefault();
+      mistralLogId = t.dataset.mrLog;
+      setMistralLogOpen(true);
+    } else if (t.dataset.mrRun) {
       ev.preventDefault();
       try {
         await api('POST', '/api/mistral/candidates/' + t.dataset.mrRun + '/register', {});
         toast('已开始注册');
         loadMistralCandidates();
       } catch (e) { toast(e.message); }
+    } else if (t.dataset.mrIp) {
+      ev.preventDefault();
+      const cur = mistralRows.find((x) => x.id === t.dataset.mrIp) || {};
+      const tip = (cur.exit_ip ? `当前出口 IP：${cur.exit_ip}\n` : '') +
+        '编辑注册代理 URL（仅注册/绑卡/订阅，留空 = 从池里轮换下一个）';
+      const url = prompt(tip, cur.proxy_url || '');
+      if (url === null) return;
+      try {
+        await api('POST', '/api/mistral/candidates/' + t.dataset.mrIp + '/proxy',
+          { proxy_url: url.trim() });
+        toast('已更换绑定代理，下次运行生效');
+        loadMistralCandidates();
+      } catch (e) { toast('换 IP 失败：' + e.message); }
+    } else if (t.dataset.mrCard) {
+      ev.preventDefault();
+      try {
+        const d = await api('GET', '/api/mistral/cards');
+        const cards = d.cards || [];
+        if (!cards.length) { toast('设置里还没有可用的卡'); return; }
+        const c = mistralRows.find((x) => x.id === t.dataset.mrCard) || {};
+        const cur = (c.card_index >= 0 && c.card_index < cards.length) ? c.card_index + 1 : 1;
+        const list = cards.map((x, i) => `${i + 1}. ****${x.masked}`).join('\n');
+        const v = prompt(`选择该账号使用的卡（输入序号）：\n${list}`, String(cur));
+        if (v === null) return;
+        const idx = parseInt(v, 10) - 1;
+        if (!(idx >= 0 && idx < cards.length)) { toast('序号无效'); return; }
+        await api('POST', `/api/mistral/candidates/${t.dataset.mrCard}/card`, { card_index: idx });
+        toast('已设置卡 ****' + cards[idx].masked);
+        loadMistralCandidates();
+      } catch (e) { toast('选卡失败：' + e.message); }
+    } else if (t.dataset.mrPro) {
+      ev.preventDefault();
+      if (!confirm('将使用配置的银行卡绑定并支付 Pro 订阅（$14.99/月），确认继续？')) return;
+      t.disabled = true;
+      mistralLogId = t.dataset.mrPro;
+      setMistralLogOpen(true);
+      loadMistralCandidates().catch(() => {});
+      toast('已开始绑卡订阅，日志面板会显示进度');
+      try {
+        const d = await api('POST', '/api/mistral/candidates/' + t.dataset.mrPro + '/subscribe-pro', {});
+        toast(d.ok ? ('Pro 订阅成功，卡 ****' + (d.last4 || '')) : ('订阅失败：' + (d.error || d.status || 'unknown')));
+        loadMistralCandidates();
+      } catch (e) {
+        toast('订阅失败：' + e.message);
+      } finally {
+        t.disabled = false;
+      }
     } else if (t.dataset.mrCancel) {
       ev.preventDefault();
       try {
@@ -2623,6 +2915,12 @@ async function loadMistralSettings() {
     const st = d.settings || {};
     document.getElementById('ms-proxy-urls').value = (st.proxyUrls || []).join('\n');
     document.getElementById('ms-mailbox-proxy').value = st.mailboxProxy || '';
+    const capEl = document.getElementById('ms-captcha-token');
+    if (capEl) capEl.value = st.captchaToken || '';
+    const twoEl = document.getElementById('ms-twocaptcha-token');
+    if (twoEl) twoEl.value = st.twoCaptchaToken || '';
+    const capProvider = document.getElementById('ms-captcha-provider');
+    if (capProvider) capProvider.value = st.captchaProvider || '';
     const cardBox = document.getElementById('ms-card-lines');
     if (cardBox) cardBox.value = (st.cardLines || []).join('\n');
     renderCardStatus(d);
@@ -2686,6 +2984,9 @@ document.addEventListener('DOMContentLoaded', () => {
             cardLines: document.getElementById('ms-card-lines').value
               .split('\n').map((x) => x.trim()).filter(Boolean),
             mailboxProxy: document.getElementById('ms-mailbox-proxy').value.trim(),
+            captchaToken: (document.getElementById('ms-captcha-token') || {}).value || '',
+            captchaProvider: (document.getElementById('ms-captcha-provider') || {}).value || '',
+            twoCaptchaToken: (document.getElementById('ms-twocaptcha-token') || {}).value || '',
             workerPath: '',
             workerPython: '',
             concurrency: 1,
@@ -2728,5 +3029,20 @@ document.addEventListener('DOMContentLoaded', () => {
         out.className = 'error';
       }
     });
+  }
+});
+
+
+document.addEventListener('change', (ev) => {
+  const t = ev.target;
+  if (!(t instanceof HTMLElement)) return;
+  if (t.id === 'mr-sel-all') {
+    const on = t.checked;
+    document.querySelectorAll('[data-mr-sel]').forEach((el) => {
+      el.checked = on;
+      if (on) mrSelected.add(el.dataset.mrSel); else mrSelected.delete(el.dataset.mrSel);
+    });
+  } else if (t.dataset && t.dataset.mrSel) {
+    if (t.checked) mrSelected.add(t.dataset.mrSel); else mrSelected.delete(t.dataset.mrSel);
   }
 });

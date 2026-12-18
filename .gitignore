@@ -24,6 +24,14 @@ tokenharbor-signup.json
 /tools/liner/proxies.txt
 /tools/liner/*.jsonl
 /tools/liner/__pycache__/
+# 卡台模块（本地配置/测试私钥/生产配置不入库）
+!/tools/cardplatform/
+/tools/cardplatform/config.json
+/tools/cardplatform/config.test.json
+/tools/cardplatform/config.prod.json
+/tools/cardplatform/secrets/
+/tools/cardplatform/__pycache__/
+/tools/cardplatform/**/*.pyc
 /tools/mistral/capture/
 /tools/mistral/signup/data/
 /tools/mistral/signup/accounts.txt

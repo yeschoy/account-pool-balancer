@@ -17,6 +17,10 @@ type Request struct {
 	Query          string   `json:"query"`
 	AllowedDomains []string `json:"allowedDomains,omitempty"`
 	ContextSize    string   `json:"contextSize,omitempty"`
+	// ExcludedDomains drops matching hosts and their subdomains.
+	ExcludedDomains []string `json:"excludedDomains,omitempty"`
+	// RecencyDays limits results to pages published in the last N days (0 = no limit).
+	RecencyDays int `json:"recencyDays,omitempty"`
 }
 type Source struct {
 	Title   string `json:"title"`
@@ -63,6 +67,10 @@ func (t *Tavily) Search(ctx context.Context, q Request) (Result, error) {
 	if err != nil {
 		return Result{}, &Error{Code: "invalid_search_domains", Status: 400}
 	}
+	excluded, err := NormalizeDomains(q.ExcludedDomains)
+	if err != nil || q.RecencyDays < 0 {
+		return Result{}, &Error{Code: "invalid_search_domains", Status: 400}
+	}
 	contentLimit := 12000
 	switch q.ContextSize {
 	case "":
@@ -78,6 +86,12 @@ func (t *Tavily) Search(ctx context.Context, q Request) (Result, error) {
 	payload := map[string]any{"query": q.Query, "topic": "general", "search_depth": "basic", "include_answer": false, "include_raw_content": false, "include_usage": true, "max_results": limit}
 	if len(domains) > 0 {
 		payload["include_domains"] = domains
+	}
+	if len(excluded) > 0 {
+		payload["exclude_domains"] = excluded
+	}
+	if q.RecencyDays > 0 {
+		payload["start_date"] = time.Now().UTC().AddDate(0, 0, -min(q.RecencyDays, 36500)).Format("2006-01-02")
 	}
 	body, _ := json.Marshal(payload)
 	timeout := t.Timeout
@@ -123,6 +137,9 @@ func (t *Tavily) Search(ctx context.Context, q Request) (Result, error) {
 	out := Result{Sources: make([]Source, 0, len(wire.Results)), Credits: wire.Usage.Credits}
 	for _, s := range wire.Results {
 		parsed, e := url.Parse(s.URL)
+		if e == nil && len(excluded) > 0 && DomainAllowed(parsed.Hostname(), excluded) {
+			continue
+		}
 		if e != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.User != nil || len(s.URL) > 4096 || len(s.Title) > 4096 {
 			return Result{}, &Error{Code: "invalid_search_source", Status: 502}
 		}

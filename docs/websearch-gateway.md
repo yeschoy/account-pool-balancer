@@ -65,6 +65,21 @@ go build -o /受控运行目录/websearch-gateway ./cmd/websearch-gateway
 
 `GET /r/<route>/v1/models` 可透传目录；`POST /r/<route>/v1/chat/completions` 仅原生透传。目录可见不等于推理/搜索授权，POST还要通过该路由的模型名单。
 
+## Codex 独立搜索 `/v1/alpha/search`（代码已实现，未部署）
+
+Codex 的 `web.run` 对 `supports_standalone_web_search = true` 的自定义供应商会 `POST {base_url}/alpha/search`（JSON，非流式）。NewAPI 对不支持该路径的渠道会返回 `500 channel does not support /v1/alpha/search`。该错误来自 NewAPI 渠道类型白名单，与本网关无关。**无需修改 NewAPI 源码**：渠道类型 60「New API」（上游须实现同名路径）或 58「Advanced Custom」（须配置匹配该路径的路由）会原样转发。
+
+- 启用：compat 路由显式加 `"alphaSearch": true`（默认关闭，native/disabled 路由不允许配置）。未启用时该路径仍是 404 `unsupported_endpoint`。已部署的配置没有该字段，行为不变。
+- 入口：`POST /r/<route>/v1/alpha/search`，同路由 Bearer 凭据。NewAPI 类型60渠道 Base URL 填 `http://websearch-gateway:8791/r/mistral`，NewAPI 会追加 `/v1/alpha/search`。
+- 不调用任何模型，只调用搜索后端（Tavily）；因此不用 pool owner，也**不校验** `allowedModels`（Codex 发来的是客户端模型名，要求 `model` 为非空字符串）。并发、超时、body 上限沿用网关全局限制。
+- 响应：`{"output":"<文本>","encrypted_output":null,"results":[{type:"text_result",ref_id,url,title,snippet,domain}]}`。`output` 明示搜索内容是不可信第三方数据。`max_output_tokens` 按约4字节/token裁剪（最小2048字节，上限256KiB）并标注已截断。需要 Codex 新版（`output`字段为必填明文；只认`encrypted_output`的旧版无法使用）。
+- **已实现**：`search_query`（≤`maxSearches`条，默认3，超出部分在输出里明确说明未执行）、`recency`（天数，映射 Tavily `start_date`）、命令级 `domains` 与 `settings.filters.allowed_domains`（取交集，交集为空则400）、`blocked_domains`（`exclude_domains`并复核返回URL）、`search_context_size`。
+- **明确不支持**（HTTP 200，输出里写"Not executed"，不伪造结果）：`open`/`click`/`find`（网关不抓取网页）、`literature_search_query`、`image_query`、`screenshot`、`finance`、`weather`、`sports`、`time`、未知命令。仅含这些命令时不调用搜索后端。
+- **明确拒绝**（HTTP 400，不发搜索）：`external_web_access`为false/`cached`/`indexed`（Codex 需 `web_search = "live"`，与 Responses 搜索同一原则）、非空 `user_location`、未知 settings 项或 filters 项、未知 query 字段、非法域名、`recency`越界、含网关凭据的 query、非法 `max_output_tokens`。
+- 顶层未知字段（如 `prompt_cache_key`、`reasoning`、`input`）被忽略。
+- 日志只记路由、结果码、搜索次数、未执行命令数和 credits，不含 query/结果。
+- 验证状态：本地单元/竞态测试（假搜索后端）通过；**尚未部署，也未用真实 Codex、NewAPI 渠道或真实 Tavily 验收**。
+
 ## 路由模式
 
 | mode | 行为 |

@@ -79,7 +79,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.writeError(w, invalid("unsupported_query", "Query parameters are not supported"))
 		return
 	}
-	if !(r.Method == "GET" && path == "/v1/models" || r.Method == "POST" && (path == "/v1/responses" || path == "/v1/chat/completions")) {
+	alphaEnabled := path == alphaSearchPath && route.Mode == "compat" && route.AlphaSearch
+	if !(r.Method == "GET" && path == "/v1/models" || r.Method == "POST" && (path == "/v1/responses" || path == "/v1/chat/completions" || alphaEnabled)) {
 		g.writeError(w, &gatewayError{404, "unsupported_endpoint", "Endpoint is not supported"})
 		return
 	}
@@ -115,6 +116,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		o, err = decodeObject(body)
 		if err != nil {
 			g.writeError(w, invalid("invalid_request", "Request must be unambiguous JSON object"))
+			return
+		}
+		if path == alphaSearchPath {
+			g.alphaSearch(w, r, route, o)
 			return
 		}
 		if len(route.AllowedModels) > 0 {

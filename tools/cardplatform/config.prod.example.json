@@ -1,0 +1,14 @@
+{
+  "base_url": "https://ymapi.amzkeys.com:15970",
+  "app_id": "PUT_PROD_APPID",
+  "app_key": "PUT_PROD_APPKEY",
+  "private_key_path": "/path/to/merchant_private_key.pem",
+  "timeout": 60,
+  "proxy": "socks5h://127.0.0.1:12091",
+  "ram_mode": "rsa_private",
+  "card_type": 467845,
+  "open_amount": 10,
+  "max_binds": 3,
+  "poll_interval": 15,
+  "poll_timeout": 420
+}

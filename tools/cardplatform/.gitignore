@@ -1,0 +1,8 @@
+config.json
+config.test.json
+config.prod.json
+config.actcard.json
+secrets/
+data/
+__pycache__/
+*.pyc

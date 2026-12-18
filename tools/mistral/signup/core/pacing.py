@@ -59,35 +59,35 @@ class PaceStep:
 # 数值来自实测真人节奏的下限附近，宁可偏慢。
 STEPS: dict[str, PaceStep] = {
     # --- 阶段 A：注册 ---
-    "register_start":   PaceStep("注册前停留",     3.0,   8.0),
-    "after_register":   PaceStep("注册后缓冲",     6.0,  14.0),
-    "before_send_code": PaceStep("发码前停留",     2.0,   5.0),
-    "after_send_code":  PaceStep("发码后等邮件",   3.0,   8.0),
-    "before_submit_code": PaceStep("填验证码前",   2.5,   7.0),
-    "after_verify":     PaceStep("验证通过后",     5.0,  12.0),
+    "register_start":   PaceStep("注册前停留",     2.0,   5.0),
+    "after_register":   PaceStep("注册后缓冲",     1.5,   4.0),
+    "before_send_code": PaceStep("发码前停留",     1.0,   2.0),
+    "after_send_code":  PaceStep("发码后等邮件",   2.0,   5.0),
+    "before_submit_code": PaceStep("填验证码前",   1.0,   2.5),
+    "after_verify":     PaceStep("验证通过后",     2.0,   4.0),
 
     # --- 阶段 B：登录 + ToS ---
     # 注册到登录是关键跃迁，给足间隔
-    "register_to_login": PaceStep("注册→登录",    20.0,  60.0),
-    "after_login":       PaceStep("登录后落定",     4.0,  10.0),
-    "before_studio_tos": PaceStep("Studio ToS 前",  3.0,   8.0),
-    "after_studio_tos":  PaceStep("Studio ToS 后",  2.5,   6.0),
-    "before_chat_act":   PaceStep("Chat 操作前",    3.0,   7.0),
-    "after_chat_tos":    PaceStep("Chat ToS 后",    2.5,   6.0),
-    "before_vibe_key":   PaceStep("建 Vibe Key 前", 3.0,   8.0),
+    "register_to_login": PaceStep("注册→登录",     8.0,  20.0),
+    "after_login":       PaceStep("登录后落定",     1.5,   4.0),
+    "before_studio_tos": PaceStep("Studio ToS 前",  1.0,   2.5),
+    "after_studio_tos":  PaceStep("Studio ToS 后",  1.0,   2.0),
+    "before_chat_act":   PaceStep("Chat 操作前",    1.0,   2.5),
+    "after_chat_tos":    PaceStep("Chat ToS 后",    1.0,   2.0),
+    "before_vibe_key":   PaceStep("建 Vibe Key 前", 1.0,   2.5),
 
     # --- 阶段 C：建 Key ---
     # 连续建三把是明显的机器特征，这里给较大的间隔
-    "between_keys":      PaceStep("两把 Key 之间", 8.0,  25.0),
-    "after_keys":        PaceStep("建完 Key 后",    2.0,   5.0),
+    "between_keys":      PaceStep("两把 Key 之间", 3.0,   8.0),
+    "after_keys":        PaceStep("建完 Key 后",    0.5,   1.5),
 
     # --- 订阅（后续接入时使用） ---
-    "before_billing":    PaceStep("填账单前",       4.0,  10.0),
-    "before_card":       PaceStep("填卡前",         5.0,  12.0),
-    "before_subscribe":  PaceStep("提交订阅前",     6.0,  15.0),
-    "after_subscribe":   PaceStep("订阅完成后",     3.0,   8.0),
+    "before_billing":    PaceStep("填账单前",       2.0,   4.0),
+    "before_card":       PaceStep("填卡前",         2.0,   5.0),
+    "before_subscribe":  PaceStep("提交订阅前",     3.0,   6.0),
+    "after_subscribe":   PaceStep("订阅完成后",     1.5,   3.0),
     # 注册到订阅整体间隔（真人约 5 分钟，这里给下限保护）
-    "register_to_subscribe": PaceStep("注册→订阅", 180.0, 420.0),
+    "register_to_subscribe": PaceStep("注册→订阅",  60.0, 180.0),
 }
 
 

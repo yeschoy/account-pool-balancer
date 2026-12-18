@@ -1,0 +1,9 @@
+config.json
+accounts.txt
+proxies.txt
+cards.txt
+cvv.txt
+data/
+runs/
+__pycache__/
+*.pyc

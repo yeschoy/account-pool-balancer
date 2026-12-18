@@ -83,7 +83,7 @@ RUN chmod -R a+rX /usr/local/share/liner-signup
 
 # ---- Mistral 注册机 worker（含 Playwright）----
 RUN python3 -m venv /opt/mistral-signup \
-    && /opt/mistral-signup/bin/pip install --no-cache-dir requests playwright
+    && /opt/mistral-signup/bin/pip install --no-cache-dir requests playwright PySocks
 COPY tools/mistral/ /usr/local/share/mistral-signup/
 RUN chmod -R a+rX /usr/local/share/mistral-signup
 

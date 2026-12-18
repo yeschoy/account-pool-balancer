@@ -294,7 +294,10 @@
       <header class="page-head">
         <h1>Mistral 注册机</h1>
         <div class="actions">
+          <button type="button" class="btn" id="mr-bulk-import">批量入池</button>
           <button type="button" class="btn" id="mr-refresh">刷新</button>
+          <button type="button" class="btn" id="mr-unbind">统一解绑支付方式</button>
+          <button type="button" class="btn" id="mr-plan-refresh">刷新套餐</button>
         </div>
       </header>
 
@@ -310,7 +313,7 @@
             <label for="mr-region">地区</label>
             <input id="mr-region" value="CA" autocomplete="off">
 
-            <label class="check"><input type="checkbox" id="mr-import-pool" checked> 注册成功后自动加入 Mistral 账号池</label>
+            <label class="check"><input type="checkbox" id="mr-import-pool"> 注册成功后自动加入 Mistral 账号池</label>
             <label class="check"><input type="checkbox" id="mr-skip-register"> 账号已存在，只登录</label>
 
             <button type="submit" class="btn primary" id="mr-submit">添加任务</button>
@@ -328,27 +331,64 @@
             <h2>候选列表</h2>
             <span id="mr-poll-error" class="error" role="status"></span>
           </div>
+          <div class="mr-scope-tabs">
+            <button type="button" class="mr-scope-tab active" data-mr-scope="active">注册列表</button>
+            <button type="button" class="mr-scope-tab" data-mr-scope="imported">已入池</button>
+          </div>
           <div class="table-wrap">
             <table class="table">
               <thead>
                 <tr>
+                  <th style="width:30px"><input type="checkbox" id="mr-sel-all" title="全选"></th>
                   <th>邮箱</th>
                   <th>状态</th>
+                  <th>套餐</th>
                   <th>Key</th>
                   <th>池</th>
                   <th>操作</th>
                 </tr>
               </thead>
               <tbody id="mr-rows">
-                <tr><td colspan="5" class="muted">暂无任务。</td></tr>
+                <tr><td colspan="7" class="muted">暂无任务。</td></tr>
               </tbody>
             </table>
           </div>
           <p class="hint">注册为串行执行，一次一个。完成后状态变为「就绪」。</p>
+
+          <div class="panel" id="mr-unsub-panel" style="display:none;margin-top:12px">
+            <div class="head-row">
+              <h2>批量取消订阅（仅已入池）</h2>
+              <button type="button" class="btn danger" id="mr-bulk-unsub">批量取消订阅</button>
+            </div>
+            <span class="hint">只对已入池的所选账号取消 Pro 订阅，需二次确认；取消后不会自动恢复。</span>
+          </div>
+
+          <div class="panel" id="mr-api-proxy-panel" style="display:none;margin-top:12px">
+            <div class="head-row">
+              <h2>批量设置 API 调用代理</h2>
+              <button type="button" class="btn" id="mr-api-assign">按顺序分配代理</button>
+            </div>
+            <span class="hint">仅用于大模型 API 调用，与注册机代理无关。勾选账号时只作用于所选账号；未勾选时作用于当前「已入池」全部账号，按列表顺序依次分配。</span>
+            <textarea id="mr-api-proxies" rows="4" spellcheck="false"
+              placeholder="每行一个代理 URL，按账号顺序轮询分配，代理可重复使用&#10;留空点击分配 = 清除所选账号的 API 调用代理"></textarea>
+          </div>
+
+          <aside id="mr-log-dock" class="dr-log-dock collapsed" aria-live="polite">
+            <button type="button" class="dr-log-toggle" id="mr-log-toggle" aria-expanded="false" aria-controls="mr-log-panel" title="Mistral 注册日志">
+              <span class="dr-log-icon">日志</span><span class="dr-log-badge" id="mr-log-badge">0</span>
+            </button>
+            <div class="dr-log-panel" id="mr-log-panel">
+              <div class="head-row">
+                <h2 id="mr-log-title">Mistral 注册日志</h2>
+                <div class="row-actions"><button type="button" class="btn small ghost" id="mr-log-close">收起</button></div>
+              </div>
+              <pre id="mr-log" class="mr-log"></pre>
+            </div>
+          </aside>
         </section>
       </div>
 
-      <section class="panel" style="margin-top:16px">
+      <section class="panel" id="mr-settings-panel" style="margin-top:16px">
         <div class="head-row">
           <h2>代理与运行设置</h2>
           <span id="mr-settings-msg" class="muted" role="status"></span>
@@ -356,10 +396,10 @@
         <form id="mr-settings-form" autocomplete="off">
           <div class="mr-grid">
             <div class="mr-grid-full">
-              <label for="ms-proxy-urls">代理列表（每行一个）</label>
+              <label for="ms-proxy-urls">注册机代理池（注册 / 绑卡 / 订阅用，每行一个）</label>
               <textarea id="ms-proxy-urls" rows="4" spellcheck="false"
                 placeholder="socks5://用户:密码@1.2.3.4:1080&#10;http://用户:密码@5.6.7.8:8080"></textarea>
-              <span class="hint">一行一个，格式：协议://用户:密码@IP:端口（zooproxy 也用这个格式）。账号按添加顺序依次分配，代理可重复使用。</span>
+              <span class="hint">仅用于注册、协议绑卡、订阅流程，与大模型 API 调用代理分开设置。一行一个，格式：协议://用户:密码@IP:端口（zooproxy 也用这个格式）。账号按添加顺序依次分配，代理可重复使用。</span>
             </div>
             <div class="mr-grid-full">
               <label for="ms-card-lines">银行卡列表（每行一张）</label>
@@ -371,6 +411,21 @@
             <div class="mr-grid-full">
               <label for="ms-mailbox-proxy">接码代理（可选，留空直连）</label>
               <input id="ms-mailbox-proxy" placeholder="socks5://127.0.0.1:10808">
+            </div>
+            <div class="mr-grid-full">
+              <label for="ms-captcha-token">验证码平台 Token（可选）</label>
+              <input id="ms-captcha-token" type="password" autocomplete="new-password"
+                placeholder="captcharun / 2captcha API Key">
+              <label for="ms-captcha-provider" class="small">平台</label>
+              <select id="ms-captcha-provider">
+                <option value="">自动（captcharun）</option>
+                <option value="captcharun">captcharun</option>
+                <option value="2captcha">2captcha</option>
+              </select>
+              <label for="ms-twocaptcha-token" class="small">2captcha Key（备用）</label>
+              <input id="ms-twocaptcha-token" type="password" autocomplete="new-password"
+                placeholder="2captcha clientKey，用于 Stripe hCaptcha">
+              <span class="hint">仅在出现 Cloudflare challenge / Turnstile / Stripe hCaptcha 时调用；Mistral 注册端点的 ruleId 403 属于 WAF 拦截，换 IP/浏览器更有效。</span>
             </div>
           </div>
           <div class="actions" style="margin-top:12px">

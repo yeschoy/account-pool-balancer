@@ -22,6 +22,7 @@
       "upstreamKeyEnv": "SEARCH_GATEWAY_MISTRAL_UPSTREAM_KEY",
       "mode": "compat",
       "requirePoolOwner": true,
+      "alphaSearch": true,
       "allowedModels": ["deepseek-v4-1-flash-1017"]
     }
   ]

@@ -119,7 +119,8 @@ func TestMistralDeepSeekTextBlockScopeAndUnknownHints(t *testing.T) {
 		`{"role":"user","content":[{"type":"text","text":"original","cache_control":{"type":"other","ttl":"1h"}}]}`,
 		`{"role":"user","content":[{"type":"text","text":"original","cache_control":null}]}`,
 		`{"role":"assistant","content":[{"type":"text","text":"original","cache_control":{"type":"ephemeral","ttl":"1h"}}]}`,
-		`{"role":"system","content":[{"type":"text","text":"original","cache_control":{"type":"ephemeral","ttl":"1h"}}]}`,
+		// A system turn is no longer native: the instruction adapter owns it and
+		// joins such a chunk to its text (TestMistralDeepSeekSystemContent*).
 		`{"role":"user","content":[{"type":"image_url","image_url":"https://example.invalid/image.png","cache_control":{"type":"ephemeral","ttl":"1h"}}]}`,
 	} {
 		body := []byte(`{"model":"deepseek-v4-1-flash-1017","reasoning_effort":"high","messages":[` + chunk + `]}`)
