@@ -353,7 +353,7 @@ func TestMistralErrorsRetryAndStatelessBoundary(t *testing.T) {
 			t.Fatalf("unsafe request accepted: %d %s", st, b)
 		}
 	}
-	for _, path := range []string{"/v1/messages", "/v1/files", "/v1/responses/some-id"} {
+	for _, path := range []string{"/v1/messages/count_tokens", "/v1/files", "/v1/responses/some-id"} {
 		if st, _ := e.post(t, path, `{"model":"m"}`, nil); st != 404 {
 			t.Fatal("unknown endpoint allowed")
 		}

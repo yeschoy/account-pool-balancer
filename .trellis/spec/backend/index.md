@@ -25,6 +25,8 @@ Read [Mistral VIP pool and session cache range](mistral-vip.md) before changing 
 Read [Mistral adaptation](mistral.md) before changing Mistral cache hints,
 assistant reasoning normalization or user-authorized admin Key/proxy display.
 Read [Mistral server-only layout replay](mistral-layout.md) before changing its bounded text/thinking layout metadata, exact-match restoration, checkpoint/expiry/ambiguity or response-capture integration. Logical-order recovery does not mean original JSON/network bytes or permanent cache hits.
+Read [Mistral Anthropic Messages adapter](mistral-messages.md) before changing
+/v1/messages conversion, its SSE translation or usage mapping on the Mistral pools.
 Read [Mistral Responses completion](mistral-responses.md) before changing native
 Responses SSE terminal handling, EOF classification or no-replay guarantees.
 Read [Rolling cache statistics](cache-stats.md) before changing cache-hit rates,

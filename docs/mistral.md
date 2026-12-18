@@ -195,7 +195,9 @@ Claude结构支持 `_session_UUID`，以及包含会话字段的JSON**字符串*
 
 ## 原生接口与额度
 
-支持 `GET /v1/models` 以及原生 `POST /v1/chat/completions`、`/v1/responses`、`/v1/responses/input_tokens`、`/v1/fim/completions`、`/v1/embeddings`。不增加 Anthropic 协议转换，也不因识别 Claude 会话头而宣称 `/v1/messages` 可用。
+支持 `GET /v1/models` 以及原生 `POST /v1/chat/completions`、`/v1/responses`、`/v1/responses/input_tokens`、`/v1/fim/completions`、`/v1/embeddings`。
+
+**Anthropic Messages（2026-12-18 新增，Mock 验证，未做真实上游/Claude Code 验收）**：`POST /v1/messages` 在网关内转换成 Mistral Chat 再走同一套会话、缓存键、布局、计划 Key、调度和错误规则，回复再转回 Messages（JSON 与逐事件 SSE，首 token 不缓冲）。思考块 ↔ `reasoning_content`，`tool_use`/`tool_result` ↔ `tool_calls`/`tool`，`metadata.user_id` 只用于识别会话，不发给上游；`cache_control` 忽略（Mistral 自动前缀缓存）。服务端工具（web_search 等）、文档块、`top_k` 本地 400；`/v1/messages/count_tokens` 仍 404。NewAPI 渠道可选 Anthropic Claude 类型。完整合同见 `.trellis/spec/backend/mistral-messages.md`。
 
 Mistral Responses 为**无状态预览接口**：每次在 `input` 携带完整历史，`previous_response_id` 必须省略或 null，`store` 必须省略、false 或 null。不建立服务器端 Responses 续传绑定。
 
@@ -462,7 +464,7 @@ Mistral详情开关开启后，现有详情记录额外保存每次`upstreamAtte
 
 新增Mock矩阵覆盖上述四模型的Chat/Responses、流式/非流式、多轮思考与工具结果、Deny/apply_patch原始多行补丁/引号/反斜杠/大数、缓存字段及真实usage保留；三种推理模型额外覆盖low/high/max/缺省high、别名冲突和跨池/路径隔离。工具被上游拒绝时保留错误，不删工具重放。Responses回归先在旧代码复现首帧终态等待及EOF误记成功，再验证修复；完整执行结果见`.trellis/tasks/archive/2026-11/11-09-mistral-stream-reasoning/validation.md`。
 
-2026-11-08 18:44 UTC，5d15347已推送并部署OVH，版本/健康/数据与配置保留、NewAPI双内网入口及公网资源验收通过，见`docs/ovh-deployment.md`。本轮未发真实推理、未修改生产配置。**Codex / Cherry Studio / pi等真实客户端端到端验收尚未进行**；会话头识别和Mock协议形状不等于客户端已验收。历史真实测试仅证明以下记录中明确的接口/模型；Claude原生Messages仍不支持，不能因为识别Claude会话头就宣称Claude Code直连可用。
+2026-11-08 18:44 UTC，5d15347已推送并部署OVH，版本/健康/数据与配置保留、NewAPI双内网入口及公网资源验收通过，见`docs/ovh-deployment.md`。本轮未发真实推理、未修改生产配置。**Codex / Cherry Studio / pi等真实客户端端到端验收尚未进行**；会话头识别和Mock协议形状不等于客户端已验收。历史真实测试仅证明以下记录中明确的接口/模型；（2026-12-18 起 `/v1/messages` 已通过协议转换支持，见上文「原生接口与额度」；当时 Claude Code 真实客户端仍未验收。）
 
 ### 历史验证
 

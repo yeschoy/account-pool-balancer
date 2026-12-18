@@ -384,7 +384,8 @@ func poolPathOK(provider, path string) bool {
 	case config.ProviderOpenCodeZen, config.ProviderOpenCodeGo:
 		return opencode.FromPath(path) != "" || path == "/v1/models"
 	case config.ProviderMistral, config.ProviderMistralVIP:
-		return path == "/v1/chat/completions" || path == "/v1/responses" || path == "/v1/responses/input_tokens" || path == "/v1/fim/completions" || path == "/v1/embeddings"
+		// /v1/messages is converted to Chat Completions (mistral_messages.go).
+		return path == "/v1/chat/completions" || path == "/v1/messages" || path == "/v1/responses" || path == "/v1/responses/input_tokens" || path == "/v1/fim/completions" || path == "/v1/embeddings"
 	case config.ProviderTokenHarbor:
 		return path == "/v1/chat/completions" || path == "/v1/responses" || path == "/v1/messages"
 	case config.ProviderFactory:
@@ -543,6 +544,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	var inputBuffer *mistralBuffer
 	var mistralPrepareStart time.Time
 	var detailIdentities []string
+	var messagesWriter *mistralMessagesWriter // Mistral Messages adapter, nil otherwise
+	var messagesMetadata any
 	detailEnabled := cfg.Logs.Detail
 	if detailEnabled {
 		cw = &captureWriter{ResponseWriter: w, max: cfg.Logs.DetailBodyKB << 10}
@@ -557,6 +560,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// attempt whose outcome was delivered describes the turn the caller saw.
 	var turnReported bool
 	finish := func(status int, result string) {
+		if messagesWriter != nil {
+			messagesWriter.end()
+		}
 		rec.Status, rec.Result = status, result
 		ended := time.Now()
 		rec.DurationMs = ended.Sub(start).Milliseconds()
@@ -591,7 +597,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			turnReported = true
 			s.reportPerchTurn(cfg, res.turnAccount, rec, res, start)
 		}
-		anthropic := proto == "anthropic"
+		// The Mistral Messages adapter records Chat usage (prompt tokens
+		// include cached ones), so it is priced like every other Mistral call.
+		anthropic := proto == "anthropic" && messagesWriter == nil
 		rec.CacheRate = cacheRate(rec.InputTokens, rec.CachedTokens, anthropic)
 		if config.StrictResponses(rec.Provider) && anthropic && rec.InputTokens != nil && rec.CacheCreationTokens != nil {
 			inputWithWrites := *rec.InputTokens + *rec.CacheCreationTokens
@@ -638,7 +646,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			// the body walk, redaction and encoding run in buildDetail, off
 			// the request path for pools whose body is not a pooled buffer.
 			max := cw.max
-			d := &detailLog{TS: rec.TS, RequestID: rid, Protocol: rec.Protocol, Method: r.Method, Path: r.URL.Path, Model: rec.Model,
+			d := &detailLog{TS: rec.TS, RequestID: rid, Protocol: rec.Protocol, Method: r.Method, Path: rec.Path, Model: rec.Model,
 				ClientKeyID: rec.ClientKeyID, ClientKeyName: rec.ClientKeyName, Provider: rec.Provider, AccountID: rec.AccountID, Status: status, Result: result, RequestBodyBytes: len(reqBody),
 				ResponseBodyBytes: cw.n}
 			if config.IsMistralFamily(rec.Provider) {
@@ -778,6 +786,28 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer releaseBody()
 	reqBody, reqBodyIncomplete = body, err != nil
+	if err == nil && config.IsMistralFamily(rec.Provider) && r.URL.Path == "/v1/messages" {
+		chat, metadata, convErr := mistralMessagesToChat(body)
+		if convErr != nil {
+			rec.ErrorCategory = "request"
+			writeLocalError(w, proto, http.StatusBadRequest, "invalid_request_error", "invalid_request", convErr.Error(), 0)
+			finish(http.StatusBadRequest, "failed")
+			return
+		}
+		// The rest of the Mistral pipeline (layout, plan key, timing, stream
+		// relay) is keyed on the Chat path; rec.Path keeps what the client called.
+		body, messagesMetadata = chat, metadata
+		chatReq := new(http.Request)
+		*chatReq = *r
+		u := *r.URL
+		u.Path, u.RawPath = mistralMessagesChatPath, ""
+		chatReq.URL = &u
+		r = chatReq
+		var stream bool
+		_ = json.Unmarshal(scanMistralObject(chat).get("stream"), &stream)
+		messagesWriter = newMistralMessagesWriter(w, "", stream)
+		w = messagesWriter
+	}
 	if err != nil {
 		if errors.Is(err, errTHBufferLimit) || errors.Is(err, errMistralBufferLimit) {
 			rec.ErrorCategory = "gateway-buffer-limit"
@@ -825,6 +855,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		finish(http.StatusBadRequest, "failed")
 		return
 	}
+	if messagesMetadata != nil {
+		// Never sent upstream, but it names the Claude session.
+		obj["metadata"] = messagesMetadata
+	}
 	if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
 		detailIdentities = thIdentityValues(r.Header, obj, cfg.Routing.SessionHeaders)
 		if config.IsMistralFamily(rec.Provider) {
@@ -854,6 +888,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		body = deployWithCachePreference(body, cfg.Deploy.EffectiveCachePreference())
 	}
 	rec.Model, _ = obj["model"].(string)
+	if messagesWriter != nil {
+		messagesWriter.model = rec.Model
+	}
 	if gmodel, gstream, ok := factory.ParseGeminiPath(r.URL.Path); ok {
 		// Google puts the model in the path, not the body. It is the routing
 		// key before any account is leased; the body keeps its own fields.
@@ -1972,6 +2009,13 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 		return res
 	}
 	copyRequestHeaders(req.Header, r.Header)
+	if config.IsMistralFamily(acct.Provider) && proto == "anthropic" {
+		// The body is Chat by now; Anthropic protocol headers describe a
+		// request Mistral never receives.
+		for _, k := range []string{"Anthropic-Version", "Anthropic-Beta", "Anthropic-Dangerous-Direct-Browser-Access"} {
+			req.Header.Del(k)
+		}
+	}
 	// A downstream client that sends a browser User-Agent but no Sec-CH-UA
 	// hints describes a browser to one header reader and a script to the next,
 	// which is a stronger signal than an honest library name. Only a browser

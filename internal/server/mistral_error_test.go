@@ -113,7 +113,7 @@ func TestMistralPublicFailuresHideProvider(t *testing.T) {
 		name, path, request, upstream, contentType, want string
 		upstreamStatus, status, calls                    int
 	}{
-		{"unsupported endpoint", "/v1/messages", req, "", "", "This API endpoint is not supported.", 0, 404, 0},
+		{"unsupported endpoint", "/v1/messages/count_tokens", req, "", "", "This API endpoint is not supported.", 0, 404, 0},
 		{"local invalid model", "/v1/chat/completions", `{"messages":[]}`, "", "", "invalid_model", 0, 400, 0},
 		{"native branded HTTP failure", "/v1/chat/completions", req, `{"error":{"message":"MiStRaL error: synthetic-upstream-diagnostic","code":3051}}`, "application/json", "upstream_request_rejected", 400, 400, 1},
 		{"native escaped first error", "/v1/chat/completions", req, "event: error\ndata: " + strings.Replace(escapedError, `"type":"error"`, `"type":"error","status":400`, 1) + "\n\n", "text/event-stream", "upstream_request_rejected", 200, 400, 1},
