@@ -45,6 +45,17 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
 记录保留。清理前核对绝对路径，不触碰线上数据；仍需保留的临时产物登记
 `_tmp_artifacts.md`。清理不得省略备份与回退保护。
 
+## Mistral 号池支持 Anthropic Messages（2026-12-18 10:22 UTC，c50a81e+bothpools+profix2）
+
+- 背景：NewAPI 渠道 182（`mistral-balancer-国模特价`）调用 `/v1/messages` 一直 404 `This API endpoint is not supported.`（过去 24 小时 144 次，最后一次 06:26 UTC）。`c50a81e` 把 Mistral/Mistral VIP 号池的 `/v1/messages` 转成 Mistral Chat，再把 JSON/SSE/错误/usage 转回 Anthropic 格式；`count_tokens` 仍为 404。契约见 `.trellis/spec/backend/mistral-messages.md`。
+- 预检：线上实际运行 `release-c1d546c-20261216T120640Z`（`c1d546c+bothpools+profix2`），healthy、0 重启、1000:1000、8GiB、双别名正常。`c1d546c..c50a81e` 之间只有 `cb9ddf6`（脚本，与运行无关）。本机 `~/.ssh/config` 指向的 `ovh_ed25519_12_8server` 已不存在，本次用 `-i ~/.ssh/ovh_1216` 连接，未改 SSH 配置。
+- 构建：以 `20261216T120640Z-c1d546c-over-bothpools` 为底复制 `20261218T102040Z-c50a81e-over-bothpools`，只应用 `c50a81e` 的 format-patch（无 fuzz）。构建前在临时 `golang:1.26-bookworm` 容器里对该源码跑 `go vet ./internal/server` 和 `go test -run "Mistral|Messages|PoolPath" ./internal/server`，通过。**10:21:58.106–10:22:05.725 UTC** 构建 `account-pool-balancer:release-c50a81e-20261218T102040Z`（`sha256:f8c9ad41…`，revision `c50a81e+bothpools+profix2`，Go 编译步骤未命中缓存）。旧镜像保留为 `rollback-20261218T102040Z`。
+- 切换：**10:22:39.201** 停旧，**10:22:39.573** 停稳，**10:22:42.107** 一致备份完成（`data.tgz` 91,552,378 字节，SHA256 前16位 `5d61b728dcc23627`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`），存 `/home/ubuntu/backups/account-pool-balancer/20261218T102040Z-mistral-messages-c50a81e/`（0700）。**10:22:42.474** 启动，**10:22:42.685** 宿主机首次健康（停机约 3.5 秒），**10:23:12.970** Docker healthy。
+- 验收（10:23:13.188）：0 重启、非 OOM、1000:1000、8GiB、Healthcheck 存在；双别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；启动日志无 panic/fatal。
+- 线上冒烟：用渠道 182 的 Key（只在远端内存读取，不回显）直连 `127.0.0.1:8790/v1/messages`，`deepseek-v4-1-flash-1017`：非流式 200、0.40 秒，返回 Anthropic `message`，`stop_reason=end_turn`，usage 14/2；流式 200、0.36 秒，事件依次为 `message_start` → `content_block_*` → `message_delta`（带 usage）→ `message_stop`。请求日志记录为 `inboundProtocol=anthropic`、`protocol=anthropic-messages`、`path=/v1/messages`。
+- 观察 10:22:42–10:33:15 UTC：balancer 共 14 个请求全部 200（Mistral Chat 6、Deploy Chat 6、Mistral Messages 2，即上面的冒烟），无错误日志、0 重启；NewAPI 渠道 182 消费日志 6 条，错误 0 条。观察期间没有真实客户端发来 Messages 请求（该客户端 06:26 后已停止重试），真实 Claude Code 链路仍待客户端重新使用时确认。
+- 回退：override image 改回 `account-pool-balancer:rollback-20261218T102040Z` 后，沿原 Compose `up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后写入。
+- 产物清理：删除本次 release 构建源副本 `20261218T102040Z-c50a81e-over-bothpools`（`c50a81e` 已在 origin/master；bothpools 生产独有改动仍以 `20261216T120640Z-c1d546c-over-bothpools` 为基线，下次构建需同时叠加 master 新提交）、服务器 `/tmp` 的补丁/测试/构建日志、临时拉取的 `golang:1.26-bookworm` 镜像，以及本地补丁与 worktree。保留备份、运行/回退镜像。
 ## Mistral 开 Pro 被拒排查：当前卡是哈萨克斯坦 Bybit 预付卡（2026-12-15 20:00 UTC，6e536e4+bothpools+profix2）
 
 - 现场：修掉 JSON 截断后，2026-12-16 03:51（北京时间）`shakers-flyover.4u@icloud.com` 开 Pro 时 Stripe confirm 返回 402 `card_declined` / `generic_decline`（`Your card was declined.`）；代码随后仍去解 HCaptcha 再 confirm 一次，同样 402，最后报「Stripe 未生成支付方式」。`foreleg-44-keyword` 的报错是发卡行「balance, credit limit, or transaction amount limit exceeded」，都属于卡被拒，不是代码问题。
