@@ -45,6 +45,18 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
 记录保留。清理前核对绝对路径，不触碰线上数据；仍需保留的临时产物登记
 `_tmp_artifacts.md`。清理不得省略备份与回退保护。
 
+## Mistral DeepSeek 指令块数组 422 + 生产独有改动入库（2026-12-18 14:47 UTC，822ea73）
+
+- 现场：北京时间 13:14–22:24 Mistral 池 30 次上游 422，全部 `deepseek-v4-1-flash-1017` Chat，坐标 `messages[2].system.content / string_type` + `content[0].text.<字段> / extra_forbidden`；规则 `mistral-request-error` 正确 `stop/none`。12-01 写好的指令块拼接修复一直只在本地工作区，未提交、未部署。
+- 入库：`822ea73` 以 `origin/master`（c273acf）为底，叠加线上运行源码 `20261216T120640Z-c1d546c-over-bothpools` 相对 `c1d546c` 的生产独有改动（逐文件核对与线上一致，仅 `app.js` 差 `c50a81e` 的 4 行），再加入本地独有改动（指令块拼接修复、卡台 `tools/cardplatform`、AdsPower `tools/mistral/adspower`、搜索网关 alpha、Tavily、研究记录）。本地工作区里比主线旧的文件（Liner/viewer/安全加固等）和 48 个 `.trellis/workspace` 删除未带入；`docker-compose.yml` 只加 `init: true`。真实 config/卡/代理/密钥仍被 `.gitignore` 排除。修正 developer 指令改名为 system 后未被拼接的问题。`go vet ./...`、`go build ./cmd/odb`、`go test ./internal/...`（33 包）、全部 `*_web_test.js`、`py_compile` 通过。**此后主线即包含 bothpools，构建不再需要叠加发布目录。**
+- 预检：线上 `release-c50a81e-20261218T102040Z`（`c50a81e+bothpools+profix2`），healthy、0 重启、1000:1000、8GiB、init、双别名正常，磁盘余 331G。
+- 构建：`git archive 822ea73` 上传到 `20261218T144452Z-822ea73`，**14:45:26.257–14:46:38.631 UTC** 构建 `account-pool-balancer:release-822ea73-20261218T144452Z`（`sha256:ce53afb5…`，revision `822ea73`，1000:1000）。旧镜像保留为 `rollback-20261218T144452Z`。
+- 切换：**14:47:07.733** 停旧，**14:47:09.556** 停稳，**14:47:11.557** 一致备份完成（`data.tgz` 91,271,190 字节，SHA256 前16位 `601720cf0dcc2559`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`），存 `/home/ubuntu/backups/account-pool-balancer/20261218T144452Z-mistral-instruction-822ea73/`（0700）。**14:47:11.913** 启动，**14:47:12.124** 宿主机首次健康（停机约 4.4 秒），**14:47:42.163** Docker healthy。
+- 验收（14:47:42.549）：0 重启、非 OOM、1000:1000、8GiB、init、Healthcheck 存在；双别名保留，`new-api` 到两个别名 `/healthz` 均 `{"ok":true}`；公网 healthz 200；启动日志无 panic/fatal。
+- 线上冒烟：渠道 180 的 Key（远端内存读取，不回显）直连 `127.0.0.1:8790/v1/chat/completions`，`messages[2]` 为带 `cache_control` 1h 的文本块数组：`system` 200（`req_46e27448950b125aee66b184`）、`developer` 200（`req_a013cc1ea235042d7b389d51`），修复前该形态必 422。
+- 观察 14:47:12–14:52:15 UTC：46 个请求全部 200（Deploy 31、Mistral 自然 13 均为 `deepseek-v4-1-flash-1017`、冒烟 2），错误日志 0 条，0 重启。5 分钟样本里未必出现原客户端的同形态请求，长期效果以后续 422 计数为准。
+- 回退：override image 改回 `account-pool-balancer:rollback-20261218T144452Z` 后沿原 Compose `up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后写入。
+- 产物清理：删除本次 release 构建源 `20261218T144452Z-822ea73`、服务器 `/tmp` 构建日志、本地快照与临时 worktree；保留备份、运行/回退镜像，以及旧基线 `20261216T120640Z-c1d546c-over-bothpools`（已被主线覆盖，未擅自删除）。
 ## Mistral 号池支持 Anthropic Messages（2026-12-18 10:22 UTC，c50a81e+bothpools+profix2）
 
 - 背景：NewAPI 渠道 182（`mistral-balancer-国模特价`）调用 `/v1/messages` 一直 404 `This API endpoint is not supported.`（过去 24 小时 144 次，最后一次 06:26 UTC）。`c50a81e` 把 Mistral/Mistral VIP 号池的 `/v1/messages` 转成 Mistral Chat，再把 JSON/SSE/错误/usage 转回 Anthropic 格式；`count_tokens` 仍为 404。契约见 `.trellis/spec/backend/mistral-messages.md`。
