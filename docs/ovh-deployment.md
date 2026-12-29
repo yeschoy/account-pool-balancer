@@ -45,6 +45,15 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
 记录保留。清理前核对绝对路径，不触碰线上数据；仍需保留的临时产物登记
 `_tmp_artifacts.md`。清理不得省略备份与回退保护。
 
+## Mistral 号池代理全部失效：去代理重测并停用不可用账号（2026-12-22 06:25 UTC，配置变更，未部署）
+
+- 现场：用户反馈 Mistral 池 `status_code=502, upstream connection failed`。错误日志 12-19 14:32 起 539 条 `proxy connection failed`，全部来自 `zxg-11-studio-key` / `zxg-11-vibe-key`（同代理 `51.79.10.1:1080`）；24h 内 2198 个 Mistral 请求中 15 个返回客户端 502，均为这两把号先后各卡约 135 秒后失败（`attempts` 2 次都落在同一死代理）。Mistral 的 `proxy` 类错误不冷却、不扣健康（`proxy.go` 约 1671 行），坏号会被持续选中。
+- 代理核查：启用 Mistral 号使用的 5 个 SOCKS5 代理（`51.79.10.1`、`15.235.125.171`、`15.235.123.80`、`15.235.122.152`、`51.79.7.167`，端口 1080）从 OVH 宿主机连接全部 `Connection refused`。
+- 去代理直连重测（06:2x UTC，宿主机内存读 Key，`deepseek-v4-1-flash-1017` "ping"，与控制台账号测试同口径）：39 把带代理的启用号中 23 把 200；16 把失败——402 `billing_api_budget_exhausted`（重置 2027-01-01）：m3、m4、m5、m6、zxg-01×2、zxg-08×2；402 `billing_payment_failure`：studio-shellac-visitor.3、shellac-visitor.3-vibe；403 `tier_not_allowed`：lyhgod12580×2、zxg-07×2、zxg-11×2（`zai-glm-5-4`/`zai-glm-5-3-flash` 同样 403，仅池外 `mistral-small-latest` 可用于部分号；池内流量 100% 为 deepseek）。
+- 变更：环境变量 `ODB_ADMIN_PASSWORD` 已与当前管理员密码不符（登录 401 两次，本机地址不计封禁），改用既有「改 config + SIGHUP」流程。备份 `data/config.json.bak-mistral-noproxy-20261222T062541Z`（0600）。原子写：39 把号清除 `proxyUrl`，16 把失败号 `enabled=false`，revision 7364→7365（写前复核 revision 未变）；`SIGHUP` 后 `config reloaded`，未重启容器。Mistral 启用号 59→43，启用号中带代理 0。
+- 验收：容器 healthy、0 重启（未重启，StartedAt 仍为 12-18 14:47:11）。06:25:53–06:29:30 UTC Mistral 30 个请求 29×200、1×499（客户端取消）；原带代理号 `zxg-12-vibe-key`、`zxg-10-vibe-key` 直连 200。期间唯一一条 `proxy` 错误（`zxg-11-studio-key`，`req_81cce7b9…`）请求始于 06:25:21，早于重载、沿用旧快照，随后换号 200。重载后新请求未再出现 proxy 错误。
+- 清理：删除重载前两份同内容备份（SHA256 与正式备份一致）及服务器 `/tmp/mistral-noproxy-test.json`；保留正式备份。
+- 回退：用上述备份覆盖 `config.json` 后 SIGHUP（会覆盖其后的配置写入）。2027-01-01 预算重置后，可按需重新启用 402 预算用尽的 8 把号。
 ## Mistral DeepSeek 指令块数组 422 + 生产独有改动入库（2026-12-18 14:47 UTC，822ea73）
 
 - 现场：北京时间 13:14–22:24 Mistral 池 30 次上游 422，全部 `deepseek-v4-1-flash-1017` Chat，坐标 `messages[2].system.content / string_type` + `content[0].text.<字段> / extra_forbidden`；规则 `mistral-request-error` 正确 `stop/none`。12-01 写好的指令块拼接修复一直只在本地工作区，未提交、未部署。
