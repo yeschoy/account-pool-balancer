@@ -152,3 +152,50 @@ func TestOpenCodeSourceIndexMatchesAndDetectsMutations(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenCodeGoQuotaIndependentDefaultsAndPersistence(t *testing.T) {
+	s, err := Load(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update(-1, func(c *Config) error {
+		c.Quota = Quota{Enabled: false, IntervalSec: 60, Concurrency: 2, StaleSec: 900}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := s.Get()
+	goQ := c.ForProvider(ProviderOpenCodeGo).Quota
+	if !goQ.Enabled || goQ.IntervalSec != 300 || goQ.Concurrency != 4 || goQ.StaleSec != 900 {
+		t.Fatalf("unexpected default OpenCode Go quota: %+v", goQ)
+	}
+	if c.Quota.Enabled || c.ForProvider(ProviderOpenCodeZen).Quota.Enabled {
+		t.Fatal("default Go quota leaked into global or Zen quota")
+	}
+
+	custom := Quota{Enabled: true, IntervalSec: 600, Concurrency: 3, StaleSec: 1800}
+	if _, err := s.Update(-1, func(c *Config) error {
+		q := custom
+		c.OpenCode.GoQuota = &q
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update(-1, func(c *Config) error {
+		q := Quota{Enabled: true, IntervalSec: 5, Concurrency: 2, StaleSec: 900}
+		c.OpenCode.GoQuota = &q
+		return nil
+	}); err == nil {
+		t.Fatal("invalid opencode.goQuota.intervalSec accepted")
+	}
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := s.Get()
+	if reloaded.ForProvider(ProviderOpenCodeGo).Quota != custom {
+		t.Fatalf("reloaded Go quota mismatch: %+v", reloaded.ForProvider(ProviderOpenCodeGo).Quota)
+	}
+	if reloaded.Quota.Enabled || reloaded.Quota.IntervalSec != 60 {
+		t.Fatalf("global quota mutated: %+v", reloaded.Quota)
+	}
+}

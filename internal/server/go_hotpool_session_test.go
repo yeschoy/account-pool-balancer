@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -101,5 +104,65 @@ func TestHotPoolRoutingConfigValidationAndRoundTrip(t *testing.T) {
 	bad.Routing.HotPoolMaxRPM = -1
 	if err := bad.Normalize(); err == nil {
 		t.Fatal("negative hotPoolMaxRpm accepted")
+	}
+}
+
+func TestGoSettingsSaveQuotaIsolatedFromGlobal(t *testing.T) {
+	e := newGoGatewayEnv(t)
+	if _, err := e.s.cfg.Update(-1, func(c *config.Config) error {
+		c.Quota = config.Quota{Enabled: false, IntervalSec: 60, Concurrency: 2, StaleSec: 900}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	e.s.apiSettings(w, httptest.NewRequest(http.MethodGet, "/api/settings?provider=opencode-go", nil))
+	if w.Code != 200 {
+		t.Fatalf("GET settings failed: %d %s", w.Code, w.Body)
+	}
+	var resp struct {
+		Settings settingsDoc `json:"settings"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Settings.Quota.Enabled || resp.Settings.Quota.IntervalSec != 300 {
+		t.Fatalf("expected default Go quota (enabled=true, intervalSec=300), got %+v", resp.Settings.Quota)
+	}
+
+	doc := resp.Settings
+	doc.Quota = config.Quota{Enabled: true, IntervalSec: 600, Concurrency: 3, StaleSec: 1800}
+	raw, _ := json.Marshal(doc)
+	w = httptest.NewRecorder()
+	e.s.apiSaveSettings(w, httptest.NewRequest(http.MethodPut, "/api/settings?provider=opencode-go", bytes.NewReader(raw)))
+	if w.Code != 200 {
+		t.Fatalf("PUT settings failed: %d %s", w.Code, w.Body)
+	}
+
+	after := e.s.cfg.Get()
+	if after.Quota.Enabled || after.Quota.IntervalSec != 60 {
+		t.Fatalf("saving opencode-go quota mutated global quota: %+v", after.Quota)
+	}
+	if got := after.ForProvider(config.ProviderOpenCodeGo).Quota; got != doc.Quota {
+		t.Fatalf("saved Go quota mismatch: got=%+v want=%+v", got, doc.Quota)
+	}
+
+	// Saving opencode-zen without GoQuota must not erase OpenCode Go's quota block.
+	w = httptest.NewRecorder()
+	e.s.apiSettings(w, httptest.NewRequest(http.MethodGet, "/api/settings?provider=opencode-zen", nil))
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	zenDoc := resp.Settings
+	zenDoc.OpenCode.GoQuota = nil
+	raw, _ = json.Marshal(zenDoc)
+	w = httptest.NewRecorder()
+	e.s.apiSaveSettings(w, httptest.NewRequest(http.MethodPut, "/api/settings?provider=opencode-zen", bytes.NewReader(raw)))
+	if w.Code != 200 {
+		t.Fatalf("PUT zen settings failed: %d %s", w.Code, w.Body)
+	}
+	if got := e.s.cfg.Get().ForProvider(config.ProviderOpenCodeGo).Quota; got != doc.Quota {
+		t.Fatalf("saving opencode-zen erased Go quota: got=%+v want=%+v", got, doc.Quota)
 	}
 }

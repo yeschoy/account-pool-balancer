@@ -120,3 +120,105 @@ func TestOpenCodeNoteModelDoesNotReschedule(t *testing.T) {
 		t.Fatal("NoteModel did not reschedule OpenDesign account")
 	}
 }
+
+func TestOpenCodeGoQuotaPollingRespectsIndependentConfigAndInterval(t *testing.T) {
+	var usageCalls atomic.Int32
+	var odCalls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			fmt.Fprint(w, `{"data":[{"id":"m1"}]}`)
+		case "/cap":
+			fmt.Fprint(w, `{"opencode-go":{"npm":"@ai-sdk/openai-compatible","models":{"m1":{}}}}`)
+		case "/v1/usage":
+			usageCalls.Add(1)
+			fmt.Fprint(w, `{"usage":{"rolling":{"status":"ok","percent":7,"resetsAt":"2099-01-01T00:00:00Z"},"weekly":{"status":"ok","percent":16,"resetsAt":"2099-02-01T00:00:00Z"},"monthly":{"status":"ok","percent":8,"resetsAt":"2099-03-01T00:00:00Z"}}}`)
+		default:
+			odCalls.Add(1)
+			w.WriteHeader(404)
+		}
+	}))
+	defer up.Close()
+
+	c := config.Default()
+	c.Quota = config.Quota{Enabled: false, IntervalSec: 60, Concurrency: 2, StaleSec: 900}
+	c.OpenCode.Enabled = true
+	c.OpenCode.RefreshSec = 600
+	c.OpenCode.GoBase = up.URL + "/v1"
+	c.OpenCode.CapabilitiesURL = up.URL + "/cap"
+	goQ := config.Quota{Enabled: true, IntervalSec: 300, Concurrency: 2, StaleSec: 900}
+	c.OpenCode.GoQuota = &goQ
+	c.Upstream.RuntimeBase = up.URL + "/od"
+	c.Upstream.ControlBase = up.URL + "/od"
+	c.Accounts = []config.Account{
+		{ID: "go1", Provider: config.ProviderOpenCodeGo, RuntimeKey: "go-key-1234", Enabled: true},
+		{ID: "od1", Provider: config.ProviderOpenDesign, RuntimeKey: "sk-amr-od-key", Enabled: true},
+	}
+	if err := c.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	var current atomic.Pointer[config.Config]
+	current.Store(c)
+	p := NewPoller(current.Load, func(string) *http.Client { return up.Client() })
+
+	// 1. Even with global quota.enabled=false, poller dispatches opencode-go automatically and skips opendesign.
+	p.dispatch(context.Background())
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap := p.View("go1"); snap != nil && snap.OpenCode != nil && !snap.OpenCode.UsageAt.IsZero() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	snap := p.View("go1")
+	if snap == nil || snap.OpenCode == nil || snap.OpenCode.UsageAt.IsZero() {
+		t.Fatal("opencode-go was not polled automatically when global quota.enabled=false")
+	}
+	if odCalls.Load() != 0 {
+		t.Fatalf("legacy opendesign account should not poll when global quota.enabled=false, got %d calls", odCalls.Load())
+	}
+	waitDur := time.Until(snap.NextAt)
+	if waitDur < 280*time.Second || waitDur > 310*time.Second {
+		t.Fatalf("expected NextAt ~300s (goQuota.intervalSec), got %v", waitDur)
+	}
+	if usageCalls.Load() != 1 {
+		t.Fatalf("expected 1 usage call, got %d", usageCalls.Load())
+	}
+
+	// 2. Two minutes later (< 300s interval): non-forced fetch must NOT re-hit /usage.
+	p.mu.Lock()
+	p.snaps["go1"].OpenCode.UsageAt = time.Now().Add(-2 * time.Minute)
+	p.mu.Unlock()
+	if err := p.fetchOpenCode(context.Background(), c, c.Accounts[0]); err != nil {
+		t.Fatal(err)
+	}
+	if usageCalls.Load() != 1 {
+		t.Fatalf("usage polled before 300s interval elapsed: calls=%d", usageCalls.Load())
+	}
+
+	// 3. Six minutes later (>= 300s interval): non-forced fetch MUST re-hit /usage.
+	p.mu.Lock()
+	p.snaps["go1"].OpenCode.UsageAt = time.Now().Add(-6 * time.Minute)
+	p.mu.Unlock()
+	if err := p.fetchOpenCode(context.Background(), c, c.Accounts[0]); err != nil {
+		t.Fatal(err)
+	}
+	if usageCalls.Load() != 2 {
+		t.Fatalf("usage did not poll after 300s interval elapsed: calls=%d", usageCalls.Load())
+	}
+
+	// 4. Disabling opencode.goQuota stops automatic polling even when NextAt is past due.
+	next := c.Clone()
+	off := config.Quota{Enabled: false, IntervalSec: 300, Concurrency: 2, StaleSec: 900}
+	next.OpenCode.GoQuota = &off
+	current.Store(next)
+	p.mu.Lock()
+	p.snaps["go1"].NextAt = time.Now().Add(-time.Minute)
+	p.snaps["go1"].OpenCode.UsageAt = time.Now().Add(-10 * time.Minute)
+	p.mu.Unlock()
+	p.dispatch(context.Background())
+	time.Sleep(50 * time.Millisecond)
+	if usageCalls.Load() != 2 {
+		t.Fatalf("opencode-go polled despite goQuota.enabled=false: calls=%d", usageCalls.Load())
+	}
+}

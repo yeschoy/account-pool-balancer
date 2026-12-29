@@ -445,7 +445,7 @@ func (p *Pool) unavailableWithSnapLocked(cfg *config.Config, a config.Account, m
 		if model != "" && !ocSnap.Catalog[model] {
 			return "not-entitled", nil, ""
 		}
-		if ocSnap.OpenCode.Exhausted(now, time.Duration(cfg.Quota.StaleSec)*time.Second) {
+		if ocSnap.OpenCode.Exhausted(now, time.Duration(cfg.ForProvider(a.Provider).Quota.StaleSec)*time.Second) {
 			return "quota-exhausted", nil, ""
 		}
 	}
@@ -836,7 +836,8 @@ func (p *Pool) seatWithSnapLocked(cfg *config.Config, a config.Account, model st
 		return s // unknown/stale budgets are never invented zero balances
 	}
 	if config.IsOpenCode(a.Provider) {
-		if snap != nil && snap.OpenCode.Fresh(now, stale) {
+		ocStale := time.Duration(cfg.ForProvider(a.Provider).Quota.StaleSec) * time.Second
+		if snap != nil && snap.OpenCode.Fresh(now, ocStale) {
 			s.Known = true
 			for _, name := range [3]string{"monthly", "weekly", "rolling"} {
 				w := snap.OpenCode.Usage[name]

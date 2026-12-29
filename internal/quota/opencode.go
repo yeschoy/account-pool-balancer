@@ -85,8 +85,12 @@ func (p *Poller) fetchOpenCodeForce(ctx context.Context, cfg *config.Config, a c
 			state.ModelsAt, state.CapabilityError = now, ""
 		}
 	}
+	usageTTL := time.Duration(cfg.OpenCode.EffectiveGoQuota().IntervalSec) * time.Second
+	if usageTTL <= 0 {
+		usageTTL = time.Duration(config.DefaultOpenCodeGoQuota().IntervalSec) * time.Second
+	}
 	state.CheckedAt = now
-	if a.Provider == config.ProviderOpenCodeGo && (force || state.UsageError != "" || state.UsageAt.IsZero() || now.Sub(state.UsageAt) >= time.Minute) {
+	if a.Provider == config.ProviderOpenCodeGo && (force || state.UsageError != "" || state.UsageAt.IsZero() || now.Sub(state.UsageAt) >= usageTTL) {
 		u, err := opencode.FetchUsage(ctx, client, cfg.RuntimeBase(a), a.RuntimeKey)
 		if err != nil {
 			state.UsageError = err.Error()
@@ -103,11 +107,25 @@ func (p *Poller) fetchOpenCodeForce(ctx context.Context, cfg *config.Config, a c
 		s.LastError = ""
 		s.Failures = 0
 		s.LastOKAt = now
-		interval := ttl
 		if a.Provider == config.ProviderOpenCodeGo {
-			interval = time.Minute
+			nextAt := now.Add(usageTTL)
+			if !s.CatalogAt.IsZero() {
+				if nextCat := s.CatalogAt.Add(ttl); nextCat.Before(nextAt) {
+					nextAt = nextCat
+				}
+			}
+			if !state.UsageAt.IsZero() {
+				if nextUse := state.UsageAt.Add(usageTTL); nextUse.Before(nextAt) {
+					nextAt = nextUse
+				}
+			}
+			if !nextAt.After(now) {
+				nextAt = now.Add(min(ttl, usageTTL))
+			}
+			s.NextAt = nextAt
+		} else {
+			s.NextAt = now.Add(ttl)
 		}
-		s.NextAt = now.Add(interval)
 	}
 	p.storeOpenCodeCurrent(cfg, a, source, s)
 	return partErr

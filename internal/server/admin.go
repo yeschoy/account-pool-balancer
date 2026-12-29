@@ -622,7 +622,7 @@ func (s *Server) accountViews(cfg *config.Config) []accountView {
 			case config.ProviderOpenDesign:
 				v.QuotaFresh = v.Diagnosis.PlanFresh
 			case config.ProviderOpenCodeZen, config.ProviderOpenCodeGo:
-				v.QuotaFresh = q.OpenCode.Fresh(now, time.Duration(cfg.Quota.StaleSec)*time.Second)
+				v.QuotaFresh = q.OpenCode.Fresh(now, time.Duration(cfg.ForProvider(a.Provider).Quota.StaleSec)*time.Second)
 				if q.OpenCode != nil && q.OpenCode.Source == quota.OpenCodeSource(cfg, a) && !q.CatalogAt.IsZero() && now.Sub(q.CatalogAt) < 24*time.Hour {
 					count := 0
 					for id, en := range q.Catalog {
@@ -1843,14 +1843,18 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 				c.Pricing = in.Pricing
 			}
 		}
-		if !config.IsMistralFamily(prov) && prov != config.ProviderModelStudio && !independent {
+		if !config.IsMistralFamily(prov) && prov != config.ProviderModelStudio && prov != config.ProviderOpenCodeGo && !independent {
 			c.Quota = in.Quota
 		}
 		if !config.StrictResponses(prov) && !config.IsMistralFamily(prov) && prov != config.ProviderModelStudio && !independent {
 			c.Routing = in.Routing
 		}
 		if in.OpenCode != nil && !independent {
+			prevGoQuota := c.OpenCode.GoQuota
 			c.OpenCode = *in.OpenCode
+			if c.OpenCode.GoQuota == nil && prevGoQuota != nil && prov != config.ProviderOpenCodeGo {
+				c.OpenCode.GoQuota = prevGoQuota
+			}
 		}
 		if in.TokenHarbor != nil && prov == config.ProviderTokenHarbor {
 			c.TokenHarbor.BaseURL, c.TokenHarbor.ModelSyncSec = in.TokenHarbor.BaseURL, in.TokenHarbor.ModelSyncSec
@@ -2021,6 +2025,7 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			c.OpenCode.ZenErrorRules, c.OpenCode.ZenRetryRules = in.ErrorRules, in.RetryRules
 		case config.ProviderOpenCodeGo:
 			c.OpenCode.GoRouting = &in.Routing
+			c.OpenCode.GoQuota = &in.Quota
 			c.OpenCode.GoErrorRules, c.OpenCode.GoRetryRules = in.ErrorRules, in.RetryRules
 		case config.ProviderRiver:
 			c.RiverErrorRules, c.RiverRetryRules = in.ErrorRules, in.RetryRules

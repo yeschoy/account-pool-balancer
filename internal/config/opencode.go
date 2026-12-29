@@ -32,6 +32,7 @@ type OpenCode struct {
 	RefreshSec          int               `json:"refreshSec"`
 	ZenRouting          *Routing          `json:"zenRouting,omitempty"`
 	GoRouting           *Routing          `json:"goRouting,omitempty"`
+	GoQuota             *Quota            `json:"goQuota,omitempty"`
 	ZenFallbackGroup    string            `json:"zenFallbackGroup,omitempty"`
 	GoFallbackGroup     string            `json:"goFallbackGroup,omitempty"`
 	ZenProtocols        map[string]string `json:"zenProtocols"`
@@ -42,6 +43,20 @@ type OpenCode struct {
 	ZenRetryRules       []rules.RetryRule `json:"zenRetryRules"`
 	GoErrorRules        []rules.ErrorRule `json:"goErrorRules"`
 	GoRetryRules        []rules.RetryRule `json:"goRetryRules"`
+}
+
+// DefaultOpenCodeGoQuota keeps OpenCode Go's /usage polling independent of the
+// legacy global quota switch and defaults to a 5-minute interval so Go pools
+// track 5h/weekly/monthly windows without hammering /usage every minute.
+func DefaultOpenCodeGoQuota() Quota {
+	return Quota{Enabled: true, IntervalSec: 300, Concurrency: 4, StaleSec: 900}
+}
+
+func (o OpenCode) EffectiveGoQuota() Quota {
+	if o.GoQuota != nil {
+		return *o.GoQuota
+	}
+	return DefaultOpenCodeGoQuota()
 }
 
 func DefaultOpenCode() OpenCode {
@@ -115,6 +130,11 @@ func (o *OpenCode) normalize() error {
 	}
 	if err := clampInt(&o.RefreshSec, 60, 86400, "opencode.refreshSec"); err != nil {
 		return err
+	}
+	if o.GoQuota != nil {
+		if err := normalizeQuota(o.GoQuota); err != nil {
+			return fmt.Errorf("opencode.goQuota: %w", err)
+		}
 	}
 	for _, p := range []*map[string]string{&o.ZenProtocols, &o.GoProtocols} {
 		if *p == nil {
@@ -277,7 +297,12 @@ func (c *Config) ForProvider(provider string) *Config {
 	case ProviderOpenCodeZen:
 		r = c.OpenCode.ZenRouting
 	case ProviderOpenCodeGo:
-		r = c.OpenCode.GoRouting
+		out := *c
+		if c.OpenCode.GoRouting != nil {
+			out.Routing = *c.OpenCode.GoRouting
+		}
+		out.Quota = c.OpenCode.EffectiveGoQuota()
+		return &out
 	case ProviderTokenHarbor:
 		r = c.TokenHarbor.Routing
 		if r == nil {

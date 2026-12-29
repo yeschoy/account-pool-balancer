@@ -914,12 +914,9 @@ func (p *Poller) dispatch(ctx context.Context) {
 		}
 	}
 	inFlight -= openCodeGoInFlight
-	// OpenCode Go polls /usage every 1m per account; give it its own worker budget
-	// so large Go pools keep up and slow legacy polls never starve it.
-	openCodeGoLimit := cfg.Quota.Concurrency
-	if openCodeGoLimit > 1 && openCodeGoLimit < 8 {
-		openCodeGoLimit = 8
-	}
+	// OpenCode Go owns an independent /usage quota block and worker budget so
+	// large Go pools keep up and slow legacy polls never starve it.
+	openCodeGoLimit := cfg.OpenCode.EffectiveGoQuota().Concurrency
 	var urgent, due []config.Account
 	for _, a := range cfg.Accounts {
 		if !cfg.PoolEnabled(a.Provider) {

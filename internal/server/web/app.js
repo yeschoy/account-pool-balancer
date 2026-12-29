@@ -1994,6 +1994,11 @@ async function loadSettings() {
   renderForm($('#form-logs'), logFields(), s.logs, 'lg');
   $$('#form-logs input, #form-logs select').forEach((el) => { el.disabled = isDeploy() || isX50() || isFactory(); });
   $('#shared-log-note').classList.toggle('hidden', !isDeploy() && !isX50() && !isFactory());
+  if (pool === 'opencode-go') {
+    const hints = $$('#form-quota .hint');
+    if (hints[0]) hints[0].textContent = '本池独立轮询 /usage，不影响全局或其他号池；默认 300 秒（5 分钟）';
+    if (hints[1]) hints[1].textContent = '默认 900 秒（15 分钟）；建议 ≥ 2×轮询间隔，过期后按未知额度处理';
+  }
   if (isDeploy()) {
     $('#qt-enabled').parentElement.lastChild.textContent = '开启模型目录周期检查';
     $('label[for="qt-intervalSec"]').textContent = '调度检查间隔（秒）';

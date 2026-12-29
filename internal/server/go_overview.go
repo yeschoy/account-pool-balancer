@@ -59,7 +59,7 @@ func (s *Server) goOverview(cfg *config.Config, views []accountView) *goOverview
 		q := goQuotaAccount{AccountID: v.ID, Name: v.Name, Fresh: v.QuotaFresh}
 		if v.Quota != nil && v.Quota.OpenCode != nil {
 			q.UsageAt, q.Usage = v.Quota.OpenCode.UsageAt, v.Quota.OpenCode.Usage
-			if v.Quota.OpenCode.Exhausted(time.Now(), time.Duration(cfg.Quota.StaleSec)*time.Second) {
+			if v.Quota.OpenCode.Exhausted(time.Now(), time.Duration(cfg.ForProvider(config.ProviderOpenCodeGo).Quota.StaleSec)*time.Second) {
 				out.QuotaExhausted++
 			}
 		}
