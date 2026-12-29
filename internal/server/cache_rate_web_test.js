@@ -25,8 +25,21 @@ for (const provider of ['mistral', 'tokenharbor', 'opencode-go', 'opendesign']) 
 }
 assert.match(context.accountCacheRateHTML({ cp: 100, ck: 80, ckr: 2 }), /80\.0%.*已测缓存 80 \/ 提示 100.*样本 2 次/s);
 assert.match(context.accountCacheRateHTML({}), />—</);
-const row = context.accountRow({ id: 'm1', name: '<unsafe>', group: 'mistral', provider: 'mistral', priority: 50, runtime: { state: {}, active: 0, rpm: 0 }, usage24h: { cp: 100, ck: 75, ckr: 1 } });
+assert.doesNotMatch(context.accountCacheRateHTML({ cp: 100, ck: 80, ckr: 2 }), />累计 /);
+assert.match(context.accountCacheRateHTML({}, { cp: 1000, ck: 949, ckr: 7 }), /累计 94\.9%/);
+assert.match(context.accountCacheRateHTML({}, {}), /累计 —/);
+vm.runInContext('pool = "mistral"', context);
+const card = context.lifetimeCacheCard({ since: '2026-12-15T00:00:00Z', total: { cp: 1000, ck: 949, ckr: 7 } });
+assert.equal(card[0], '累计缓存率');
+assert.equal(card[1], '94.9%');
+assert.match(card[2], /自 .* 起 · 已测缓存 949 \/ 提示 1,000 token · 样本 7 次；永久累计，不随24h清空/);
+assert.equal(context.lifetimeCacheCard(undefined)[1], '—');
+assert.equal(context.lifetimeCacheCell(undefined), '—');
+assert.match(context.lifetimeCacheCell({ cp: 200, ck: 50, ckr: 1 }), /25\.0%/);
+assert.match(html, /<th[^>]*>累计缓存率<\/th>/);
+const row = context.accountRow({ id: 'm1', name: '<unsafe>', group: 'mistral', provider: 'mistral', priority: 50, runtime: { state: {}, active: 0, rpm: 0 }, usage24h: { cp: 100, ck: 75, ckr: 1 }, cacheLifetime: { cp: 1000, ck: 500, ckr: 9 } });
 assert.match(row, /75\.0%/);
+assert.match(row, /累计 50\.0%/);
 assert.doesNotMatch(row, /<unsafe>/);
 assert.equal((row.match(/<td/g) || []).length, 10);
 assert.match(html, /id="btn-reset-cache-rate"/);

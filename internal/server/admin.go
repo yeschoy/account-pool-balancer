@@ -493,6 +493,8 @@ type accountView struct {
 	// Usage24h is what this pool sent the account in the last 24h — the only
 	// usage view of an account without a control key.
 	Usage24h stats.Bucket `json:"usage24h"`
+	// CacheLifetime is the account's never-expiring cache tally.
+	CacheLifetime stats.CacheTally `json:"cacheLifetime"`
 	// Perch accounts have no API key: these carry their session state and
 	// the link to the Perch console page (never a token).
 	PerchUserID        string    `json:"perchUserId,omitempty"`
@@ -523,6 +525,7 @@ func (s *Server) accountViews(cfg *config.Config) []accountView {
 	views := s.pool.Views(cfg)
 	snaps := s.quota.All()
 	usage := s.stats.Summary().Accounts
+	lifetime := s.stats.LifetimeFor("").Accounts
 	now := time.Now()
 	for _, a := range cfg.Accounts {
 		if config.NativeGateway(a.Provider) && snaps[a.ID] != nil && snaps[a.ID].CatalogSource != quota.ResponseBindingSource(cfg, a) {
@@ -555,7 +558,7 @@ func (s *Server) accountViews(cfg *config.Config) []accountView {
 		v := accountView{ID: a.ID, Provider: a.Provider, Name: a.Name, Email: a.Email, UserID: a.UserID, Note: a.Note, Group: a.Group, Enabled: a.Enabled,
 			RuntimeKey: a.RuntimeKey, ControlKey: a.ControlKey, HasControlKey: a.ControlKey != "",
 			MaxConcurrent: a.MaxConc, MaxRPM: a.MaxRPM, Weight: a.Weight, Priority: a.Priority,
-			HasProxy: a.ProxyURL != "", ProxyURL: a.ProxyURL, UserAgent: a.UserAgent, CreatedAt: a.CreatedAt, Runtime: views[a.ID], Usage24h: usage[a.ID],
+			HasProxy: a.ProxyURL != "", ProxyURL: a.ProxyURL, UserAgent: a.UserAgent, CreatedAt: a.CreatedAt, Runtime: views[a.ID], Usage24h: usage[a.ID], CacheLifetime: lifetime[a.ID],
 			TokenIncomplete: a.Provider == config.ProviderModal && config.ModalTokenIncomplete(a.RuntimeKey)}
 		if a.Provider == config.ProviderOpenDesign {
 			v.Diagnosis = snaps[a.ID].OpenDesignDiagnosis(now, time.Duration(cfg.Quota.StaleSec)*time.Second)
@@ -2441,6 +2444,7 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 		"logQueuedBytes":          s.logs.QueuedBytes(),
 		"logQueueLength":          s.logs.QueueLength(),
 		"stats":                   s.stats.SummaryFor(want),
+		"cacheLifetime":           s.stats.LifetimeFor(want),
 		"logsDropped":             s.logs.Dropped(),
 		"clientKeys":              clientKeys,
 		"provider":                want,

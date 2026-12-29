@@ -10,6 +10,7 @@ const context = {
   localStorage: { getItem: () => 'factory' },
   hitRate: () => null,
   costSum: () => '—',
+  lifetimeCacheCell: (t) => t ? 'LIFE' + t.ck + '/' + t.cp : '—',
   o: { stats: { models: {} }, factoryUsage: { models: [] } },
 };
 vm.createContext(context);
@@ -34,7 +35,16 @@ assert.match(cell.innerHTML, /&lt;img/);
 context.o.factoryUsage.models = [];
 render();
 assert.doesNotMatch(cell.innerHTML, /累计样本|undefined/);
+assert.doesNotMatch(cell.innerHTML, /LIFE/); // no cumulative data: the column shows —
+context.o.cacheLifetime = { models: { [model]: { cp: 10, ck: 9, ckr: 1 }, 'idle-model': { cp: 100, ck: 50, ckr: 2 } } };
+render();
+assert.match(cell.innerHTML, /LIFE9\/10/);
+assert.match(cell.innerHTML, /idle-model<div class="acc-sub">24h 无请求<\/div>.*LIFE50\/100/s);
+assert.equal((cell.innerHTML.match(/<tr>/g) || []).length, 2);
+assert.equal((cell.innerHTML.split('</tr>')[1].match(/<td/g) || []).length, 9);
+delete context.o.cacheLifetime;
 context.o.stats.models = {};
 render();
 assert.match(cell.innerHTML, /暂无请求/);
+assert.match(cell.innerHTML, /colspan="9"/);
 console.log('Overview TTFT markup, cumulative samples and escaping tests passed');

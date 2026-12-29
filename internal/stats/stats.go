@@ -83,6 +83,7 @@ type Stats struct {
 	prov         map[string]*scope // per provider (opendesign, river)
 	now          func() time.Time
 	accountOwner map[string]string // sole-provider rings can share overall storage
+	lifetime     *Lifetime         // nil until seeded; see HasLifetime
 }
 
 func New() *Stats {
@@ -207,6 +208,10 @@ func (s *Stats) Record(x Sample) {
 		d.CachePrompt = x.Prompt
 		d.CacheCached = *x.Cached
 		d.CacheKnownRequests = 1
+		if s.lifetime == nil {
+			s.lifetime = NewLifetime()
+		}
+		s.lifetime.Add(s.now(), x.Provider, x.AccountID, x.Model, x.Prompt, *x.Cached)
 	}
 	var scoped *scope
 	if x.Provider != "" {
@@ -321,6 +326,9 @@ type Export struct {
 	// Providers is each provider's share. Files written before it existed
 	// have none: all of that traffic was OpenDesign.
 	Providers map[string]Export `json:"providers,omitempty"`
+	// Lifetime is the never-expiring cache tally; absent in files written
+	// before it existed, which triggers a one-time seed from request logs.
+	Lifetime *Lifetime `json:"lifetime,omitempty"`
 }
 
 func (sc *scope) export(cut int64) Export {
@@ -354,6 +362,9 @@ func (s *Stats) Export() Export {
 		for p, sc := range s.prov {
 			e.Providers[p] = sc.export(cut)
 		}
+	}
+	if s.lifetime != nil {
+		e.Lifetime = s.lifetime.clone()
 	}
 	return e
 }
@@ -403,6 +414,10 @@ func (s *Stats) Import(e Export) {
 	s.all = newScope()
 	s.prov = map[string]*scope{}
 	s.accountOwner = map[string]string{}
+	s.lifetime = nil
+	if e.Lifetime != nil {
+		s.lifetime = e.Lifetime.clone()
+	}
 	s.all.load(e)
 	if len(e.Providers) == 0 {
 		// written before providers existed: everything was OpenDesign
@@ -463,6 +478,12 @@ func (s *Stats) Forget(id string) {
 	delete(s.accountOwner, id)
 	for _, sc := range s.prov {
 		delete(sc.account, id)
+	}
+	if s.lifetime != nil {
+		delete(s.lifetime.All.Accounts, id)
+		for _, sc := range s.lifetime.Providers {
+			delete(sc.Accounts, id)
+		}
 	}
 	s.mu.Unlock()
 }

@@ -313,6 +313,14 @@ func New(dataDir string, opt Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !s.stats.HasLifetime() {
+		started := time.Now()
+		if n, err := s.seedCacheLifetime(); err != nil {
+			log.Printf("cache lifetime: seeding from request logs failed, counting from now: %v", err)
+		} else {
+			log.Printf("cache lifetime: seeded %d measured requests from request logs in %s", n, time.Since(started).Round(time.Millisecond))
+		}
+	}
 	s.admin = newAdminAuth(filepath.Join(dataDir, "sessions.json"))
 	s.openAuth = newAdminAuth("")
 	s.devices = newDeviceFlows()

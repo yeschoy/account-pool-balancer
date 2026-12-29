@@ -115,7 +115,7 @@
       <header class="page-head"><h1>概览</h1><div class="actions"><span class="muted" id="ov-updated"></span><button type="button" class="btn small" id="btn-reset-cache-rate">清空24h缓存命中率</button></div></header>
       <div id="ov-cards" class="cards"></div>
       <div class="panel"><h2>各模型 24 小时概况</h2>
-        <div class="table-wrap"><table class="table" id="ov-models"><thead><tr><th>模型</th><th>请求</th><th>成功率</th><th>输入</th><th>输出</th><th>缓存命中率</th><th>首字 p50 / p95</th><th>费用</th></tr></thead><tbody></tbody></table></div></div>
+        <div class="table-wrap"><table class="table" id="ov-models"><thead><tr><th>模型</th><th>请求</th><th>成功率</th><th>输入</th><th>输出</th><th title="缓存读取 Token / 同批已测提示 Token，最近24小时">24h 缓存命中率</th><th title="缓存读取 Token / 同批已测提示 Token，永久累计，不随24h清空">累计缓存率</th><th>首字 p50 / p95</th><th>费用</th></tr></thead><tbody></tbody></table></div></div>
       <div class="panel hidden" id="ov-cache-range-panel">
 <div class="head-row"><h2>VIP 会话缓存率</h2><span class="muted small" id="ov-cache-range-sub"></span></div>
 <div class="table-wrap"><table class="table" id="ov-cache-range"><thead><tr><th>会话</th><th>模型 / 账号</th><th>轮次</th><th>真实缓存率</th><th>客户端缓存率</th><th>补贴 Token</th><th>最近</th></tr></thead><tbody></tbody></table></div>

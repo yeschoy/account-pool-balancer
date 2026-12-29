@@ -681,16 +681,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 				s.deferDetail(int64(cap(reqBody)+cap(respBody)), func() { s.buildDetail(in) })
 			}
 		}
-		var prompt int64
-		if rec.InputTokens != nil {
-			prompt = *rec.InputTokens
-			if anthropic && rec.CachedTokens != nil {
-				prompt += *rec.CachedTokens
-			}
-			if config.StrictResponses(rec.Provider) && anthropic && rec.CacheCreationTokens != nil {
-				prompt += *rec.CacheCreationTokens
-			}
-		}
+		prompt := statsPrompt(rec.Provider, anthropic, rec.InputTokens, rec.CachedTokens, rec.CacheCreationTokens)
 		s.stats.Record(stats.Sample{AccountID: rec.AccountID, Provider: rec.Provider, Proxy: rec.Proxy, Model: rec.Model, Result: result, Input: rec.InputTokens, Output: rec.OutputTokens,
 			Cached: rec.CachedTokens, CacheWrite: rec.CacheCreationTokens, Prompt: prompt, Currency: rec.Currency, Cost: cost, BindingResult: rec.BindingResult, CacheAffinityResult: rec.CacheAffinityResult, DurationMs: rec.DurationMs, TTFTMs: rec.TTFTMs})
 		s.statsDirty.Store(true)

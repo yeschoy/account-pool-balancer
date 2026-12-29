@@ -595,6 +595,7 @@ async function loadOverview() {
     ['24h 请求', num(st.r), `成功率 ${okRate === null ? '—' : pct(okRate)} · 近 1h ${num(o.stats.lastHour.r)}`],
     ['24h ' + (pool === 'opencode-go' ? '价格表估算' : '费用'), costSum(st), pool === 'opencode-go' ? '不是 Go 订阅账单或额外扣费金额' : (`近 1h ${costSum(o.stats.lastHour)} · `) + (isTokenHarbor() ? '按手动价格估算；未配价/含缓存写入的不计，不是上游账单' : isMistral() ? '按本池价格表估算（设置 → 模型价格），未配价格的不计，非上游账单' : '按模型价格估算，未配价格的不计')],
     ['24h ' + (pool === 'opencode-go' ? '缓存 Token 读取占比' : '缓存命中率'), hitRate(st) === null ? '—' : pct(hitRate(st)), `已测缓存 ${num(st.ck || 0)} / 提示 ${num(st.cp || 0)} token · 样本 ${num(st.ckr || 0)} 次` + (pool === 'opencode-go' ? `；24h 写入 ${st.cwkr ? num(st.cw || 0) : '未知'}` : isTokenHarbor() ? `；24h 写入 ${num(st.kw || 0)}` : '')],
+    lifetimeCacheCard(o.cacheLifetime),
     ...(pool === 'opencode-go' ? goOverviewCards(o) : []),
     ...(isFactory() ? [['Factory 身份', `${num(o.factory?.identityFresh || 0)} / ${num(o.accounts)}`, '新鲜身份 / 总账号；身份有效不代表模型推理授权'], ['Factory 额度', `${num(o.factory?.quotaFresh || 0)} 个新鲜`, 'Standard / Core 百分比逐账号展示；多Key共享，不累加'], ['累计官方价估算', usdCost(o.factoryUsage), factoryUsageSub(o.factoryUsage)]] : []),
     ...(isDeploy() ? [['Deploy 余额', '未知', o.deploy?.quotaReason || '仅绑定推理 Key，未绑定组织控制台会话；不按 Key 累加余额'], ['Deploy 模型目录', `${num(o.deploy?.catalogFresh || 0)} / ${num(o.accounts)}`, '新鲜目录账号 / 总数；目录不是 Key 激活或推理授权证明']] : []),
@@ -608,6 +609,9 @@ async function loadOverview() {
   // 就地替换。loadOverview 是同步拼 cards 的，不能在这里 await。
   if (!isViewer()) { if (isALTapi() && window.POOL_ALTAPI) window.POOL_ALTAPI.altPrefetchStatus(); }
   const models = Object.entries(o.stats.models || {}).sort((a, b) => b[1].r - a[1].r);
+  const lifeModels = o.cacheLifetime?.models || {};
+  // Models idle for 24h still show their cumulative cache rate.
+  const idleModels = Object.keys(lifeModels).filter((m) => !(o.stats.models || {})[m]).sort((a, b) => (lifeModels[b].ckr || 0) - (lifeModels[a].ckr || 0));
   const ttftByModel = {};
   for (const m of (o.factoryUsage?.models || [])) if (m.ttftP50Ms) ttftByModel[m.model] = m;
   const ttftCell = (name) => {
@@ -618,8 +622,8 @@ async function loadOverview() {
   $('#ov-models tbody').innerHTML = models.map(([name, b]) => {
     const done = b.r - b.c;
     const hr = hitRate(b);
-    return `<tr><td>${esc(name)}</td><td class="num">${num(b.r)}</td><td class="num">${done > 0 ? pct(b.s / done) : '—'}</td><td class="num">${pool === 'opencode-go' && !b.ikr ? '—' : num(b.i)}</td><td class="num">${pool === 'opencode-go' && !b.okr ? '—' : num(b.o)}</td><td class="num">${hr === null ? '—' : pct(hr)}</td><td class="num">${ttftCell(name)}</td><td class="num">${esc(costSum(b))}</td></tr>`;
-  }).join('') || '<tr><td colspan="8" class="empty">暂无请求</td></tr>';
+    return `<tr><td>${esc(name)}</td><td class="num">${num(b.r)}</td><td class="num">${done > 0 ? pct(b.s / done) : '—'}</td><td class="num">${pool === 'opencode-go' && !b.ikr ? '—' : num(b.i)}</td><td class="num">${pool === 'opencode-go' && !b.okr ? '—' : num(b.o)}</td><td class="num">${hr === null ? '—' : pct(hr)}</td><td class="num">${lifetimeCacheCell(lifeModels[name])}</td><td class="num">${ttftCell(name)}</td><td class="num">${esc(costSum(b))}</td></tr>`;
+  }).concat(idleModels.map((name) => `<tr><td>${esc(name)}<div class="acc-sub">24h 无请求</div></td><td class="num">0</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">${lifetimeCacheCell(lifeModels[name])}</td><td class="num">—</td><td class="num">—</td></tr>`)).join('') || '<tr><td colspan="9" class="empty">暂无请求</td></tr>';
   const proxies = Object.entries(o.stats.proxies || {}).sort((a, b) => b[1].r - a[1].r);
   $('#ov-proxies tbody').innerHTML = proxies.map(([name, b]) => {
     const done = b.r - b.c;
@@ -1091,7 +1095,7 @@ function accountRow(a) {
     <td>${status}</td>
     <td>${windowsHTML(a)}</td>
     <td class="num">${a.provider === 'opendesign' ? openDesignFundingHTML(a) : wallet + pkg + sum + covHTML}</td>
-    <td class="num">${accountCacheRateHTML(ou)}</td>
+    <td class="num">${accountCacheRateHTML(ou, a.cacheLifetime)}</td>
     <td class="num">${r.active} / ${effLimit(a.maxConcurrent, st.learnedConcurrency)}</td>
     <td class="num">${r.rpm} / ${effLimit(a.maxRpm, st.learnedRpm)}</td>
     <td class="num">${r.health === null || r.health === undefined ? '<span class="muted">—</span>' : pct(r.health)}<div class="acc-sub">${r.samples} 样本</div></td>
@@ -2174,9 +2178,24 @@ function costSum(b) { return [b.cc ? money(b.cc, 'CNY') : '', b.cu ? money(b.cu,
 function hitRate(b) {
   return b.ckr && b.cp > 0 ? Math.min((b.ck || 0) / b.cp, 1) : null;
 }
-function accountCacheRateHTML(b) {
+function accountCacheRateHTML(b, life) {
   const rate = hitRate(b);
-  return `<span title="缓存读取 Token / 同批已测提示 Token；不是命中请求占比。清空后重新累计，最长24小时。">${rate === null ? '—' : pct(rate)}</span><div class="acc-sub">已测缓存 ${num(b.ck || 0)} / 提示 ${num(b.cp || 0)}</div><div class="acc-sub">样本 ${num(b.ckr || 0)} 次</div>`;
+  const lr = life ? hitRate(life) : null;
+  const lifeLine = life ? `<div class="acc-sub" title="永久累计，不随24h清空：已测缓存 ${num(life.ck || 0)} / 提示 ${num(life.cp || 0)} token · 样本 ${num(life.ckr || 0)} 次">累计 ${lr === null ? '—' : pct(lr)}</div>` : '';
+  return `<span title="缓存读取 Token / 同批已测提示 Token；不是命中请求占比。清空后重新累计，最长24小时。">${rate === null ? '—' : pct(rate)}</span><div class="acc-sub">已测缓存 ${num(b.ck || 0)} / 提示 ${num(b.cp || 0)}</div><div class="acc-sub">样本 ${num(b.ckr || 0)} 次</div>${lifeLine}`;
+}
+// Cumulative tallies never expire and ignore the 24h reset; Since is the
+// earliest request counted (the oldest retained log when first seeded).
+function lifetimeCacheCard(l) {
+  const t = l?.total || {};
+  const r = hitRate(t);
+  const since = l?.since ? `自 ${fmtTime(l.since, true)} 起 · ` : '';
+  return [(pool === 'opencode-go' ? '累计缓存 Token 读取占比' : '累计缓存率'), r === null ? '—' : pct(r), `${since}已测缓存 ${num(t.ck || 0)} / 提示 ${num(t.cp || 0)} token · 样本 ${num(t.ckr || 0)} 次；永久累计，不随24h清空`];
+}
+function lifetimeCacheCell(t) {
+  const r = t ? hitRate(t) : null;
+  if (r === null) return '—';
+  return `<span title="已测缓存 ${num(t.ck || 0)} / 提示 ${num(t.cp || 0)} token · 样本 ${num(t.ckr || 0)} 次">${pct(r)}</span>`;
 }
 function costCell(r) {
   if (r.cost === undefined || r.cost === null) {
