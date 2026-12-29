@@ -45,6 +45,17 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
 记录保留。清理前核对绝对路径，不触碰线上数据；仍需保留的临时产物登记
 `_tmp_artifacts.md`。清理不得省略备份与回退保护。
 
+## OpenCode Go message_hmac 长前缀碰撞修复（2026-12-29 13:39 UTC，5ceb843）
+
+- 现场：用户反馈 OpenCode Go 偶发缓存失效且请求日志 Session 列全是 message_hmac。日志核查确认 Session 列的原因是下游 `newapi-huiyi佬` 不透传任何会话头（识别链本身正常，内部测试 Key 101/107 识别为 `opencode_session`）；稳态 1,223 个请求缓存命中率 93.41%，未命中中约 23%（`cached_tokens≈25k`）与 9%（`ca=0/7168`）为上游已知抖动。网关侧真实 bug：`stableConversation` 只对首个 system/user 文本前 4096 字节做 HMAC，编程 agent 在首条 user 消息前加多 KB 固定环境块，导致 `flip.melodic_9o` 上多个不同新会话共享同一 message_hmac 指纹、同一粘性绑定，并被合成同一个 `x-opencode-session: apb-<hash>` 发给上游。
+- 入库：`5ceb843`（基于 `33d926d`）：新增 Go 专用 `goStableConversation`——两段文本均不超 4096 字节时与旧表示逐字节一致（短会话指纹不变），任一段超长时追加全文 SHA-256 摘要，仅接入 OpenCode Go 身份链；`stableConversation` 与 Mistral 边界不变。新增 `go_stable_conversation_test.go`（长前缀碰撞分离、4096 边界兼容、端到端上游 session 区分）。本地 `go test ./internal/server ./internal/pool` 全过、`go vet ./...` 干净，推送 `origin/master`。
+- 预检：线上 `release-33d926d-20261229T122158Z`，healthy、0 重启、1000:1000、8GiB、init、双别名正常，磁盘余 315G；目标提交 `5ceb843` 是运行版本 `33d926d` 的直接子提交，差异仅本次 3 个文件。
+- 构建：本地 `git archive 5ceb843`（3,338,624 字节，SHA256 前16位 `cd76b47e6a9a8ccf`）；本地上传链路慢（scp 300 秒超时、约 10KB/s），rsync `--append` 断点续传后 SHA256 校验一致 → `/home/ubuntu/project/account-pool-balancer-releases/20261229T133257Z-5ceb843/`；**13:38:40.144–13:38:47.927 UTC**（7.8 秒，层缓存全命中）构建 `account-pool-balancer:release-5ceb843-20261229T133257Z`。旧镜像保留为 `account-pool-balancer:rollback-20261229T133257Z`。
+- 切换：**13:39:39.623** 停旧，**13:39:39.975** 停稳，**13:39:42** 一致备份完成（`data.tgz` 90,463,863 字节，SHA256 前16位 `2193ad70655863fc`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`），存 `/home/ubuntu/backups/account-pool-balancer/20261229T133257Z-go-hmac-collision-5ceb843/`（0700）。**13:39:42.382** 启动，**13:39:43.146** 宿主机首次健康（停机约 3.5 秒），随后 Docker healthy。
+- 验收（13:40–13:44 UTC）：0 重启、非 OOM、1000:1000、8GiB、init、Healthcheck 存在；`ai-internal` 双别名保留，`new-api` 容器分别请求 `http://account-pool-balancer:8790/healthz` 与 `http://opendesign-balancer:8790/healthz` 均返回 `{"ok":true}`；公网 `https://ods.yeschoy.io/healthz` 200；`config.json` 与切换时备份 SHA256 完全一致（revision 7406 / 401 账号 / 24 下游 Key）；启动日志无 panic/fatal。切换后 145 个 OpenCode Go 请求全部 200，cacheHit 139/145，4 个账号正常分摊；34 次 `bindingResult=miss` 为重启后内存 binding 重建（预期，Go binding 不持久化）。
+- 行为变化：首段 system/user 文本超过 4096 字节的会话获得新的互不相同的 message_hmac 指纹，上线后这类长会话一次性重新绑定并更换上游 `apb-` session（预期）；短会话指纹不变。
+- 回退：`deploy-image.override.yml` 改回 `account-pool-balancer:rollback-20261229T133257Z` 后 `docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后写入。
+- 产物清理：已删除本次构建目录 `/home/ubuntu/project/account-pool-balancer-releases/20261229T133257Z-5ceb843`、服务器 `/tmp/apb-build-20261229T133257Z-5ceb843.log` 与 `/tmp/apb-5ceb843-20261229T133257Z.tar.gz`、本地 `/tmp/apb-5ceb843-20261229T133257Z.tar.gz`；保留正式备份、回退镜像与运行镜像。
 ## OpenCode Go 高并发路由与缓存修复 + 累计缓存率上线（2026-12-29 11:25 UTC，2c13193）
 
 - 入库：`cec6d40`（补录 12-22 Mistral 代理变更记录）+ `2c13193`（基于 `1a1ced6` 累计缓存率，整合此前线上分支 `38d57f1` 的 OpenCode Go 协议/Gemini/会话改动，叠加本次高并发 O(1) 选号快路径、`RememberCache` 过期堆/LRU 续期修复、`/usage` 轮询免清空 `/v1/models` 缓存、配置源哈希索引、独立连接池与轮询并发预算），推送 `origin/master`。
