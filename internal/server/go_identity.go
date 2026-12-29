@@ -1,6 +1,9 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -51,7 +54,29 @@ func (s *Server) goSessionIdentity(cfg *config.Config, scope string, h http.Head
 	if v, ok := validValue(headerValue(h, "X-Opencode-Session")); ok {
 		return Identity{Source: "header", KeyType: "opencode_session", Confidence: "explicit", Fingerprint: s.fingerprint(scope, "session", v)}
 	}
-	return s.identity(cfg, scope, h, body)
+	return s.identityWithStable(cfg, scope, h, body, nil, claudeUserSession, goStableConversation)
+}
+
+// goStableConversation matches stableConversation byte for byte while both
+// texts fit the 4096-byte clip, and appends a digest of the full text once
+// either side is longer. Coding agents prepend large environment blocks to
+// the first user message, so distinct conversations used to collapse onto
+// one message_hmac fingerprint and one synthesized x-opencode-session.
+func goStableConversation(body map[string]any) string {
+	sys, user := conversationTexts(body)
+	if sys == "" && user == "" {
+		return ""
+	}
+	if len(sys) <= 4096 && len(user) <= 4096 {
+		out, _ := json.Marshal([2]string{clip(sys, 4096), clip(user, 4096)})
+		return string(out)
+	}
+	digest := sha256.New()
+	digest.Write([]byte(sys))
+	digest.Write([]byte{0})
+	digest.Write([]byte(user))
+	out, _ := json.Marshal([3]string{clip(sys, 4096), clip(user, 4096), hex.EncodeToString(digest.Sum(nil))})
+	return string(out)
 }
 
 // passthroughGoSession preserves a caller-supplied x-opencode-session header

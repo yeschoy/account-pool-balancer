@@ -186,6 +186,13 @@ func (s *Server) sessionFirstIdentity(cfg *config.Config, group string, h http.H
 }
 
 func (s *Server) identityWithFallbackHeaders(cfg *config.Config, group string, h http.Header, body map[string]any, hints []string, claudeSession func(string) string) Identity {
+	return s.identityWithStable(cfg, group, h, body, hints, claudeSession, stableConversation)
+}
+
+// identityWithStable is identityWithFallbackHeaders with a pluggable
+// message-HMAC representation, so the Go pool can widen its fallback beyond
+// the shared 4096-byte clip without changing other providers.
+func (s *Server) identityWithStable(cfg *config.Config, group string, h http.Header, body map[string]any, hints []string, claudeSession func(string) string, stable func(map[string]any) string) Identity {
 	if v, ok := validValue(lookup(body, "previous_response_id")); ok {
 		return Identity{Source: "body", KeyType: "previous_response_id", Confidence: "explicit", Fingerprint: s.responseFingerprint(group, v)}
 	}
@@ -229,8 +236,8 @@ func (s *Server) identityWithFallbackHeaders(cfg *config.Config, group string, h
 		}
 	}
 	if cfg.Routing.FallbackHash {
-		if stable := stableConversation(routingHistory(body)); stable != "" {
-			return Identity{Source: "message_hmac", KeyType: "message_hmac", Confidence: "fallback", Fingerprint: s.fingerprint(group, "messages", stable)}
+		if st := stable(routingHistory(body)); st != "" {
+			return Identity{Source: "message_hmac", KeyType: "message_hmac", Confidence: "fallback", Fingerprint: s.fingerprint(group, "messages", st)}
 		}
 	}
 	return Identity{Source: "none", KeyType: "none", Confidence: "none"}
@@ -273,7 +280,17 @@ func contentText(c any) string {
 // text (each clipped to 4096 bytes) across Chat, Messages, Responses and
 // Gemini generate bodies.
 func stableConversation(body map[string]any) string {
-	var sys, user string
+	sys, user := conversationTexts(body)
+	if sys == "" && user == "" {
+		return ""
+	}
+	out, _ := json.Marshal([2]string{clip(sys, 4096), clip(user, 4096)})
+	return string(out)
+}
+
+// conversationTexts extracts the first system/developer text and the first
+// user text across Chat, Messages, Responses and Gemini generate bodies.
+func conversationTexts(body map[string]any) (sys, user string) {
 	if v, ok := body["system"]; ok {
 		sys = contentText(v)
 	}
@@ -330,11 +347,7 @@ func stableConversation(body map[string]any) string {
 			}
 		}
 	}
-	if sys == "" && user == "" {
-		return ""
-	}
-	out, _ := json.Marshal([2]string{clip(sys, 4096), clip(user, 4096)})
-	return string(out)
+	return sys, user
 }
 
 // geminiPartsText flattens Gemini's parts array (or a systemInstruction
