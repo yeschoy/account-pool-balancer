@@ -45,6 +45,16 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
 记录保留。清理前核对绝对路径，不触碰线上数据；仍需保留的临时产物登记
 `_tmp_artifacts.md`。清理不得省略备份与回退保护。
 
+## OpenCode Go 高并发路由与缓存修复 + 累计缓存率上线（2026-12-29 11:25 UTC，2c13193）
+
+- 入库：`cec6d40`（补录 12-22 Mistral 代理变更记录）+ `2c13193`（基于 `1a1ced6` 累计缓存率，整合此前线上分支 `38d57f1` 的 OpenCode Go 协议/Gemini/会话改动，叠加本次高并发 O(1) 选号快路径、`RememberCache` 过期堆/LRU 续期修复、`/usage` 轮询免清空 `/v1/models` 缓存、配置源哈希索引、独立连接池与轮询并发预算），推送 `origin/master`。
+- 预检：线上 `release-38d57f1-20261229T100436Z`（`38d57f1`），healthy、0 重启、1000:1000、8GiB、init、双别名正常，磁盘余 316G，`config.json` revision 7393（381 账号 / 24 下游 Key）。
+- 构建：`git archive 2c13193`（3,332,361 字节，SHA256 前16位 `793b6ea6eddb8030`，上传校验一致）→ `/home/ubuntu/project/account-pool-balancer-releases/20261229T112416Z-2c13193/`；**11:24:43.729–11:24:51.482 UTC**（7.8 秒）构建 `account-pool-balancer:release-2c13193-20261229T112416Z`（`sha256:30425182…`，revision `2c13193`，1000:1000）。旧镜像保留为 `account-pool-balancer:rollback-20261229T112416Z`。Compose 有效配置仅 `image` 一行差异。
+- 切换：**11:25:25.506** 停旧，**11:25:25.873** 停稳，**11:25:28.304** 一致备份完成（`data.tgz` 90,009,045 字节，SHA256 前16位 `962a22e9e8c87520`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`），存 `/home/ubuntu/backups/account-pool-balancer/20261229T112416Z-opencode-go-perf-2c13193/`（0700）。**11:25:28.329** 启动，**11:25:29.276** 宿主机首次健康（停机约 3.8 秒，含 442ms 首次累计缓存率日志回填 37,845 条），**11:25:59.572** Docker healthy。
+- 验收（11:25:59.573）：0 重启、非 OOM、1000:1000、8GiB、init、Healthcheck 存在；`ai-internal` 双别名保留，`new-api` 容器分别请求 `http://account-pool-balancer:8790/healthz` 与 `http://opendesign-balancer:8790/healthz` 均返回 `{"ok":true}`；公网 `https://ods.yeschoy.io/healthz` 200；`/assets/app.js?v=e9ea8969e3` 200，首页含 `messages / generate` 与 `累计缓存率`；`config.json` 仍为 revision 7393 / 381 账号 / 24 下游 Key；启动日志无 panic/fatal/error。
+- 回退：`deploy-image.override.yml` 改回 `account-pool-balancer:rollback-20261229T112416Z` 后执行 `docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后写入。
+- 产物清理：已删除本次构建目录 `/home/ubuntu/project/account-pool-balancer-releases/20261229T112416Z-2c13193` 与 `/tmp/apb-build-20261229T112416Z-2c13193.log` 及本地临时归档；保留正式备份、回退镜像与运行镜像。
+
 ## Mistral 号池代理全部失效：去代理重测并停用不可用账号（2026-12-22 06:25 UTC，配置变更，未部署）
 
 - 现场：用户反馈 Mistral 池 `status_code=502, upstream connection failed`。错误日志 12-19 14:32 起 539 条 `proxy connection failed`，全部来自 `zxg-11-studio-key` / `zxg-11-vibe-key`（同代理 `51.79.10.1:1080`）；24h 内 2198 个 Mistral 请求中 15 个返回客户端 502，均为这两把号先后各卡约 135 秒后失败（`attempts` 2 次都落在同一死代理）。Mistral 的 `proxy` 类错误不冷却、不扣健康（`proxy.go` 约 1671 行），坏号会被持续选中。
