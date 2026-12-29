@@ -27,7 +27,7 @@ func (p *Pool) mistralHitLocked(cfg *config.Config, req Request, now time.Time) 
 	if !ok || !config.IsMistralFamily(a.Provider) || a.Group != req.Group || !p.validMistralBinding(cfg, b, req.ClientKeyID) || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
 		return nil, nil, false
 	}
-	if admitted, by, retry := p.admitLocked(a, now); admitted {
+	if admitted, by, retry := p.admitLocked(cfg, a, now); admitted {
 		b.expiresAt = now.Add(ttl(cfg, b.explicit))
 		p.touchBindingLocked(b)
 		p.moveBindingLocked(b)
@@ -35,7 +35,7 @@ func (p *Pool) mistralHitLocked(cfg *config.Config, req Request, now time.Time) 
 		if !b.confirmed {
 			result = "provisional"
 		}
-		return p.bindingLeaseLocked(a, Decision{AccountID: a.ID, Reason: "binding", BindingResult: result, Candidates: 1}, b), nil, true
+		return p.bindingLeaseLocked(cfg, a, Decision{AccountID: a.ID, Reason: "binding", BindingResult: result, Candidates: 1}, b), nil, true
 	} else if req.PreserveBinding || cfg.Routing.OnBindingBusy == "reject" {
 		return nil, &CapacityError{BlockedBy: by, RetryAfter: retry}, true
 	}
@@ -63,7 +63,7 @@ func (p *Pool) openCodeGoHitLocked(cfg *config.Config, req Request, forceOverflo
 		if req.RequireBinding && b.source != "" && b.source != quota.ResponseBindingSource(cfg, a) {
 			return nil, &BindingError{Reason: "credential or proxy changed"}, true
 		}
-		if admitted, by, ra := p.admitLocked(a, now); admitted {
+		if admitted, by, ra := p.admitLocked(cfg, a, now); admitted {
 			b.expiresAt = now.Add(ttl(cfg, b.explicit))
 			p.touchBindingLocked(b)
 			p.moveBindingLocked(b)
@@ -74,7 +74,7 @@ func (p *Pool) openCodeGoHitLocked(cfg *config.Config, req Request, forceOverflo
 			if req.CacheAffinity != "" {
 				d.CacheResult = "session-preferred"
 			}
-			return p.bindingLeaseLocked(a, d, b), nil, true
+			return p.bindingLeaseLocked(cfg, a, d, b), nil, true
 		} else {
 			switch {
 			case req.PreserveBinding || req.RequireBinding || cfg.Routing.OnBindingBusy == "reject":
@@ -94,7 +94,7 @@ func (p *Pool) openCodeGoHitLocked(cfg *config.Config, req Request, forceOverflo
 		if !ok || a.Provider != config.ProviderOpenCodeGo || a.Group != req.Group || b.cacheSource != quota.OpenCodeSource(cfg, a) || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
 			return nil, nil, false
 		}
-		if admitted, _, _ := p.admitLocked(a, now); admitted {
+		if admitted, _, _ := p.admitLocked(cfg, a, now); admitted {
 			d := Decision{
 				AccountID:     a.ID,
 				Reason:        "cache-affinity",
@@ -103,14 +103,14 @@ func (p *Pool) openCodeGoHitLocked(cfg *config.Config, req Request, forceOverflo
 				Candidates:    1,
 				Order:         []string{a.ID},
 			}
-			return p.leaseLocked(a, d, true), nil, true
+			return p.leaseLocked(cfg, a, d, true), nil, true
 		}
 	}
 	return nil, nil, false
 }
 
-func (p *Pool) bindingLeaseLocked(a config.Account, d Decision, b *binding) *Lease {
-	l := p.leaseLocked(a, d, false)
+func (p *Pool) bindingLeaseLocked(cfg *config.Config, a config.Account, d Decision, b *binding) *Lease {
+	l := p.leaseLocked(cfg, a, d, false)
 	if !b.confirmed {
 		l.bindKey, l.bindGen, l.provisional = b.key, b.generation, true
 	}

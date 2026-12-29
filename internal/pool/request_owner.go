@@ -14,10 +14,10 @@ func (p *Pool) ownerLeaseLocked(cfg *config.Config, req Request, now time.Time) 
 	if !ok || a.Group != req.Group || !config.IsMistralFamily(a.Provider) || req.Excluded[a.ID] || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
 		return nil, &BindingError{Reason: "request owner unavailable"}
 	}
-	if ok, by, ra := p.admitLocked(a, now); !ok {
+	if ok, by, ra := p.admitLocked(cfg, a, now); !ok {
 		return nil, &CapacityError{BlockedBy: by, RetryAfter: ra}
 	}
 	// No mutation/replacement of ordinary session preferences. The outer
 	// request's owner is separate from the long-lived best-effort sticky cache.
-	return p.leaseLocked(a, Decision{AccountID: a.ID, Reason: "request-owner", BindingResult: "request-owner", Candidates: 1}, true), nil
+	return p.leaseLocked(cfg, a, Decision{AccountID: a.ID, Reason: "request-owner", BindingResult: "request-owner", Candidates: 1}, true), nil
 }

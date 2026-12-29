@@ -32,8 +32,36 @@ func (s *Server) goIdentity(cfg *config.Config, scope string, h http.Header, bod
 	if hint != "" {
 		cache = s.fingerprint(scope, "go-cache:"+lookup(body, "model"), hint)
 	}
-	ident := s.identity(cfg, scope, h, clean)
+	ident := s.goSessionIdentity(cfg, scope, h, clean)
 	return ident, cache, source
+}
+
+// goSessionIdentity lets explicit X-Opencode-Session take precedence over
+// generic session headers/body fields, while preserving previous_response_id
+// and administrator-configured custom sessionHeaders.
+func (s *Server) goSessionIdentity(cfg *config.Config, scope string, h http.Header, body map[string]any) Identity {
+	if v, ok := validValue(lookup(body, "previous_response_id")); ok {
+		return Identity{Source: "body", KeyType: "previous_response_id", Confidence: "explicit", Fingerprint: s.responseFingerprint(scope, v)}
+	}
+	for _, name := range cfg.Routing.SessionHeaders {
+		if v, ok := validValue(headerValue(h, name)); ok {
+			return Identity{Source: "header", KeyType: "custom_header", Confidence: "explicit", Fingerprint: s.fingerprint(scope, "session", v)}
+		}
+	}
+	if v, ok := validValue(headerValue(h, "X-Opencode-Session")); ok {
+		return Identity{Source: "header", KeyType: "opencode_session", Confidence: "explicit", Fingerprint: s.fingerprint(scope, "session", v)}
+	}
+	return s.identity(cfg, scope, h, body)
+}
+
+// passthroughGoSession preserves a caller-supplied x-opencode-session header
+// verbatim when it has enough length to avoid cross-tenant collisions on a
+// shared upstream account (rejecting degenerate values like "1" or "test").
+func passthroughGoSession(h http.Header) string {
+	if v, ok := validValue(headerValue(h, "X-Opencode-Session")); ok && len(v) >= 8 {
+		return v
+	}
+	return ""
 }
 
 func goClientFamily(h http.Header, body map[string]any) string {
@@ -94,7 +122,10 @@ func (s *Server) goUpstreamSession(cfg *config.Config, scope string, h http.Head
 				clean[k] = v
 			}
 		}
-		ident = s.identity(cfg, scope, h, clean)
+		ident = s.goSessionIdentity(cfg, scope, h, clean)
+	}
+	if raw := passthroughGoSession(h); raw != "" {
+		return raw
 	}
 	if ident.Fingerprint == "" {
 		return ""

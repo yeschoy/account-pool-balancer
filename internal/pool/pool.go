@@ -649,19 +649,20 @@ func (p *Pool) healthExcludedLocked(cfg *config.Config, id string, now time.Time
 	return known && rate < cfg.Routing.MinimumHealth
 }
 
-func (p *Pool) admitLocked(a config.Account, now time.Time) (ok bool, blockedBy string, retry time.Duration) {
+func (p *Pool) admitLocked(cfg *config.Config, a config.Account, now time.Time) (ok bool, blockedBy string, retry time.Duration) {
 	maxConc, maxRPM := p.limitsLocked(a)
 	if maxConc > 0 && p.active[a.ID] >= maxConc {
 		return false, "concurrency", time.Second // concurrency is checked first and spends no RPM
 	}
-	if maxRPM > 0 {
+	trackRPM := maxRPM > 0 || (cfg != nil && cfg.Routing.HotPoolMaxRPM > 0)
+	if trackRPM {
 		w := p.rpm[a.ID]
 		if w == nil {
 			w = &rpmWindow{}
 			p.rpm[a.ID] = w
 		}
 		w.prune(now)
-		if len(w.stamps)+w.reservations >= maxRPM {
+		if maxRPM > 0 && len(w.stamps)+w.reservations >= maxRPM {
 			retry = time.Second
 			if len(w.stamps) > 0 {
 				retry = max(w.stamps[0].Add(time.Minute).Sub(now), 100*time.Millisecond)
@@ -674,7 +675,7 @@ func (p *Pool) admitLocked(a config.Account, now time.Time) (ok bool, blockedBy 
 	return true, "", 0
 }
 
-func (p *Pool) leaseLocked(a config.Account, d Decision, counted bool) *Lease {
+func (p *Pool) leaseLocked(cfg *config.Config, a config.Account, d Decision, counted bool) *Lease {
 	c := p.counters.Accounts[a.ID]
 	if c == nil {
 		c = &Counter{}
@@ -689,7 +690,8 @@ func (p *Pool) leaseLocked(a config.Account, d Decision, counted bool) *Lease {
 		p.cntDirty = true
 	}
 	_, rpm := p.limitsLocked(a)
-	return &Lease{p: p, Account: a, Decision: d, permit: rpm > 0, counter: c}
+	trackRPM := rpm > 0 || (cfg != nil && cfg.Routing.HotPoolMaxRPM > 0)
+	return &Lease{p: p, Account: a, Decision: d, permit: trackRPM, counter: c}
 }
 
 func (p *Pool) getBindingLocked(key string, now time.Time) *binding {
@@ -924,7 +926,7 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 				if req.RequireBinding && b.source != "" && b.source != quota.ResponseBindingSource(cfg, a) {
 					return nil, &BindingError{Reason: "credential or proxy changed"}
 				}
-				if ok, by, ra := p.admitLocked(a, now); ok {
+				if ok, by, ra := p.admitLocked(cfg, a, now); ok {
 					b.expiresAt = now.Add(ttl(cfg, b.explicit))
 					if b.source != "" {
 						p.dirty = true
@@ -934,7 +936,7 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 					if !b.confirmed {
 						result = "provisional"
 					}
-					return p.bindingLeaseLocked(a, Decision{AccountID: a.ID, Reason: "binding", BindingResult: result, Candidates: 1, Order: []string{a.ID}}, b), nil
+					return p.bindingLeaseLocked(cfg, a, Decision{AccountID: a.ID, Reason: "binding", BindingResult: result, Candidates: 1, Order: []string{a.ID}}, b), nil
 				} else if req.PreserveBinding || req.RequireBinding || cfg.Routing.OnBindingBusy == "reject" {
 					return nil, &CapacityError{BlockedBy: by, RetryAfter: ra}
 				}
@@ -1099,7 +1101,7 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 				if req.RequireBinding && b.source != "" && b.source != quota.ResponseBindingSource(cfg, a) {
 					return nil, &BindingError{Reason: "credential or proxy changed"}
 				}
-				ok, by, ra := p.admitLocked(a, now)
+				ok, by, ra := p.admitLocked(cfg, a, now)
 				if ok {
 					b.expiresAt = now.Add(ttl(cfg, b.explicit)) // sliding
 					p.touchBindingLocked(b)
@@ -1112,7 +1114,7 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 					if !b.confirmed {
 						d.BindingResult = "provisional"
 					}
-					return p.bindingLeaseLocked(a, d, b), nil
+					return p.bindingLeaseLocked(cfg, a, d, b), nil
 				}
 				switch {
 				case req.PreserveBinding || req.RequireBinding || cfg.Routing.OnBindingBusy == "reject":
@@ -1147,9 +1149,7 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 		seats[i] = p.seatWithSnapLocked(cfg, *c.a, req.Model, now, c.snap, c.source)
 	}
 	p.cursor++
-	order := routes.Order(cfg.Routing.Strategy, req.Group, seats, routes.Params{
-		LowShare: cfg.Routing.LowShare, SpentShare: cfg.Routing.SpentShare, Cursor: p.cursor,
-	})
+	order := p.orderCandidatesLocked(cfg, cfg.Routing.Strategy, req.Group, cands, seats, p.cursor, now)
 	if sticky && !overflow && (req.MaxBoundSessions > 0 || len(req.Deprioritized) > 0) {
 		p.demoteLocked(cands, order, req)
 	}
@@ -1181,7 +1181,7 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 	}
 	for _, i := range order {
 		a := *cands[i].a
-		ok, by, ra := p.admitLocked(a, now)
+		ok, by, ra := p.admitLocked(cfg, a, now)
 		if !ok {
 			if a.ID == preferred {
 				d.CacheResult = "busy-fallback"
@@ -1200,7 +1200,7 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 		if overflow {
 			d.Reason = "overflow"
 		}
-		l := p.leaseLocked(a, d, true)
+		l := p.leaseLocked(cfg, a, d, true)
 		if sticky && !overflow {
 			l.bindGen, l.provisional = p.putProvisionalLocked(cfg, req, a.ID, now)
 			l.bindKey = req.Affinity
@@ -1341,9 +1341,7 @@ func (p *Pool) Preview(cfg *config.Config, group, model string) (cands []string,
 	if strategy == "weighted" {
 		strategy = "ordered"
 	}
-	for _, i := range routes.Order(strategy, "preview/"+group, seats, routes.Params{
-		LowShare: cfg.Routing.LowShare, SpentShare: cfg.Routing.SpentShare, Cursor: p.cursor + 1,
-	}) {
+	for _, i := range p.orderCandidatesLocked(cfg, strategy, "preview/"+group, accs, seats, p.cursor+1, now) {
 		cands = append(cands, accs[i].a.ID)
 	}
 	return cands, excluded

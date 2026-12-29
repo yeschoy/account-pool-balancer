@@ -851,8 +851,11 @@ type Routing struct {
 	RequestSec     int     `json:"requestTimeoutSec"`
 	MaxBodyMB      int     `json:"maxBodyMB"`
 	ModelsCacheSec int     `json:"modelsCacheSec"`
-	DirectMaxConns int     `json:"directMaxConns"`
-	ProxyMaxConns  int     `json:"proxyMaxConns"`
+	DirectMaxConns        int `json:"directMaxConns"`
+	ProxyMaxConns         int `json:"proxyMaxConns"`
+	HotPoolSize           int `json:"hotPoolSize"`
+	HotPoolMaxConcurrency int `json:"hotPoolMaxConcurrency"`
+	HotPoolMaxRPM         int `json:"hotPoolMaxRpm"`
 }
 
 type Quota struct {
@@ -2085,6 +2088,9 @@ func (c *Config) Normalize() error {
 		{&r.ModelsCacheSec, 10, 86400, "routing.modelsCacheSec"},
 		{&r.DirectMaxConns, 1, 100000, "routing.directMaxConns"},
 		{&r.ProxyMaxConns, 1, 10000, "routing.proxyMaxConns"},
+		{&r.HotPoolSize, 0, 10000, "routing.hotPoolSize"},
+		{&r.HotPoolMaxConcurrency, 0, 10000, "routing.hotPoolMaxConcurrency"},
+		{&r.HotPoolMaxRPM, 0, 100000, "routing.hotPoolMaxRpm"},
 	}
 	for _, ch := range checks {
 		if err := clampInt(ch.v, ch.lo, ch.hi, ch.name); err != nil {
