@@ -12,6 +12,8 @@
 package routes
 
 import (
+	"cmp"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -234,22 +236,22 @@ func orderGroup(strategy, pool string, seats []Seat, p Params) []int {
 	case "least-requests-1h":
 		// Include unsent leases so simultaneous new conversations cannot all
 		// pile onto the same low-count account before the first header write.
-		load := func(s Seat) uint64 { return uint64(max(s.RecentRequests1H, 0)) + uint64(max(s.PendingRequests, 0)) }
-		sort.SliceStable(idx, func(i, j int) bool {
-			a, b := seats[idx[i]], seats[idx[j]]
-			if x, y := load(a), load(b); x != y {
-				return x < y
+		load := func(s *Seat) uint64 { return uint64(max(s.RecentRequests1H, 0)) + uint64(max(s.PendingRequests, 0)) }
+		slices.SortStableFunc(idx, func(i, j int) int {
+			a, b := &seats[i], &seats[j]
+			if c := cmp.Compare(load(a), load(b)); c != 0 {
+				return c
 			}
-			if a.Active != b.Active {
-				return a.Active < b.Active
+			if c := cmp.Compare(a.Active, b.Active); c != 0 {
+				return c
 			}
-			if a.LastSelected != b.LastSelected {
-				return a.LastSelected < b.LastSelected
+			if c := cmp.Compare(a.LastSelected, b.LastSelected); c != 0 {
+				return c
 			}
-			if x, y := rotate(idx[i]), rotate(idx[j]); x != y {
-				return x < y
+			if c := cmp.Compare(rotate(i), rotate(j)); c != 0 {
+				return c
 			}
-			return a.ID < b.ID
+			return cmp.Compare(a.ID, b.ID)
 		})
 	case "least-used":
 		sortBy(func(a, b Seat) (bool, bool) {

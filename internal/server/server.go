@@ -78,18 +78,21 @@ type Server struct {
 	transports  sync.Map   // string -> *http.Transport; hits do not serialize requests
 	proxyHealth struct {
 		sync.Mutex
-		states map[string]proxyHealthView
+		states         map[string]proxyHealthView
+		unhealthyUntil atomic.Int64 // max CooldownUntil unix nano among unhealthy proxies
 	}
 
 	goEgress struct {
 		sync.Mutex
-		entries map[string]*goEgressEntry
+		entries    map[string]*goEgressEntry
+		hasEntries atomic.Bool
 	}
 
 	models struct {
 		sync.Mutex
-		entries  map[modelsKey]modelsEntry
-		inflight map[modelsKey]*modelsCall
+		entries     map[modelsKey]modelsEntry
+		inflight    map[modelsKey]*modelsCall
+		openCodeSig map[string]openCodeModelsSig
 	}
 
 	altapiModels struct {
@@ -246,6 +249,7 @@ func New(dataDir string, opt Options) (*Server, error) {
 	s.quota.FactoryToken = s.factoryAccountToken
 	s.quota.DeployHTTPFor = s.deployHTTPClient
 	s.quota.X50HTTPFor = s.x50HTTPClient
+	s.quota.OpenCodeHTTPFor = s.openCodeHTTPClient
 	s.quota.GoEgressCheck = func(ctx context.Context, cfg *config.Config, a config.Account) error {
 		return s.ensureGoEgress(ctx, cfg, a, false)
 	}
@@ -374,6 +378,7 @@ func (s *Server) onConfigChange(old, next *config.Config) {
 	s.pool.ConfigureBindings(next)
 	s.pruneMistralTransports(old, next)
 	s.pruneNativeChatTransports(old, next)
+	s.pruneOpenCodeTransports(old, next)
 	s.rebindPerch(next)
 	if old.Upstream.OllamaBase != next.Upstream.OllamaBase || !reflect.DeepEqual(old.OpenCode, next.OpenCode) || old.TokenHarbor.BaseURL != next.TokenHarbor.BaseURL || old.Factory.BaseURL != next.Factory.BaseURL || old.Factory.EffectiveInferenceBase() != next.Factory.EffectiveInferenceBase() || !reflect.DeepEqual(old.Factory.Models, next.Factory.Models) || old.Deploy.BaseURL != next.Deploy.BaseURL || old.X50.BaseURL != next.X50.BaseURL || old.Mistral.BaseURL != next.Mistral.BaseURL || old.MistralVIP.BaseURL != next.MistralVIP.BaseURL || old.ModelStudio.Region != next.ModelStudio.Region || !reflect.DeepEqual(old.ModelStudio.PlanOverrides, next.ModelStudio.PlanOverrides) || !reflect.DeepEqual(old.Accounts, next.Accounts) {
 		s.resetModels()

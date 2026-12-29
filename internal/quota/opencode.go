@@ -3,6 +3,7 @@ package quota
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	"account-pool-balancer/internal/config"
@@ -10,12 +11,7 @@ import (
 )
 
 func OpenCodeSource(cfg *config.Config, a config.Account) string {
-	bases := cfg.OpenCode.ProtocolBases(a.Provider)
-	extra := ""
-	if a.Provider == config.ProviderOpenCodeGo && a.EgressIP != "" {
-		extra = "\x00" + a.EgressIP + "\x00" + cfg.OpenCode.GoEgressCheckURL
-	}
-	return config.HashKey(extra + bases["chat"] + "\x00" + bases["responses"] + "\x00" + bases["messages"] + "\x00" + a.Provider + "\x00" + a.RuntimeKey + "\x00" + a.ProxyURL + "\x00" + cfg.RuntimeBase(a) + "\x00" + cfg.OpenCode.CapabilitiesURL + "\x00" + cfg.OpenCode.ZenDocsURL + "\x00" + cfg.OpenCode.GoDocsURL)
+	return cfg.OpenCodeSource(a)
 }
 
 func (p *Poller) fetchOpenCode(ctx context.Context, cfg *config.Config, a config.Account) error {
@@ -46,7 +42,12 @@ func (p *Poller) fetchOpenCodeForce(ctx context.Context, cfg *config.Config, a c
 			return err
 		}
 	}
-	client := opencode.NoRedirect(p.HTTPFor(a.ProxyURL))
+	var client *http.Client
+	if p.OpenCodeHTTPFor != nil {
+		client = p.OpenCodeHTTPFor(cfg, a.Provider, a.ProxyURL)
+	} else {
+		client = opencode.NoRedirect(p.HTTPFor(a.ProxyURL))
+	}
 	ttl := time.Duration(cfg.OpenCode.RefreshSec) * time.Second
 	var partErr error
 	if force || s.CatalogAt.IsZero() || now.Sub(s.CatalogAt) >= ttl {

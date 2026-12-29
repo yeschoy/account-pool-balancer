@@ -91,3 +91,32 @@ func TestOpenCodeLateCredentialReadCannotRestoreOldPermissions(t *testing.T) {
 		t.Fatal("reader mutation changed immutable snapshot")
 	}
 }
+
+func TestOpenCodeNoteModelDoesNotReschedule(t *testing.T) {
+	c := config.Default()
+	c.OpenCode.Enabled = true
+	c.Accounts = []config.Account{
+		{ID: "go1", Provider: config.ProviderOpenCodeGo, RuntimeKey: "go-secret-key-123", Enabled: true},
+		{ID: "od1", Provider: config.ProviderOpenDesign, RuntimeKey: "sk-amr-od-key", Enabled: true},
+	}
+	if err := c.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPoller(func() *config.Config { return c }, nil)
+	future := time.Now().Add(time.Hour)
+	p.Load(map[string]*Snapshot{
+		"go1": {Catalog: map[string]bool{"m": true}},
+		"od1": {Catalog: map[string]bool{"m": true}},
+	})
+	p.mu.Lock()
+	p.snaps["go1"].NextAt = future
+	p.snaps["od1"].NextAt = future
+	p.mu.Unlock()
+	p.NoteModel("brand-new-model")
+	if !p.View("go1").NextAt.Equal(future) {
+		t.Fatalf("NoteModel rescheduled OpenCode Go account: %v", p.View("go1").NextAt)
+	}
+	if p.View("od1").NextAt.Equal(future) {
+		t.Fatal("NoteModel did not reschedule OpenDesign account")
+	}
+}

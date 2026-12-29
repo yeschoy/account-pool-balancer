@@ -62,7 +62,9 @@ func (p *Pool) addBindingLocked(b *binding, back bool) {
 		b.budgetElement = budget.PushFront(b)
 	}
 	heap.Push(&p.expiry, b)
-	if !b.cache {
+	if b.cache {
+		p.cacheBindings++
+	} else {
 		p.bindingCounts[b.accountID]++
 	}
 }

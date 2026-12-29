@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const capabilitiesFixture = `{"opencode":{"npm":"@ai-sdk/openai-compatible","models":{"chat":{"limit":{"context":123,"output":45},"tool_call":true},"same":{"provider":{"npm":"@ai-sdk/openai"}}}},"opencode-go":{"npm":"@ai-sdk/anthropic","models":{"same":{"limit":{"context":999}},"unsupported":{"provider":{"npm":"@ai-sdk/google"}}}},"foreign":{"npm":["unrelated-schema"],"models":{"foreign":{"reasoning":{"different":true}}}}}`
+const capabilitiesFixture = `{"opencode":{"npm":"@ai-sdk/openai-compatible","models":{"chat":{"limit":{"context":123,"output":45},"tool_call":true},"same":{"provider":{"npm":"@ai-sdk/openai"}}}},"opencode-go":{"npm":"@ai-sdk/anthropic","models":{"same":{"limit":{"context":999}},"gemini-4-argon":{"provider":{"npm":"@ai-sdk/google"}},"unsupported":{"provider":{"npm":"@ai-sdk/mistral"}}}},"foreign":{"npm":["unrelated-schema"],"models":{"foreign":{"reasoning":{"different":true}}}}}`
 
 func TestDiscoveryTierScopedAndCoalesced(t *testing.T) {
 	var calls atomic.Int32
@@ -34,7 +34,7 @@ func TestDiscoveryTierScopedAndCoalesced(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			if all["zen"]["same"].Protocol != Responses || all["go"]["same"].Protocol != Messages || all["zen"]["chat"].Context != 123 || all["go"]["unsupported"].Protocol != "" {
+			if all["zen"]["same"].Protocol != Responses || all["go"]["same"].Protocol != Messages || all["go"]["gemini-4-argon"].Protocol != Gemini || all["zen"]["chat"].Context != 123 || all["go"]["unsupported"].Protocol != "" {
 				t.Error("tier capability contamination")
 			}
 		})

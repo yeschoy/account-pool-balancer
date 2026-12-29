@@ -199,3 +199,67 @@ func TestGoSharedEgressPolicyIncludesUnpinnedPeersOnSameRoute(t *testing.T) {
 		t.Fatal("generic model permission and account policy confused")
 	}
 }
+
+func TestGoRoutingTransportCapsAndHighConcurrency(t *testing.T) {
+	e := newGoGatewayEnv(t)
+	_, err := e.s.cfg.Update(-1, func(c *config.Config) error {
+		r := c.ForProvider(config.ProviderOpenCodeGo).Routing
+		r.DirectMaxConns = 123
+		r.ProxyMaxConns = 45
+		r.ConcurrencyWaitMs = 5000
+		c.OpenCode.GoRouting = &r
+		for i := range c.Accounts {
+			if c.Accounts[i].Provider == config.ProviderOpenCodeGo {
+				c.Accounts[i].MaxConc = 16
+				c.Accounts[i].MaxRPM = 0
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := e.s.cfg.Get()
+	cli := e.s.openCodeHTTPClient(cfg, config.ProviderOpenCodeGo, "")
+	tr, ok := cli.Transport.(*http.Transport)
+	if !ok || tr.MaxConnsPerHost != 123 {
+		t.Fatalf("GoRouting.DirectMaxConns not applied: %T max=%d", cli.Transport, tr.MaxConnsPerHost)
+	}
+	if cli.CheckRedirect == nil || cli.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
+		t.Fatal("Go HTTP client allows redirects")
+	}
+
+	// Changing GoRouting.DirectMaxConns must prune the previous Go-specific transport.
+	_, err = e.s.cfg.Update(-1, func(c *config.Config) error {
+		c.OpenCode.GoRouting.DirectMaxConns = 128
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli2 := e.s.openCodeHTTPClient(e.s.cfg.Get(), config.ProviderOpenCodeGo, "")
+	tr2 := cli2.Transport.(*http.Transport)
+	if tr2.MaxConnsPerHost != 128 || tr2 == tr {
+		t.Fatalf("Go transport did not update after GoRouting change: max=%d same=%t", tr2.MaxConnsPerHost, tr2 == tr)
+	}
+
+	// Exercise 64 concurrent Go requests across sticky sessions and cache keys under -race.
+	var wg sync.WaitGroup
+	var failed atomic.Int32
+	for i := range 64 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"model":"chat","prompt_cache_key":"prefix-%d","messages":[{"role":"user","content":"hi %d"}]}`, i%4, i)
+			headers := map[string]string{"X-Session-Id": fmt.Sprintf("sess-%d", i%8)}
+			if st, respBody, _ := e.post(t, config.ProviderOpenCodeGo, "/v1/chat/completions", body, headers); st != 200 {
+				t.Errorf("request %d failed: status=%d body=%s", i, st, respBody)
+				failed.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if failed.Load() != 0 {
+		t.Fatalf("%d of 64 concurrent Go requests failed", failed.Load())
+	}
+}

@@ -8,8 +8,7 @@ import (
 	"strings"
 )
 
-// Gemini is used by the Factory bridge only, not by OpenCode discovery or its
-// endpoint allowlist. The bridge does not accept Gemini as a downstream format.
+// Gemini identifies Google's generateContent wire format (Factory and OpenCode).
 const Gemini Protocol = "generate"
 
 // ConvertGeminiRequest reuses the strict Chat/Responses/Messages decoder. The

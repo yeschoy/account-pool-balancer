@@ -4,18 +4,26 @@ package config
 // serialized nor shared with Clone's mutable update copy. Provider views share
 // them because their account/credential slices and upstream sources are equal.
 type configIndex struct {
-	accountCount int
-	accounts     map[string]int
-	groups       map[string]int
-	byGroup      map[string][]int
-	clients      map[string]int
-	clientHashes map[string]int
-	imports      map[string]int
-	sources      map[string]accountSource
+	accountCount    int
+	accounts        map[string]int
+	groups          map[string]int
+	byGroup         map[string][]int
+	clients         map[string]int
+	clientHashes    map[string]int
+	imports         map[string]int
+	sources         map[string]accountSource
+	openCodeSources map[string]openCodeSource
 }
 
 type accountSource struct {
 	provider, key, proxy, base, hash string
+}
+
+type openCodeSource struct {
+	provider, key, proxy, base, egressIP, egressURL string
+	chat, responses, messages, generate             string
+	capabilitiesURL, zenDocsURL, goDocsURL          string
+	hash                                            string
 }
 
 func (c *Config) buildIndex() {
@@ -37,6 +45,12 @@ func (c *Config) buildIndex() {
 		x.byGroup[a.Group] = append(x.byGroup[a.Group], i)
 		base := c.RuntimeBase(a)
 		x.sources[a.ID] = accountSource{a.Provider, a.RuntimeKey, a.ProxyURL, base, HashKey(a.Provider + "\x00" + a.RuntimeKey + "\x00" + a.ProxyURL + "\x00" + base)}
+		if IsOpenCode(a.Provider) {
+			if x.openCodeSources == nil {
+				x.openCodeSources = map[string]openCodeSource{}
+			}
+			x.openCodeSources[a.ID] = computeOpenCodeSource(c, a)
+		}
 	}
 	for i, k := range c.ClientKeys {
 		x.clients[k.ID] = i
@@ -100,4 +114,53 @@ func (c *Config) NativeBindingSource(a Account) string {
 		}
 	}
 	return HashKey(a.Provider + "\x00" + a.RuntimeKey + "\x00" + a.ProxyURL + "\x00" + base)
+}
+
+func computeOpenCodeSource(c *Config, a Account) openCodeSource {
+	bases := c.OpenCode.ProtocolBases(a.Provider)
+	v := openCodeSource{
+		provider:        a.Provider,
+		key:             a.RuntimeKey,
+		proxy:           a.ProxyURL,
+		base:            c.RuntimeBase(a),
+		egressIP:        a.EgressIP,
+		egressURL:       c.OpenCode.GoEgressCheckURL,
+		chat:            bases["chat"],
+		responses:       bases["responses"],
+		messages:        bases["messages"],
+		generate:        bases["generate"],
+		capabilitiesURL: c.OpenCode.CapabilitiesURL,
+		zenDocsURL:      c.OpenCode.ZenDocsURL,
+		goDocsURL:       c.OpenCode.GoDocsURL,
+	}
+	extra := ""
+	if v.provider == ProviderOpenCodeGo && v.egressIP != "" {
+		extra = "\x00" + v.egressIP + "\x00" + v.egressURL
+	}
+	if v.generate != "" {
+		extra += "\x00gen=" + v.generate
+	}
+	v.hash = HashKey(extra + v.chat + "\x00" + v.responses + "\x00" + v.messages + "\x00" + v.provider + "\x00" + v.key + "\x00" + v.proxy + "\x00" + v.base + "\x00" + v.capabilitiesURL + "\x00" + v.zenDocsURL + "\x00" + v.goDocsURL)
+	return v
+}
+
+// OpenCodeSource is the credential/endpoint/capability source hash for an
+// OpenCode account. Unpublished or test-mutated configs recompute the hash
+// instead of trusting a stale index entry.
+func (c *Config) OpenCodeSource(a Account) string {
+	if c.index != nil {
+		if v, ok := c.index.openCodeSources[a.ID]; ok {
+			var chat, responses, messages, generate string
+			if bases := c.OpenCode.ProtocolBases(a.Provider); len(bases) > 0 {
+				chat, responses, messages, generate = bases["chat"], bases["responses"], bases["messages"], bases["generate"]
+			}
+			if v.provider == a.Provider && v.key == a.RuntimeKey && v.proxy == a.ProxyURL &&
+				v.base == c.RuntimeBase(a) && v.egressIP == a.EgressIP && v.egressURL == c.OpenCode.GoEgressCheckURL &&
+				v.chat == chat && v.responses == responses && v.messages == messages && v.generate == generate &&
+				v.capabilitiesURL == c.OpenCode.CapabilitiesURL && v.zenDocsURL == c.OpenCode.ZenDocsURL && v.goDocsURL == c.OpenCode.GoDocsURL {
+				return v.hash
+			}
+		}
+	}
+	return computeOpenCodeSource(c, a).hash
 }

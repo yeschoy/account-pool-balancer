@@ -622,6 +622,7 @@ type Poller struct {
 	FactoryToken     func(context.Context, *config.Config, config.Account) (config.Account, error)
 	DeployHTTPFor    func(*config.Config, string) *http.Client
 	X50HTTPFor       func(*config.Config, string) *http.Client
+	OpenCodeHTTPFor  func(*config.Config, string, string) *http.Client
 	OnUpdate         func(accountID string)
 	GoEgressCheck    func(context.Context, *config.Config, config.Account) error
 	TokenHarborFetch func(context.Context, *config.Config, config.Account) (*TokenHarborState, error)
@@ -692,8 +693,8 @@ func (p *Poller) NoteModel(model string) {
 	}
 	if !seen {
 		for id, s := range p.snaps {
-			if a, ok := cfg.Account(id); ok && a.Provider == config.ProviderOllama {
-				continue // Ollama has no model-specific billing preflight.
+			if a, ok := cfg.Account(id); ok && (a.Provider == config.ProviderOllama || config.IsOpenCode(a.Provider)) {
+				continue // Ollama and OpenCode have no OpenDesign model preflight.
 			}
 			if s.ModelClass(model) == "unknown" {
 				p.rescheduleLocked(id, s)
@@ -906,6 +907,19 @@ func (p *Poller) dispatch(ctx context.Context) {
 	}
 	inFlight -= factoryInFlight
 	factoryLimit := cfg.Factory.EffectiveQuota().Concurrency
+	openCodeGoInFlight := 0
+	for _, a := range cfg.Accounts {
+		if a.Provider == config.ProviderOpenCodeGo && p.running[a.ID] != nil {
+			openCodeGoInFlight++
+		}
+	}
+	inFlight -= openCodeGoInFlight
+	// OpenCode Go polls /usage every 1m per account; give it its own worker budget
+	// so large Go pools keep up and slow legacy polls never starve it.
+	openCodeGoLimit := cfg.Quota.Concurrency
+	if openCodeGoLimit > 1 && openCodeGoLimit < 8 {
+		openCodeGoLimit = 8
+	}
 	var urgent, due []config.Account
 	for _, a := range cfg.Accounts {
 		if !cfg.PoolEnabled(a.Provider) {
@@ -946,6 +960,11 @@ func (p *Poller) dispatch(ctx context.Context) {
 				continue
 			}
 			deployInFlight++
+		} else if a.Provider == config.ProviderOpenCodeGo {
+			if openCodeGoInFlight >= openCodeGoLimit {
+				continue
+			}
+			openCodeGoInFlight++
 		} else {
 			if inFlight >= max(cfg.Quota.Concurrency, mistralLimit, vipLimit) {
 				continue

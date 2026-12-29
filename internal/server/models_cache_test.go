@@ -343,6 +343,44 @@ func TestOpenCodeModelsCacheFallbackInvalidationAndExpiry(t *testing.T) {
 	}
 }
 
+func TestOpenCodeModelsCacheSurvivesUsageOnlyPollAndInvalidatesOnCatalogChange(t *testing.T) {
+	e := newOCEnv(t, false)
+	cfg := e.s.cfg.Get().ForProvider(config.ProviderOpenCodeGo)
+	first := e.s.publishedModels(t.Context(), cfg, config.ProviderOpenCodeGo)
+	if len(first) == 0 {
+		t.Fatal("empty OpenCode Go models listing")
+	}
+
+	// Simulate a 1-minute /usage poll that updates usage percentages and UsageAt
+	// without altering catalog, protocol metadata, or source.
+	q := e.s.quota.Get("go1")
+	q.OpenCode.UsageAt = time.Now()
+	if q.OpenCode.Usage != nil {
+		if w, ok := q.OpenCode.Usage["rolling"]; ok {
+			w.UsedPercent = 42
+			w.RemainingPercent = 58
+			q.OpenCode.Usage["rolling"] = w
+		}
+	}
+	e.s.quota.Load(map[string]*quota.Snapshot{"go1": q})
+	e.s.quota.OnUpdate("go1")
+	afterUsage := e.s.publishedModels(t.Context(), cfg, config.ProviderOpenCodeGo)
+	if &afterUsage[0] != &first[0] {
+		t.Fatal("usage-only Go poll invalidated published /v1/models cache")
+	}
+
+	// Adding a model to Catalog/Models must still invalidate immediately.
+	q2 := e.s.quota.Get("go1")
+	q2.Catalog["new-go-model"] = true
+	q2.OpenCode.Models["new-go-model"] = q2.OpenCode.Models["chat"]
+	e.s.quota.Load(map[string]*quota.Snapshot{"go1": q2})
+	e.s.quota.OnUpdate("go1")
+	afterCatalog := e.s.publishedModels(t.Context(), cfg, config.ProviderOpenCodeGo)
+	if &afterCatalog[0] == &first[0] || !strings.Contains(string(afterCatalog), "new-go-model") {
+		t.Fatalf("catalog change did not invalidate published /v1/models cache: %s", afterCatalog)
+	}
+}
+
 func BenchmarkModelsPublishedCacheHit(b *testing.B) {
 	for _, accounts := range []int{1, 1000, 10000} {
 		b.Run(fmt.Sprintf("accounts-%d", accounts), func(b *testing.B) {

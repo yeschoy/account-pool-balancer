@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"account-pool-balancer/internal/config"
-	"account-pool-balancer/internal/opencode"
 )
 
 var errGoEgress = errors.New("Go fixed egress verification failed; no alternate egress was attempted")
@@ -39,6 +38,9 @@ func (s *Server) goEgressView(cfg *config.Config, a config.Account) goEgressView
 	v := goEgressView{Status: "configured-only", ExpectedIP: a.EgressIP}
 	if a.EgressIP != "" {
 		v.Status = "unverified"
+	}
+	if !s.goEgress.hasEntries.Load() {
+		return v
 	}
 	s.goEgress.Lock()
 	defer s.goEgress.Unlock()
@@ -119,8 +121,9 @@ func (s *Server) ensureGoEgress(ctx context.Context, cfg *config.Config, a confi
 		}
 		e := &goEgressEntry{view: goEgressView{Status: "checking", ExpectedIP: a.EgressIP}, done: make(chan struct{})}
 		s.goEgress.entries[key] = e
+		s.goEgress.hasEntries.Store(true)
 		s.goEgress.Unlock()
-		ip, err := s.probeGoIP(ctx, cfg.OpenCode.GoEgressCheckURL, a.ProxyURL)
+		ip, err := s.probeGoIP(ctx, cfg, cfg.OpenCode.GoEgressCheckURL, a.ProxyURL)
 		view := goEgressView{Status: "observed", ExpectedIP: a.EgressIP, ObservedIP: ip, CheckedAt: time.Now().UTC()}
 		if err != nil {
 			view.Status, view.Reason = "failed", "fixed egress IP check unavailable"
@@ -149,7 +152,7 @@ func (s *Server) ensureGoEgress(ctx context.Context, cfg *config.Config, a confi
 	}
 }
 
-func (s *Server) probeGoIP(ctx context.Context, endpoint, proxy string) (string, error) {
+func (s *Server) probeGoIP(ctx context.Context, cfg *config.Config, endpoint, proxy string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -158,7 +161,7 @@ func (s *Server) probeGoIP(ctx context.Context, endpoint, proxy string) (string,
 	}
 	req.Header.Set("User-Agent", "account-pool-balancer/go-egress-check")
 	req.Header.Set("Accept", "application/json, text/plain")
-	resp, err := opencode.NoRedirect(s.httpClient(proxy)).Do(req)
+	resp, err := s.openCodeHTTPClient(cfg, config.ProviderOpenCodeGo, proxy).Do(req)
 	if err != nil {
 		return "", errGoEgress
 	}

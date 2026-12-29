@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -33,6 +34,18 @@ func Path(p Protocol) string {
 		return "/messages"
 	}
 	return ""
+}
+
+func SupportedProtocol(p Protocol) bool {
+	return Path(p) != "" || p == Gemini
+}
+
+func GeminiPath(model string, stream bool) string {
+	action := ":generateContent"
+	if stream {
+		action = ":streamGenerateContent"
+	}
+	return "/models/" + url.PathEscape(model) + action
 }
 func FromPath(path string) Protocol {
 	switch path {
@@ -148,6 +161,8 @@ func FetchCapabilities(ctx context.Context, hc *http.Client, endpoint, zenDoc, g
 				proto = Chat
 			case "@ai-sdk/anthropic":
 				proto = Messages
+			case "@ai-sdk/google":
+				proto = Gemini
 			}
 			out[tier][id] = Model{Protocol: proto, Context: m.Limit.Context, Input: m.Limit.Input, Output: m.Limit.Output, Reasoning: m.Reasoning, Tools: m.ToolCall, InputModalities: m.Modalities.Input, OutputModalities: m.Modalities.Output}
 		}

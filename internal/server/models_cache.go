@@ -28,12 +28,76 @@ type modelsCall struct {
 	revision int64
 }
 
+type openCodeModelsSig struct {
+	present   bool
+	source    string
+	catalogAt time.Time
+	modelsAt  time.Time
+	catalogN  int
+	modelsN   int
+	xorHash   uint64
+	sumHash   uint64
+}
+
+func fnv64aStep(h uint64, s string) uint64 {
+	const prime = 1099511628211
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime
+	}
+	h ^= 0xff
+	h *= prime
+	return h
+}
+
+func fnv64aUint64(h, v uint64) uint64 {
+	const prime = 1099511628211
+	for range 8 {
+		h ^= v & 0xff
+		h *= prime
+		v >>= 8
+	}
+	return h
+}
+
+func openCodeSnapshotModelsSig(q *quota.Snapshot) openCodeModelsSig {
+	if q == nil || q.OpenCode == nil {
+		return openCodeModelsSig{}
+	}
+	sig := openCodeModelsSig{
+		present:   true,
+		source:    q.OpenCode.Source,
+		catalogAt: q.CatalogAt,
+		modelsAt:  q.OpenCode.ModelsAt,
+		catalogN:  len(q.Catalog),
+		modelsN:   len(q.OpenCode.Models),
+	}
+	// Order-independent, allocation-free digest over enabled catalog IDs and
+	// model metadata so 1-minute Go /usage-only polls do not thrash /v1/models.
+	for id, en := range q.Catalog {
+		if !en {
+			continue
+		}
+		h := fnv64aStep(14695981039346656037, id)
+		if m, ok := q.OpenCode.Models[id]; ok {
+			h = fnv64aStep(h, string(m.Protocol))
+			h = fnv64aUint64(h, uint64(m.Context))
+			h = fnv64aUint64(h, uint64(m.Input))
+			h = fnv64aUint64(h, uint64(m.Output))
+		}
+		sig.xorHash ^= h
+		sig.sumHash += h
+	}
+	return sig
+}
+
 // resetModels also detaches in-flight reads. Their existing callers can finish,
 // but new callers cannot join an obsolete read, nor can it overwrite new data.
 func (s *Server) resetModels() {
 	s.models.Lock()
 	s.models.entries = nil
 	s.models.inflight = nil
+	s.models.openCodeSig = nil
 	s.models.Unlock()
 }
 
@@ -43,8 +107,26 @@ func (s *Server) invalidateAccountModels(id string) {
 	if !ok || a.Provider == config.ProviderALTAPI {
 		return // ALTAPI listings are refreshed only by their service-owned worker.
 	}
+	isOpenCode := config.IsOpenCode(a.Provider)
+	var sig openCodeModelsSig
+	if isOpenCode && s.quota != nil {
+		sig = openCodeSnapshotModelsSig(s.quota.View(id))
+	}
 	s.models.Lock()
 	defer s.models.Unlock()
+	if isOpenCode && s.quota != nil {
+		if prev, seen := s.models.openCodeSig[id]; seen && prev == sig {
+			return // /usage-only refresh left catalog and model metadata unchanged
+		}
+		if s.models.openCodeSig == nil {
+			s.models.openCodeSig = map[string]openCodeModelsSig{}
+		}
+		if !sig.present {
+			delete(s.models.openCodeSig, id)
+		} else {
+			s.models.openCodeSig[id] = sig
+		}
+	}
 	invalidate := func(key modelsKey) bool {
 		dependent := key.group == a.Group || (config.IsOpenCode(key.provider) && cfg.OpenCode.FallbackGroup(key.provider) == a.Group)
 		// These providers build even the raw union from quota snapshots, not

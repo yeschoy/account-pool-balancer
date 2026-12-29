@@ -15,4 +15,8 @@ func TestOpenCodeLongRetryAfterIsNotShortened(t *testing.T) {
 	if !IsOpenCodePolicyRefusal(403, "FreeTierError") || IsOpenCodePolicyRefusal(401, "FreeTierError") || IsOpenCodePolicyRefusal(403, "model permission denied") {
 		t.Fatal("policy classifier over/under-matched")
 	}
+	freeLimit := MatchError(DefaultOpenCodeErrorRules(), 429, `{"error":{"type":"FreeLimitGoActiveError"}}`, http.Header{})
+	if freeLimit == nil || freeLimit.ID != "opencode-free-limit" || !freeLimit.RefreshQuota || Cooldown(freeLimit, http.Header{}, "", time.Now()) != 5*time.Minute {
+		t.Fatalf("free-limit rule mismatch: %+v", freeLimit)
+	}
 }

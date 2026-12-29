@@ -9,7 +9,6 @@ import (
 
 	"account-pool-balancer/internal/config"
 	"account-pool-balancer/internal/egressid"
-	"account-pool-balancer/internal/opencode"
 )
 
 type proxyHealthView struct {
@@ -54,6 +53,12 @@ func (s *Server) observeOpenCodeProxy(proxy string, failed bool) {
 		v.LastFailureAt = now
 		v.CooldownUntil = now.Add(30 * time.Second)
 		v.Reason = "fixed proxy connection failed"
+		until := v.CooldownUntil.UnixNano()
+		for cur := s.proxyHealth.unhealthyUntil.Load(); until > cur; cur = s.proxyHealth.unhealthyUntil.Load() {
+			if s.proxyHealth.unhealthyUntil.CompareAndSwap(cur, until) {
+				break
+			}
+		}
 	} else {
 		v.Status = "healthy"
 		v.LastOKAt = now
@@ -70,6 +75,51 @@ func (s *Server) observeOpenCodeProxy(proxy string, failed bool) {
 		}
 	}
 }
+// addUnhealthyOpenCodeProxies marks accounts whose fixed proxy is currently in
+// an unhealthy cooldown. In the common steady state with no recent proxy
+// failures it returns after a single atomic load without locking or hashing.
+func (s *Server) addUnhealthyOpenCodeProxies(cfg *config.Config, group, fallbackGroup string, excluded map[string]bool) {
+	now := time.Now()
+	if now.UnixNano() >= s.proxyHealth.unhealthyUntil.Load() {
+		return
+	}
+	s.proxyHealth.Lock()
+	defer s.proxyHealth.Unlock()
+	if len(s.proxyHealth.states) == 0 {
+		return
+	}
+	checkGroup := func(g string) {
+		if g == "" {
+			return
+		}
+		if idxs, ok := cfg.GroupAccountIndices(g); ok {
+			for _, i := range idxs {
+				a := &cfg.Accounts[i]
+				if a.ProxyURL == "" {
+					continue
+				}
+				if v, ok := s.proxyHealth.states[config.HashKey(a.ProxyURL)]; ok && v.Status == "unhealthy" && now.Before(v.CooldownUntil) {
+					excluded[a.ID] = true
+				}
+			}
+			return
+		}
+		for i := range cfg.Accounts {
+			a := &cfg.Accounts[i]
+			if a.Group != g || a.ProxyURL == "" {
+				continue
+			}
+			if v, ok := s.proxyHealth.states[config.HashKey(a.ProxyURL)]; ok && v.Status == "unhealthy" && now.Before(v.CooldownUntil) {
+				excluded[a.ID] = true
+			}
+		}
+	}
+	checkGroup(group)
+	if fallbackGroup != "" && fallbackGroup != group {
+		checkGroup(fallbackGroup)
+	}
+}
+
 func maxTime(a, b time.Time) time.Time {
 	if a.After(b) {
 		return a
@@ -101,7 +151,7 @@ func (s *Server) apiOpenCodeProxyTest(w http.ResponseWriter, r *http.Request) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, cfg.RuntimeBase(a)+"/models", nil)
 	egressid.Apply(req.Header, egressid.For(a.ID))
 	req.Header.Set("Authorization", "Bearer "+a.RuntimeKey)
-	resp, err := opencode.NoRedirect(s.httpClient(a.ProxyURL)).Do(req)
+	resp, err := s.openCodeHTTPClient(cfg, a.Provider, a.ProxyURL).Do(req)
 	if err != nil {
 		if ctx.Err() == nil && isProxyError(err, a.ProxyURL) {
 			s.observeOpenCodeProxy(a.ProxyURL, true)

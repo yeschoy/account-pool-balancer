@@ -20,12 +20,17 @@ func (p *Pool) RememberCache(cfg *config.Config, key, accountID, model string) {
 		if a, ok := cfg.Account(old.accountID); ok && old.cacheSource == quota.OpenCodeSource(cfg, a) && p.unavailableLocked(cfg, a, model, now) == "" {
 			if old.accountID == accountID {
 				old.expiresAt = now.Add(ttl(cfg, false))
+				p.moveBindingLocked(old)
 			}
 			return // a busy fallback must not bounce the preferred cache owner
 		}
 	}
 	p.deleteBindingLocked(key)
+	p.expireBindingsLocked(now, 16)
 	if p.sharedLRU.Len() >= maxBindings {
+		if p.cacheBindings == 0 {
+			return // optional cache hints never evict response/session state
+		}
 		victim := ""
 		for el := p.sharedLRU.Back(); el != nil; el = el.Prev() {
 			if b := el.Value.(*binding); b.cache {

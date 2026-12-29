@@ -161,6 +161,7 @@ type Pool struct {
 	vipCapacity     int
 	bindingConfig   *config.Config // latest publication; also tracks account group moves
 	bindingCounts   map[string]int
+	cacheBindings   int
 	expiry          bindingExpiry
 	healthCache     map[string]healthTotal
 	waiters         map[string]*groupWaiters
@@ -171,6 +172,8 @@ type Pool struct {
 	changed         chan struct{}
 	classes         map[string]classEntry
 	cursor          int64
+	scratchCands    []candidate
+	scratchSeats    []routes.Seat
 	quota           func(id string) *quota.Snapshot // read-only: may be the poller's own snapshot
 	now             func() time.Time
 	dirty           bool // states changed since the last export
@@ -430,18 +433,19 @@ func (p *Pool) unavailableWithSnapLocked(cfg *config.Config, a config.Account, m
 	if a.RuntimeKey == "" {
 		return "no-key", nil, ""
 	}
+	var ocSnap *quota.Snapshot
 	if config.IsOpenCode(a.Provider) {
 		if !cfg.OpenCode.Enabled {
 			return "provider-disabled", nil, ""
 		}
-		s := p.quota(a.ID)
-		if s == nil || s.OpenCode == nil || s.OpenCode.Source != quota.OpenCodeSource(cfg, a) || s.CatalogAt.IsZero() || now.Sub(s.CatalogAt) >= 24*time.Hour {
+		ocSnap = p.quota(a.ID)
+		if ocSnap == nil || ocSnap.OpenCode == nil || ocSnap.OpenCode.Source != quota.OpenCodeSource(cfg, a) || ocSnap.CatalogAt.IsZero() || now.Sub(ocSnap.CatalogAt) >= 24*time.Hour {
 			return "catalog-pending", nil, ""
 		}
-		if model != "" && !s.Catalog[model] {
+		if model != "" && !ocSnap.Catalog[model] {
 			return "not-entitled", nil, ""
 		}
-		if s.OpenCode.Exhausted(now, time.Duration(cfg.Quota.StaleSec)*time.Second) {
+		if ocSnap.OpenCode.Exhausted(now, time.Duration(cfg.Quota.StaleSec)*time.Second) {
 			return "quota-exhausted", nil, ""
 		}
 	}
@@ -484,6 +488,9 @@ func (p *Pool) unavailableWithSnapLocked(cfg *config.Config, a config.Account, m
 				}
 			}
 		}
+	}
+	if config.IsOpenCode(a.Provider) {
+		return "", ocSnap, ""
 	}
 	stale := time.Duration(cfg.Quota.StaleSec) * time.Second
 	snap := p.quota(a.ID)
@@ -706,7 +713,9 @@ func (p *Pool) deleteBindingLocked(key string) {
 		b := el.Value.(*binding)
 		p.budgetLocked(b).Remove(b.budgetElement)
 		removeBindingExpiry(&p.expiry, b)
-		if !b.cache {
+		if b.cache {
+			p.cacheBindings--
+		} else {
 			p.bindingCounts[b.accountID]--
 			if p.bindingCounts[b.accountID] == 0 {
 				delete(p.bindingCounts, b.accountID)
@@ -790,11 +799,15 @@ func (p *Pool) seatLocked(cfg *config.Config, a config.Account, model string, no
 }
 
 func (p *Pool) seatWithSnapLocked(cfg *config.Config, a config.Account, model string, now time.Time, snap *quota.Snapshot, source string) routes.Seat {
-	s := routes.Seat{ID: a.ID, Priority: a.Priority, Weight: a.Weight, Active: p.active[a.ID], Tokens: p.tokens[a.ID].value(now)}
+	s := routes.Seat{ID: a.ID, Priority: a.Priority, Weight: a.Weight, Active: p.active[a.ID]}
 	if c := p.counters.Accounts[a.ID]; c != nil {
 		s.Count, s.LastSelected = c.Count, c.LastSelected
 		s.RecentRequests1H, s.PendingRequests = c.recentCount(now), c.pending
 	}
+	if cfg.Routing.Strategy == "least-requests-1h" {
+		return s
+	}
+	s.Tokens = p.tokens[a.ID].value(now)
 	stale := time.Duration(cfg.Quota.StaleSec) * time.Second
 	if a.Provider == config.ProviderFactory {
 		return s
@@ -899,6 +912,9 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 			return nil, &BindingError{Reason: "missing or expired; resend full history without previous_response_id"}
 		}
 	}
+	if l, err, handled := p.openCodeGoHitLocked(cfg, req, forceOverflow, now); handled {
+		return l, err
+	}
 	// TokenHarbor sticky hits need validate only their owner, not hash/read
 	// every other account's entitlement on every turn. Busy overflow modes
 	// still use the original full selection path below.
@@ -925,7 +941,15 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 			}
 		}
 	}
-	var cands []candidate
+	cands := p.scratchCands[:0]
+	defer func() {
+		clear(cands[:cap(cands)])
+		if cap(cands) <= 16384 {
+			p.scratchCands = cands[:0]
+		} else {
+			p.scratchCands = nil
+		}
+	}()
 	var details map[string]int
 	addDetail := func(reason string) {
 		if details == nil {
@@ -952,7 +976,9 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 	}
 	groupIndices, hasIndex := cfg.GroupAccountIndices(req.Group)
 	if hasIndex {
-		cands = make([]candidate, 0, len(groupIndices))
+		if cap(cands) < len(groupIndices) {
+			cands = make([]candidate, 0, len(groupIndices))
+		}
 		for _, i := range groupIndices {
 			visitAccount(&cfg.Accounts[i])
 		}
@@ -1103,7 +1129,20 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 		}
 	}
 
-	seats := make([]routes.Seat, len(cands))
+	seats := p.scratchSeats
+	if cap(seats) < len(cands) {
+		seats = make([]routes.Seat, len(cands))
+	} else {
+		seats = seats[:len(cands)]
+	}
+	defer func() {
+		clear(seats)
+		if cap(seats) <= 16384 {
+			p.scratchSeats = seats[:0]
+		} else {
+			p.scratchSeats = nil
+		}
+	}()
 	for i, c := range cands {
 		seats[i] = p.seatWithSnapLocked(cfg, *c.a, req.Model, now, c.snap, c.source)
 	}

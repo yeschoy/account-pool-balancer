@@ -256,6 +256,7 @@ type attemptResult struct {
 	sent              atomic.Bool
 	upstreamSession   string
 	egressIP          string
+	openCodeChatUsage bool
 	goRecord          *requestLog
 	privateIdentities []string // request-local only; never serialized
 	wrapped           bool
@@ -382,6 +383,9 @@ func perchPath(p string) bool {
 func poolPathOK(provider, path string) bool {
 	switch provider {
 	case config.ProviderOpenCodeZen, config.ProviderOpenCodeGo:
+		if _, _, ok := factory.ParseGeminiPath(path); ok {
+			return true
+		}
 		return opencode.FromPath(path) != "" || path == "/v1/models"
 	case config.ProviderMistral, config.ProviderMistralVIP:
 		// /v1/messages is converted to Chat Completions (mistral_messages.go).
@@ -503,19 +507,27 @@ func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
 		writeLocalError(w, "gemini", http.StatusUnauthorized, "authentication_error", "invalid_api_key", "invalid API key", 0)
 		return
 	}
-	if keyPool(cfg, ck) != config.ProviderFactory {
+	pool := keyPool(cfg, ck)
+	if pool != config.ProviderFactory && !config.IsOpenCode(pool) {
 		writeLocalError(w, "gemini", http.StatusNotFound, "invalid_request_error", "unsupported_endpoint", "this pool does not serve "+r.URL.Path, 0)
 		return
 	}
-	if !cfg.PoolEnabled(config.ProviderFactory) {
+	if !cfg.PoolEnabled(pool) {
 		writeLocalError(w, "gemini", 503, "api_error", "pool_disabled", "this account pool is disabled", 0)
 		return
 	}
-	models := factoryGenerateModels(cfg.ForProvider(config.ProviderFactory), ck.Group)
+	var models []factory.GeminiModel
+	if config.IsOpenCode(pool) {
+		models = s.openCodeGenerateModels(cfg.ForProvider(pool), ck.Group)
+	} else {
+		models = factoryGenerateModels(cfg.ForProvider(config.ProviderFactory), ck.Group)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	// Same caveat as GET /v1/models: a configured reference, not proof that
 	// any account may call these models.
-	w.Header().Set("X-Catalog-Source", "configured-reference-not-entitlement")
+	if pool == config.ProviderFactory {
+		w.Header().Set("X-Catalog-Source", "configured-reference-not-entitlement")
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"models": models})
 }
 
@@ -828,7 +840,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		finish(499, "client_cancelled")
 		return
 	}
-	obj, err := parseRoutingBodyWithHistory(body, rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider), !config.IsMistralFamily(rec.Provider))
+	obj, err := parseRoutingBodyWithHistory(body, rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider), !config.IsMistralFamily(rec.Provider) && rec.Provider != config.ProviderOpenCodeGo)
 	if err != nil {
 		if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
 			redactionObject, _ := parseRequestBody(body) // identity removal only; never used for admission
@@ -955,6 +967,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if rec.Provider == config.ProviderOpenCodeGo {
 		ident, cacheAffinity, rec.CacheHintSource = s.goIdentity(cfg, identityScope, r.Header, obj)
 		ident.UpstreamSession = s.goUpstreamSession(cfg, identityScope, r.Header, obj, ident)
+		if ident.UpstreamSession == "" {
+			if cacheAffinity != "" {
+				ident.UpstreamSession = "apb-" + cacheAffinity
+			} else {
+				ident.UpstreamSession = "apb-" + s.fingerprint(identityScope, "go-req", rid)
+			}
+		}
 		rec.ClientFamily = goClientFamily(r.Header, obj)
 		rec.CacheControl = bytes.Contains(body, []byte(`"cache_control"`))
 	} else if rec.Provider == config.ProviderTokenHarbor || rec.Provider == config.ProviderFactory {
@@ -988,7 +1007,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	routeGroup := ck.Group
 	fallbackGroup := cfg.OpenCode.FallbackGroup(rec.Provider)
 	usedFallback := false
-	if config.IsOpenCode(rec.Provider) && ident.Fingerprint != "" {
+	if config.IsOpenCode(rec.Provider) && fallbackGroup != "" && ident.Fingerprint != "" {
 		if id, ok := s.pool.BoundAccount(ident.Fingerprint); ok {
 			if a, ok := rootCfg.Account(id); ok && (a.Group == ck.Group || a.Group == fallbackGroup) {
 				routeGroup = a.Group
@@ -1067,11 +1086,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	excluded := map[string]bool{}
 	if config.IsOpenCode(rec.Provider) {
-		for _, a := range cfg.Accounts {
-			if (a.Group == ck.Group || a.Group == fallbackGroup) && s.openCodeProxyView(a.ProxyURL).Status == "unhealthy" {
-				excluded[a.ID] = true
-			}
-		}
+		s.addUnhealthyOpenCodeProxies(cfg, ck.Group, fallbackGroup, excluded)
 	}
 	// triedAccounts and firstAccount track whether one conversation's history
 	// was handed to a second account (see CrossAccount on requestLog).
@@ -1909,7 +1924,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	}
 	if config.IsOpenCode(acct.Provider) {
 		var err error
-		ocFrom, ocTo, body, err = s.prepareOpenCode(cfg, acct, r.URL.Path, rec.Model, body)
+		ocFrom, ocTo, body, res.openCodeChatUsage, err = s.prepareOpenCode(cfg, acct, r.URL.Path, rec.Model, body)
 		if err != nil {
 			res.kind, res.status, res.terminal, res.category = outFailed, http.StatusBadRequest, "compatibility", "request"
 			res.contentType = "application/json"
@@ -1957,7 +1972,12 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	countTokens := rec.factoryPlan != nil && rec.factoryPlan.countTokens
 	targetPath := strings.TrimPrefix(r.URL.Path, "/v1")
 	if ocTo != "" {
-		targetPath = opencode.Path(ocTo)
+		if config.IsOpenCode(acct.Provider) && ocTo == opencode.Gemini {
+			upModel := s.quota.View(acct.ID).UpstreamModel(rec.Model)
+			targetPath = opencode.GeminiPath(upModel, rec.Stream)
+		} else {
+			targetPath = opencode.Path(ocTo)
+		}
 	}
 	// The protocol base is about the protocol the caller used. OpenCode's
 	// protocol override re-points the request at a different endpoint of the
@@ -1988,10 +2008,17 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 		u.RawQuery = q.Encode()
 		target = u.String()
 	}
+	if config.IsOpenCode(acct.Provider) && ocTo == opencode.Gemini && ocFrom != opencode.Gemini && rec.Stream {
+		u, _ := url.Parse(target)
+		q := u.Query()
+		q.Set("alt", "sse")
+		u.RawQuery = q.Encode()
+		target = u.String()
+	}
 	// the caller names a model by the pool's public name (a base model when
 	// several accounts serve it under their own ids); this account may only
 	// know it by one of its own, so translate before sending
-	if acct.Provider != config.ProviderTokenHarbor && !config.IsMistralFamily(acct.Provider) && !config.NativeGateway(acct.Provider) {
+	if acct.Provider != config.ProviderTokenHarbor && !config.IsMistralFamily(acct.Provider) && !config.NativeGateway(acct.Provider) && !config.IsOpenCode(acct.Provider) {
 		body = s.upstreamBody(cfg, acct.ID, rec.Model, body)
 	}
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(actx, trace), http.MethodPost, target, bytes.NewReader(body))
@@ -2033,6 +2060,10 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 			if req.Header.Get("Anthropic-Version") == "" {
 				req.Header.Set("Anthropic-Version", "2023-06-01")
 			}
+		} else if ocTo == opencode.Gemini {
+			req.Header.Del("Authorization")
+			req.Header.Del("X-Api-Key")
+			req.Header.Set("X-Goog-Api-Key", acct.RuntimeKey)
 		}
 	case config.ProviderFactory:
 		m, _ := cfg.Factory.Model(rec.Model)
@@ -2120,12 +2151,14 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 		client = s.x50HTTPClient(cfg, acct.ProxyURL)
 	} else if acct.Provider == config.ProviderDeploy {
 		client = s.deployHTTPClient(cfg, acct.ProxyURL)
+	} else if config.IsOpenCode(acct.Provider) {
+		client = s.openCodeHTTPClient(cfg, acct.Provider, acct.ProxyURL)
 	} else {
 		client = s.httpClient(acct.ProxyURL)
 	}
 	if acct.Provider == config.ProviderOllama {
 		client = egressid.OllamaClient(client)
-	} else if config.StrictResponses(acct.Provider) || config.IsMistralFamily(acct.Provider) {
+	} else if !config.IsOpenCode(acct.Provider) && (config.StrictResponses(acct.Provider) || config.IsMistralFamily(acct.Provider)) {
 		client = opencode.NoRedirect(client)
 	}
 	res.upstreamStarted = time.Now()
@@ -2651,7 +2684,8 @@ type evMsg struct {
 func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config.Config, lease *pool.Lease, resp *http.Response, res *attemptResult,
 	cancel context.CancelFunc, timer *time.Timer, timedOut *atomic.Bool, attemptNo int, start time.Time, isResponses bool, group string, body []byte, privateIdentities []string, audit *cacheAuditAttempt) *attemptResult {
 	mistralResponses := (config.IsMistralFamily(lease.Account.Provider) || lease.Account.Provider == config.ProviderFactory) && r.URL.Path == "/v1/responses"
-	geminiStream := lease.Account.Provider == config.ProviderFactory && res.goRecord != nil && res.goRecord.factoryPlan != nil && res.goRecord.factoryPlan.generate
+	_, ocGeminiStream, ocGeminiPath := factory.ParseGeminiPath(r.URL.Path)
+	geminiStream := (lease.Account.Provider == config.ProviderFactory && res.goRecord != nil && res.goRecord.factoryPlan != nil && res.goRecord.factoryPlan.generate) || (config.IsOpenCode(lease.Account.Provider) && ocGeminiPath && ocGeminiStream)
 	rd := bufio.NewReaderSize(resp.Body, 64<<10)
 	events := make(chan evMsg, 16)
 	done := make(chan struct{})

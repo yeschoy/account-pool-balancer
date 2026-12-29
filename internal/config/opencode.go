@@ -46,7 +46,7 @@ type OpenCode struct {
 
 func DefaultOpenCode() OpenCode {
 	return OpenCode{
-		ZenBase: "https://opencode.ai/zen/v1", GoBase: "https://opencode.ai/zen/go/v1",
+		ZenBase: "https://opencode.ai/zen/v1", GoBase: "https://opencode.ai/inference/go/v1",
 		CapabilitiesURL: "https://models.opencode.ai/api.json", RefreshSec: 600,
 		GoEgressCheckSec: 60, GoPolicyCooldownSec: 300,
 		ZenProtocols: map[string]string{}, GoProtocols: map[string]string{},
@@ -96,11 +96,15 @@ func (o *OpenCode) normalize() error {
 			*bases = map[string]string{}
 		}
 		for protocol, base := range *bases {
-			if protocol != "chat" && protocol != "responses" && protocol != "messages" {
+			if protocol != "chat" && protocol != "responses" && protocol != "messages" && protocol != "generate" {
 				return errors.New("opencode: unknown protocol base")
 			}
 			base = strings.TrimRight(base, "/")
-			if err := validateOpenCodeURL(base, "protocolBases"); err != nil {
+			field := "protocolBases"
+			if protocol == "generate" {
+				field = "generateProtocolBase"
+			}
+			if err := validateOpenCodeURL(base, field); err != nil {
 				return err
 			}
 			(*bases)[protocol] = base
@@ -120,8 +124,8 @@ func (o *OpenCode) normalize() error {
 			return errors.New("opencode: too many protocol overrides")
 		}
 		for m, v := range *p {
-			if strings.TrimSpace(m) == "" || len(m) > 256 || (v != "chat" && v != "responses" && v != "messages") {
-				return errors.New("opencode: protocol override requires a model and chat, responses or messages")
+			if strings.TrimSpace(m) == "" || len(m) > 256 || (v != "chat" && v != "responses" && v != "messages" && v != "generate") {
+				return errors.New("opencode: protocol override requires a model and chat, responses, messages or generate")
 			}
 		}
 	}
@@ -157,6 +161,9 @@ func validateOpenCodeURL(raw, field string) error {
 	}
 	if (field == "zenBase" || field == "goBase" || field == "protocolBases") && !strings.HasSuffix(u.Path, "/v1") {
 		return fmt.Errorf("opencode.%s: API base must include /v1", field)
+	}
+	if field == "generateProtocolBase" && !strings.HasSuffix(u.Path, "/v1") && !strings.HasSuffix(u.Path, "/v1beta") {
+		return fmt.Errorf("opencode.protocolBases: generate API base must include /v1 or /v1beta")
 	}
 	return nil
 }

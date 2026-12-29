@@ -18,7 +18,7 @@ func TestOpenCodeMigrationAndIsolation(t *testing.T) {
 	if err := c.Normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if c.OpenCode.Enabled || c.OpenCode.Compatibility || c.OpenCode.GoBase != "https://opencode.ai/zen/go/v1" || c.Accounts[0].Provider != ProviderOpenDesign {
+	if c.OpenCode.Enabled || c.OpenCode.Compatibility || c.OpenCode.GoBase != "https://opencode.ai/inference/go/v1" || c.Accounts[0].Provider != ProviderOpenDesign {
 		t.Fatalf("migration changed old semantics: %+v", c.OpenCode)
 	}
 	for _, p := range []string{ProviderOpenCodeZen, ProviderOpenCodeGo} {
@@ -57,10 +57,23 @@ func TestOpenCodeValidatedSettingsAndIndependentRouting(t *testing.T) {
 	if s.Get() != before {
 		t.Fatal("invalid update changed config")
 	}
-	for _, base := range []string{"https://example.com", "https://user:secret@example.com/v1", "https://example.com/v1?key=secret"} {
+	for _, base := range []string{"https://example.com", "https://example.com/v1beta", "https://user:secret@example.com/v1", "https://example.com/v1?key=secret"} {
 		if _, err := s.Update(-1, func(c *Config) error { c.OpenCode.GoProtocolBases = map[string]string{"messages": base}; return nil }); err == nil {
 			t.Fatal("invalid protocol base accepted")
 		}
+	}
+	if _, err := s.Update(-1, func(c *Config) error {
+		c.OpenCode.GoProtocolBases = map[string]string{"generate": "https://opencode.ai/inference/go/google/v1beta"}
+		c.OpenCode.GoProtocols = map[string]string{"gemini-4-argon": "generate"}
+		return nil
+	}); err != nil {
+		t.Fatalf("valid generate v1beta base rejected: %v", err)
+	}
+	if _, err := s.Update(-1, func(c *Config) error {
+		c.OpenCode.GoProtocolBases = map[string]string{"generate": "https://opencode.ai/inference/go/google/v2"}
+		return nil
+	}); err == nil {
+		t.Fatal("invalid generate protocol base accepted")
 	}
 	_, err = s.Update(-1, func(c *Config) error { r := c.Routing; r.Strategy = "ordered"; c.OpenCode.GoRouting = &r; return nil })
 	if err != nil {
@@ -78,5 +91,64 @@ func TestOpenCodeValidatedSettingsAndIndependentRouting(t *testing.T) {
 	}
 	if s.Get().ForProvider(ProviderOpenCodeGo).Routing.Strategy != "ordered" {
 		t.Fatal("routing not persisted")
+	}
+}
+
+func TestOpenCodeSourceIndexMatchesAndDetectsMutations(t *testing.T) {
+	c := Default()
+	c.OpenCode.Enabled = true
+	c.OpenCode.GoEgressCheckURL = "https://example.com/egress"
+	c.OpenCode.GoProtocolBases = map[string]string{
+		"chat":     "https://opencode.ai/inference/go/v1",
+		"generate": "https://opencode.ai/inference/go/google/v1beta",
+	}
+	c.Accounts = []Account{{
+		ID:         "go1",
+		Provider:   ProviderOpenCodeGo,
+		RuntimeKey: "go-key-1",
+		ProxyURL:   "http://127.0.0.1:8080",
+		EgressIP:   "203.0.113.10",
+		Enabled:    true,
+	}}
+	if err := c.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	base := c.OpenCodeSource(c.Accounts[0])
+	if base == "" {
+		t.Fatal("empty OpenCodeSource")
+	}
+	// Clone has no index until Normalize; output must match indexed version identically.
+	unindexed := c.Clone()
+	if got := unindexed.OpenCodeSource(unindexed.Accounts[0]); got != base {
+		t.Fatalf("indexed=%s unindexed=%s", base, got)
+	}
+
+	// Mutating any source-affecting field in place (as tests do) must invalidate the cached digest.
+	mutations := []struct {
+		name string
+		fn   func(*Config)
+	}{
+		{"RuntimeKey", func(x *Config) { x.Accounts[0].RuntimeKey = "go-key-2" }},
+		{"ProxyURL", func(x *Config) { x.Accounts[0].ProxyURL = "http://127.0.0.1:8081" }},
+		{"EgressIP", func(x *Config) { x.Accounts[0].EgressIP = "203.0.113.11" }},
+		{"GoBase", func(x *Config) { x.OpenCode.GoBase = "https://example.com/v1" }},
+		{"GoProtocolBases", func(x *Config) { x.OpenCode.GoProtocolBases["generate"] = "https://example.com/v1beta" }},
+		{"CapabilitiesURL", func(x *Config) { x.OpenCode.CapabilitiesURL = "https://example.com/cap" }},
+		{"GoDocsURL", func(x *Config) { x.OpenCode.GoDocsURL = "https://example.com/docs" }},
+		{"GoEgressCheckURL", func(x *Config) { x.OpenCode.GoEgressCheckURL = "https://example.com/ip" }},
+	}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			mut := c.Clone()
+			if err := mut.Normalize(); err != nil {
+				t.Fatal(err)
+			}
+			tc.fn(mut)
+			got := mut.OpenCodeSource(mut.Accounts[0])
+			want := computeOpenCodeSource(mut, mut.Accounts[0]).hash
+			if got != want || got == base {
+				t.Fatalf("mutation %s not detected: got=%s want=%s base=%s", tc.name, got, want, base)
+			}
+		})
 	}
 }

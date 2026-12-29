@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"account-pool-balancer/internal/config"
+	"account-pool-balancer/internal/quota"
 )
 
 type healthTotal struct {
@@ -37,6 +38,73 @@ func (p *Pool) mistralHitLocked(cfg *config.Config, req Request, now time.Time) 
 		return p.bindingLeaseLocked(a, Decision{AccountID: a.ID, Reason: "binding", BindingResult: result, Candidates: 1}, b), nil, true
 	} else if req.PreserveBinding || cfg.Routing.OnBindingBusy == "reject" {
 		return nil, &CapacityError{BlockedBy: by, RetryAfter: retry}, true
+	}
+	return nil, nil, false
+}
+
+// openCodeGoHitLocked handles O(1) sticky-session hits (including busy wait /
+// reject on the bound owner) and stateless cache-affinity hits for OpenCode Go
+// without scanning every account in the group under Pool.mu. Invalidation,
+// policy-paused reporting, overflow and busy-fallback stay on the full path.
+func (p *Pool) openCodeGoHitLocked(cfg *config.Config, req Request, forceOverflow bool, now time.Time) (*Lease, error, bool) {
+	if cfg.GroupPool(req.Group) != config.ProviderOpenCodeGo {
+		return nil, nil, false
+	}
+	sticky := (cfg.Routing.Sticky || req.RequireBinding) && req.Affinity != ""
+	if sticky {
+		b := p.getBindingLocked(req.Affinity, now)
+		if b == nil || b.cache || req.Excluded[b.accountID] {
+			return nil, nil, false
+		}
+		a, ok := cfg.Account(b.accountID)
+		if !ok || a.Provider != config.ProviderOpenCodeGo || a.Group != req.Group || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
+			return nil, nil, false
+		}
+		if req.RequireBinding && b.source != "" && b.source != quota.ResponseBindingSource(cfg, a) {
+			return nil, &BindingError{Reason: "credential or proxy changed"}, true
+		}
+		if admitted, by, ra := p.admitLocked(a, now); admitted {
+			b.expiresAt = now.Add(ttl(cfg, b.explicit))
+			p.touchBindingLocked(b)
+			p.moveBindingLocked(b)
+			d := Decision{AccountID: a.ID, Reason: "binding", BindingResult: "hit", Candidates: 1}
+			if !b.confirmed {
+				d.BindingResult = "provisional"
+			}
+			if req.CacheAffinity != "" {
+				d.CacheResult = "session-preferred"
+			}
+			return p.bindingLeaseLocked(a, d, b), nil, true
+		} else {
+			switch {
+			case req.PreserveBinding || req.RequireBinding || cfg.Routing.OnBindingBusy == "reject":
+				return nil, &CapacityError{BlockedBy: by, RetryAfter: ra, accountID: a.ID}, true
+			case cfg.Routing.OnBindingBusy == "wait-overflow" && !forceOverflow:
+				return nil, &CapacityError{BlockedBy: "binding", RetryAfter: ra, accountID: a.ID}, true
+			}
+			return nil, nil, false
+		}
+	}
+	if req.CacheAffinity != "" {
+		b := p.getBindingLocked(req.CacheAffinity, now)
+		if b == nil || !b.cache || req.Excluded[b.accountID] {
+			return nil, nil, false
+		}
+		a, ok := cfg.Account(b.accountID)
+		if !ok || a.Provider != config.ProviderOpenCodeGo || a.Group != req.Group || b.cacheSource != quota.OpenCodeSource(cfg, a) || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
+			return nil, nil, false
+		}
+		if admitted, _, _ := p.admitLocked(a, now); admitted {
+			d := Decision{
+				AccountID:     a.ID,
+				Reason:        "cache-affinity",
+				BindingResult: "not-applicable",
+				CacheResult:   "hit",
+				Candidates:    1,
+				Order:         []string{a.ID},
+			}
+			return p.leaseLocked(a, d, true), nil, true
+		}
 	}
 	return nil, nil, false
 }
