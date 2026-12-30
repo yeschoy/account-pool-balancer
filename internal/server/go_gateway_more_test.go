@@ -140,9 +140,71 @@ func TestGoPostCommitPolicyErrorLogsAndNeverReplays(t *testing.T) {
 	if rows[0]["category"] != "policy" || rows[0]["upstreamStatus"] != float64(200) {
 		t.Fatal("stream policy error not correlated with original HTTP status")
 	}
+	if switched, _ := rows[0]["switched"].(bool); switched {
+		t.Fatalf("committed stream policy error logged switched=true: %v", rows[0])
+	}
 	v := e.s.pool.Views(e.s.cfg.Get())["go1"]
 	if v.State == nil || v.State.RuleID != "opencode-go-policy-refusal" || v.Samples != 0 {
 		t.Fatal("stream policy did not pause safely")
+	}
+}
+
+func TestGoPostCommitEnvelopeErrorAppliesCooldownAndLogsNotSwitched(t *testing.T) {
+	e := newGoGatewayEnv(t)
+	e.handler = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		fmt.Fprint(w, "event: error\ndata: {\"error\":{\"type\":\"api_error\",\"code\":\"upstream_interrupted\",\"status\":502,\"message\":\"[upstream_interrupted] stream broke\"}}\n\n")
+	}
+	st, _, _ := e.post(t, config.ProviderOpenCodeGo, "/v1/chat/completions", ocRequest(opencode.Chat, "chat", true), map[string]string{"X-Session-Id": "stream-envelope"})
+	if st != 200 || e.count() != 1 {
+		t.Fatalf("committed stream replayed or wrong status: status=%d count=%d", st, e.count())
+	}
+	rows := goLogRows(t, e.s, "errors", map[string]string{"provider": config.ProviderOpenCodeGo, "origin": "upstream"}, 1)
+	if rows[0]["terminal"] != "upstream_envelope" || rows[0]["upstreamStatus"] != float64(200) || rows[0]["ruleId"] != "opencode-go-temporary" {
+		t.Fatalf("unexpected mid-stream envelope error log: %v", rows[0])
+	}
+	if switched, _ := rows[0]["switched"].(bool); switched {
+		t.Fatalf("committed stream envelope error falsely logged switched=true: %v", rows[0])
+	}
+	v := e.s.pool.Views(e.s.cfg.Get())["go1"]
+	if v.State == nil || v.State.Models["chat"] == nil || v.State.Models["chat"].RuleID != "opencode-go-temporary" {
+		t.Fatalf("mid-stream envelope error did not apply model cooldown: %+v", v.State)
+	}
+}
+
+func TestGoPostCommitNetworkErrorLogsUnderlyingDetailAndNotSwitched(t *testing.T) {
+	e := newGoGatewayEnv(t)
+	e.handler = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack failed: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}
+	st, _, _ := e.post(t, config.ProviderOpenCodeGo, "/v1/chat/completions", ocRequest(opencode.Chat, "chat", true), map[string]string{"X-Session-Id": "stream-network"})
+	if st != 200 || e.count() != 1 {
+		t.Fatalf("committed stream replayed or wrong status: status=%d count=%d", st, e.count())
+	}
+	rows := goLogRows(t, e.s, "errors", map[string]string{"provider": config.ProviderOpenCodeGo, "origin": "transport"}, 1)
+	if rows[0]["terminal"] != "network" || rows[0]["category"] != "network" || rows[0]["status"] != float64(502) || rows[0]["upstreamStatus"] != float64(200) {
+		t.Fatalf("unexpected mid-stream network error log: %v", rows[0])
+	}
+	if switched, _ := rows[0]["switched"].(bool); switched {
+		t.Fatalf("committed stream network error falsely logged switched=true: %v", rows[0])
+	}
+	reason, _ := rows[0]["reason"].(string)
+	if !strings.HasPrefix(reason, "network error: ") || !strings.Contains(reason, "EOF") {
+		t.Fatalf("mid-stream network error missing underlying detail: %q", reason)
+	}
+	reqs := goLogRows(t, e.s, "requests", map[string]string{"provider": config.ProviderOpenCodeGo}, 1)
+	if reqs[0]["result"] != "failed" || reqs[0]["errorCategory"] != "network" || reqs[0]["status"] != float64(200) {
+		t.Fatalf("unexpected mid-stream network request log: %v", reqs[0])
 	}
 }
 

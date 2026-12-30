@@ -249,6 +249,8 @@ type attemptResult struct {
 	upstreamStatus    int
 	category          string // upstream | network | timeout | proxy
 	terminal          string // success | upstream_http | upstream_envelope | timeout | proxy | network
+	errDetail         string // underlying transport/stream error text (redacted before logging)
+	committed         bool   // response headers/body already sent to client; cannot switch accounts
 	body              []byte
 	bodyTruncated     bool // Mistral error prefix hit its bounded read cap
 	header            http.Header
@@ -1455,12 +1457,15 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 		if res.category == "proxy" {
 			el.Reason = "proxy connection failed"
 		}
+		if detail := strings.TrimSpace(redactSecrets(cfg, clip(res.errDetail, 512))); detail != "" {
+			el.Reason = el.Reason + ": " + detail
+		}
 	}
 	if acct.Provider == config.ProviderOpenCodeGo {
 		el.Egress = egressLabel(acct.ProxyURL)
 		el.EgressIP = res.egressIP
 		el.Origin = "transport"
-		if res.upstreamStatus != 0 {
+		if res.upstreamStatus != 0 && (res.terminal == "upstream_http" || res.terminal == "upstream_envelope") {
 			el.Origin = "upstream"
 		}
 		if res.terminal == "egress" || res.terminal == "policy_pause" || res.terminal == "compatibility" {
@@ -1687,6 +1692,9 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 				res.retryAfter = time.Duration(n) * time.Second
 			}
 		}
+	}
+	if res.committed {
+		ev.switchAccount = false
 	}
 	el.Switched = ev.switchAccount
 	if acct.Provider != config.ProviderX50 || cfg.X50.ErrorsEnabled() {
@@ -2176,6 +2184,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	}
 	if err != nil {
 		res.kind = outFailed
+		res.errDetail = err.Error()
 		switch {
 		case r.Context().Err() != nil:
 			res.kind = outCancelled
@@ -2334,6 +2343,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	res.upstreamLast = time.Now()
 	if err != nil {
 		res.kind = outFailed
+		res.errDetail = err.Error()
 		switch {
 		case r.Context().Err() != nil:
 			res.kind = outCancelled
@@ -3008,7 +3018,7 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 						return res // a failed terminal must not wait for EOF either
 					}
 					if (lease.Account.Provider == config.ProviderOpenCodeGo || deployStream) && !res.evaluated && res.goRecord != nil {
-						failure := &attemptResult{privateIdentities: privateIdentities, status: st, upstreamStatus: resp.StatusCode, egressIP: res.egressIP, body: payload, contentType: "application/json", header: resp.Header, terminal: "upstream_envelope", category: "upstream"}
+						failure := &attemptResult{privateIdentities: privateIdentities, status: st, upstreamStatus: resp.StatusCode, egressIP: res.egressIP, body: payload, contentType: "application/json", header: resp.Header, terminal: "upstream_envelope", category: "upstream", committed: true}
 						rc := res.goRecord
 						if lease.Account.Provider == config.ProviderTokenHarbor || deployStream {
 							s.thFailureDetail(cfg, rc, r, body, failure, attemptNo-1)
@@ -3061,6 +3071,26 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 				res.category = "network"
 				if timedOut.Load() {
 					res.terminal, res.category = "timeout", "timeout"
+				}
+				if (lease.Account.Provider == config.ProviderOpenCodeGo || deployStream) && !res.evaluated && res.goRecord != nil {
+					st := http.StatusBadGateway
+					if res.terminal == "timeout" {
+						st = http.StatusGatewayTimeout
+					}
+					failure := &attemptResult{
+						privateIdentities: privateIdentities,
+						status:            st,
+						upstreamStatus:    resp.StatusCode,
+						egressIP:          res.egressIP,
+						header:            resp.Header,
+						terminal:          res.terminal,
+						category:          res.category,
+						errDetail:         m.err.Error(),
+						committed:         true,
+					}
+					rc := res.goRecord
+					s.evaluate(cfg, lease.Account, rc.Model, failure, rc.RequestID, attemptNo-1, rc.ClientKeyID, rc.ClientKeyName)
+					res.evaluated = true
 				}
 				return res
 			}
