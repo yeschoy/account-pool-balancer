@@ -45,6 +45,16 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
 记录保留。清理前核对绝对路径，不触碰线上数据；仍需保留的临时产物登记
 `_tmp_artifacts.md`。清理不得省略备份与回退保护。
 
+## OpenCode Go 独立会话绑定容量升至 8192（2026-12-30 19:36 UTC，e1bdf7c）
+
+- 入库：`e1bdf7c`（基于 `150f116`，同时包含此前已入库的 `5334e8f` OpenCode Go 概览订阅预算汇总与 `150f116` 流中断传输错误日志修复）：为 OpenCode Go 新增独立会话绑定 LRU（`opencode.goBindingCapacity`，缺省默认 **8192**，支持 `1–1,000,000`，`0` 退回共享 4096），覆盖普通会话、响应链、`RememberCache` 缓存亲和与重启恢复；`/api/settings?provider=opencode-go` 与 `/api/overview?provider=opencode-go` 返回有效容量，控制台补充 Go 会话绑定容量设置项与 `Go独立` 标签。本地 `go vet`、`go test -race ./internal/pool/...`、`go test ./internal/config/...`、定向 `go test ./internal/server` 与 `node --check` / web JS 测试全过，推送 `origin/master`。
+- 预检：线上 `release-052ec02-20261229T173421Z`，healthy、0 重启、1000:1000、12GiB / `GOMEMLIMIT=10GiB`、双别名正常，宿主机可用内存 56GiB、磁盘余 313G。
+- 构建：`git archive e1bdf7c`（3,349,389 字节，SHA256 前16位 `91a0aad18d45df84`）经 rsync 上传（19:34:57–19:35:04 UTC，SHA256 一致）→ `/home/ubuntu/project/account-pool-balancer-releases/20261230T193457Z-e1bdf7c/`；**19:35:07.420–19:35:15.177 UTC**（7.8 秒，层缓存命中）构建 `account-pool-balancer:release-e1bdf7c-20261230T193457Z`（`sha256:c882efef…`，revision `e1bdf7c`，1000:1000）。旧镜像保留为 `account-pool-balancer:rollback-20261230T193457Z`。
+- 切换（在真实目录 `/home/ubuntu/project/account-pool-balancer` 执行）：**19:36:32** 停旧，**19:36:35** 完成一致备份（`data.tgz` 92,651,181 字节，SHA256 前16位 `dd65fdd9f97ad362`，`gzip -t` 通过，另存 `.env`/compose/override/`config.json`）存 `/home/ubuntu/backups/account-pool-balancer/20261230T193457Z-go-binding-8192-e1bdf7c/`（0700）；仅更新 `deploy-image.override.yml` 镜像行并 `up -d --no-build --no-deps`；**19:36:35.681** 宿主机首次健康（停机约 3 秒），**19:37:05.970** Docker healthy。
+- 验收：0 重启、非 OOM、1000:1000、`Memory=12GiB`、`Swap=12GiB`、`GOMEMLIMIT=10GiB`、`init=true`、Healthcheck 存在、revision `e1bdf7c`；`ai-internal` 双别名保留，`new-api` 容器分别请求 `http://account-pool-balancer:8790/healthz` 与 `http://opendesign-balancer:8790/healthz` 均返回 `{"ok":true}`；公网 `https://ods.yeschoy.io/healthz` 200；`/assets/app.js?v=f1972a6d14` 含 `goBindingCapacity`（3 处）与 `Go独立`（1 处）；`config.json` SHA256 与备份完全一致（`71430ea9e5bbdece`，rev 7412 / 407 账号 / 26 个 Go 账号 / 24 下游 Key）；启动日志无 panic/fatal/error。
+- 回退：`deploy-image.override.yml` 改回 `account-pool-balancer:rollback-20261230T193457Z` 后执行 `docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps account-pool-balancer`；不自动用旧 data 覆盖上线后写入。
+- 产物清理：已删除 `/home/ubuntu/project/account-pool-balancer-releases/20261230T193457Z-e1bdf7c`、服务器 `/tmp/apb-e1bdf7c-20261230T193457Z.tar.gz` 与 `/tmp/apb-build-20261230T193457Z-e1bdf7c.log`、本地 `/tmp/apb-e1bdf7c-20261230T193457Z.tar.gz`；保留正式备份、回退镜像与运行镜像。
+
 ## OpenCode Go 独立额度轮询（默认 5 分钟）+ 容器内存升至 12GiB（2026-12-29 17:36 UTC，052ec02）
 
 - 背景：线上全局 `quota.enabled=false` 导致 `opencode-go` 的自动 `/usage` 轮询被跳过（`metadata.json` 停留在 4 小时前），且原逻辑硬编码 1 分钟轮询偏高；同期已完成 OpenCode Go 路由调优（rev `7408→7409`：`fallbackTtlSec=7200`、`hotPoolMaxConcurrency=8`、`hotPoolMaxRpm=100`、`proxyMaxConns=64`）与 Nginx `$rl_bypass` 放行 `51.77.129.53/32`，并应要求将容器内存从 8GiB 升至 12GiB。
