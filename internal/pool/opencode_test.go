@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -187,7 +188,7 @@ func TestRememberCacheRenewalMaintainsExpiryHeapAndLRU(t *testing.T) {
 	p.RememberCache(cfg, "cache-cold", "b", "m")
 
 	// Renew hot at t=40 (expires t=100). Heap root must become cold (t=70) and
-	// hot must move ahead of cold in sharedLRU.
+	// hot must move ahead of cold in goLRU.
 	now = now.Add(30 * time.Second)
 	p.RememberCache(cfg, "cache-hot", "a", "m")
 
@@ -196,9 +197,9 @@ func TestRememberCacheRenewalMaintainsExpiryHeapAndLRU(t *testing.T) {
 		p.mu.Unlock()
 		t.Fatalf("expiry heap not rebalanced after renewal: root=%q len=%d", p.expiry[0].key, len(p.expiry))
 	}
-	if p.sharedLRU.Front().Value.(*binding).key != "cache-hot" {
+	if p.goLRU.Front().Value.(*binding).key != "cache-hot" {
 		p.mu.Unlock()
-		t.Fatal("renewed cache entry did not move to front of sharedLRU")
+		t.Fatal("renewed cache entry did not move to front of goLRU")
 	}
 	p.mu.Unlock()
 
@@ -229,8 +230,8 @@ func TestRememberCacheEvictionPrunesExpiredAndNeverEvictsLiveSessions(t *testing
 	p := New(func(id string) *quota.Snapshot { return snaps[id] })
 	p.now = func() time.Time { return now }
 
-	// Fill sharedLRU completely with live session bindings; RememberCache must not evict any.
-	for i := range maxBindings {
+	// Fill goLRU completely with live session bindings; RememberCache must not evict any.
+	for i := range config.DefaultOpenCodeGoBindingCapacity {
 		p.Bind(cfg, "sess-"+string(rune('0'+i%10))+"-"+time.Duration(i).String(), "a")
 	}
 	p.RememberCache(cfg, "cache-blocked", "a", "m")
@@ -339,5 +340,86 @@ func TestOpenCodeGoFastPathPreservesSemantics(t *testing.T) {
 	var unavail *UnavailableError
 	if !errors.As(err, &unavail) || unavail.Reason != "policy-paused" {
 		t.Fatalf("policy-paused reason lost on fast path: %v", err)
+	}
+}
+
+func TestOpenCodeGoIndependentBindingCapacityDefault8192AndConfig(t *testing.T) {
+	cfg, snaps := newGoPoolTestConfig(t, config.Account{ID: "go1", MaxConc: 0})
+	cfg.Accounts = append(cfg.Accounts, config.Account{ID: "zen1", Provider: config.ProviderOpenCodeZen, Group: config.ProviderOpenCodeZen, RuntimeKey: "synthetic-zen-key", Enabled: true})
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	p := New(func(id string) *quota.Snapshot { return snaps[id] })
+	p.ConfigureBindings(cfg)
+
+	if limit, ind := p.BindingCapacityFor(config.ProviderOpenCodeGo); limit != 8192 || !ind {
+		t.Fatalf("expected default Go capacity 8192 independent, got limit=%d ind=%v", limit, ind)
+	}
+	if limit, ind := p.BindingCapacityFor(config.ProviderOpenCodeZen); limit != maxBindings || ind {
+		t.Fatalf("expected shared capacity 4096 for other pools, got limit=%d ind=%v", limit, ind)
+	}
+
+	// Fill shared LRU to 4096 and Go LRU to 8193 (1 over cap).
+	for i := 0; i < maxBindings; i++ {
+		p.Bind(cfg, fmt.Sprintf("%064x", 200000+i), "zen1")
+	}
+	for i := 0; i < config.DefaultOpenCodeGoBindingCapacity+1; i++ {
+		p.Bind(cfg, fmt.Sprintf("%064x", i), "go1")
+	}
+	if p.SharedBindingCount() != maxBindings {
+		t.Fatalf("Go bindings affected shared LRU: shared=%d want=%d", p.SharedBindingCount(), maxBindings)
+	}
+	if p.BindingCount() != maxBindings+config.DefaultOpenCodeGoBindingCapacity {
+		t.Fatalf("unexpected total binding count: got=%d want=%d", p.BindingCount(), maxBindings+config.DefaultOpenCodeGoBindingCapacity)
+	}
+	if _, ok := p.BoundAccount(fmt.Sprintf("%064x", 0)); ok {
+		t.Fatal("oldest Go binding was not evicted at 8192 cap")
+	}
+	if _, ok := p.BoundAccount(fmt.Sprintf("%064x", 1)); !ok {
+		t.Fatal("second-oldest Go binding should survive 8192 cap")
+	}
+	if _, ok := p.BoundAccount(fmt.Sprintf("%064x", 200000)); !ok {
+		t.Fatal("Go bindings evicted shared-pool strict owner")
+	}
+
+	// Restart restore must retain all 8192 Go bindings alongside 4096 shared bindings.
+	saved, _ := p.ExportState()
+	restored := New(func(id string) *quota.Snapshot { return snaps[id] })
+	restored.ConfigureBindings(cfg)
+	restored.ImportState(saved, map[string]bool{"go1": true, "zen1": true})
+	if restored.SharedBindingCount() != maxBindings || restored.BindingCount() != maxBindings+config.DefaultOpenCodeGoBindingCapacity {
+		t.Fatalf("ImportState lost Go or shared bindings: shared=%d total=%d", restored.SharedBindingCount(), restored.BindingCount())
+	}
+
+	// Shrink Go capacity dynamically without touching shared pool.
+	next := cfg.Clone()
+	next.Revision++
+	small := 10
+	next.OpenCode.GoBindingCapacity = &small
+	if err := next.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	restored.ConfigureBindings(next)
+	if restored.Views(next)["go1"].Bindings != 10 || restored.SharedBindingCount() != maxBindings {
+		t.Fatalf("dynamic shrink mismatch: go=%d shared=%d", restored.Views(next)["go1"].Bindings, restored.SharedBindingCount())
+	}
+
+	// Explicit 0 returns Go to shared 4096 without displacing existing shared strict owners.
+	back := next.Clone()
+	back.Revision++
+	zero := 0
+	back.OpenCode.GoBindingCapacity = &zero
+	if err := back.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	restored.ConfigureBindings(back)
+	if limit, ind := restored.BindingCapacityFor(config.ProviderOpenCodeGo); limit != maxBindings || ind {
+		t.Fatalf("explicit 0 did not return Go to shared 4096: limit=%d ind=%v", limit, ind)
+	}
+	if restored.BindingCount() != maxBindings || restored.Views(back)["go1"].Bindings != 0 {
+		t.Fatalf("returning Go to shared displaced shared strict owners: total=%d go=%d", restored.BindingCount(), restored.Views(back)["go1"].Bindings)
+	}
+	if _, ok := restored.BoundAccount(fmt.Sprintf("%064x", 200000)); !ok {
+		t.Fatal("shared strict owner evicted on Go fallback to shared LRU")
 	}
 }

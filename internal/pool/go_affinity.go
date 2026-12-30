@@ -13,11 +13,15 @@ func (p *Pool) RememberCache(cfg *config.Config, key, accountID, model string) {
 	if key == "" {
 		return
 	}
+	a, ok := cfg.Account(accountID)
+	if !ok || a.Provider != config.ProviderOpenCodeGo {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
 	if old := p.getBindingLocked(key, now); old != nil {
-		if a, ok := cfg.Account(old.accountID); ok && old.cacheSource == quota.OpenCodeSource(cfg, a) && p.unavailableLocked(cfg, a, model, now) == "" {
+		if prev, ok := cfg.Account(old.accountID); ok && old.cacheSource == quota.OpenCodeSource(cfg, prev) && p.unavailableLocked(cfg, prev, model, now) == "" {
 			if old.accountID == accountID {
 				old.expiresAt = now.Add(ttl(cfg, false))
 				p.moveBindingLocked(old)
@@ -27,12 +31,16 @@ func (p *Pool) RememberCache(cfg *config.Config, key, accountID, model string) {
 	}
 	p.deleteBindingLocked(key)
 	p.expireBindingsLocked(now, 16)
-	if p.sharedLRU.Len() >= maxBindings {
+	budget, limit := p.sharedLRU, maxBindings
+	if p.goCapacity > 0 {
+		budget, limit = p.goLRU, p.goCapacity
+	}
+	if budget.Len() >= limit {
 		if p.cacheBindings == 0 {
 			return // optional cache hints never evict response/session state
 		}
 		victim := ""
-		for el := p.sharedLRU.Back(); el != nil; el = el.Prev() {
+		for el := budget.Back(); el != nil; el = el.Prev() {
 			if b := el.Value.(*binding); b.cache {
 				victim = b.key
 				break
@@ -44,11 +52,7 @@ func (p *Pool) RememberCache(cfg *config.Config, key, accountID, model string) {
 		p.deleteBindingLocked(victim)
 	}
 	p.gen++
-	a, ok := cfg.Account(accountID)
-	if !ok || a.Provider != config.ProviderOpenCodeGo {
-		return
-	}
-	b := &binding{key: key, accountID: accountID, cache: true, cacheSource: quota.OpenCodeSource(cfg, a), confirmed: true, expiresAt: now.Add(ttl(cfg, false)), generation: p.gen}
+	b := &binding{key: key, accountID: accountID, goPool: true, cache: true, cacheSource: quota.OpenCodeSource(cfg, a), confirmed: true, expiresAt: now.Add(ttl(cfg, false)), generation: p.gen}
 	p.addBindingLocked(b, false)
 	p.trimBindingsLocked()
 }

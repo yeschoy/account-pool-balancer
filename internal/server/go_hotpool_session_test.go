@@ -166,3 +166,83 @@ func TestGoSettingsSaveQuotaIsolatedFromGlobal(t *testing.T) {
 		t.Fatalf("saving opencode-zen erased Go quota: got=%+v want=%+v", got, doc.Quota)
 	}
 }
+
+func TestGoBindingCapacityDefault8192SettingsAndOverview(t *testing.T) {
+	e := newGoGatewayEnv(t)
+
+	// Default capacity is 8192 independent of shared 4096.
+	if limit, ind := e.s.pool.BindingCapacityFor(config.ProviderOpenCodeGo); limit != 8192 || !ind {
+		t.Fatalf("unexpected default Go binding capacity: limit=%d ind=%v", limit, ind)
+	}
+
+	// GET settings projects effective default 8192.
+	w := httptest.NewRecorder()
+	e.s.apiSettings(w, httptest.NewRequest(http.MethodGet, "/api/settings?provider=opencode-go", nil))
+	if w.Code != 200 {
+		t.Fatalf("GET settings failed: %d %s", w.Code, w.Body)
+	}
+	var resp struct {
+		Settings settingsDoc `json:"settings"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Settings.OpenCode == nil || resp.Settings.OpenCode.GoBindingCapacity == nil || *resp.Settings.OpenCode.GoBindingCapacity != 8192 {
+		t.Fatalf("expected GET settings goBindingCapacity=8192, got %+v", resp.Settings.OpenCode)
+	}
+
+	// Update to 16384 via PUT and verify runtime + overview reflect 16384.
+	doc := resp.Settings
+	cap16k := 16384
+	doc.OpenCode.GoBindingCapacity = &cap16k
+	raw, _ := json.Marshal(doc)
+	w = httptest.NewRecorder()
+	e.s.apiSaveSettings(w, httptest.NewRequest(http.MethodPut, "/api/settings?provider=opencode-go", bytes.NewReader(raw)))
+	if w.Code != 200 {
+		t.Fatalf("PUT settings 16384 failed: %d %s", w.Code, w.Body)
+	}
+	if limit, ind := e.s.pool.BindingCapacityFor(config.ProviderOpenCodeGo); limit != 16384 || !ind {
+		t.Fatalf("runtime Go binding capacity did not update to 16384: limit=%d ind=%v", limit, ind)
+	}
+	w = httptest.NewRecorder()
+	e.s.apiOverview(w, httptest.NewRequest(http.MethodGet, "/api/overview?provider=opencode-go", nil))
+	var ov map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &ov); err != nil {
+		t.Fatal(err)
+	}
+	if ov["bindingLimit"] != float64(16384) || ov["bindingIndependent"] != true || ov["sharedBindingLimit"] != float64(4096) {
+		t.Fatalf("unexpected overview after capacity update: %v", ov)
+	}
+
+	// Saving opencode-zen without goBindingCapacity preserves Go's configured 16384.
+	w = httptest.NewRecorder()
+	e.s.apiSettings(w, httptest.NewRequest(http.MethodGet, "/api/settings?provider=opencode-zen", nil))
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	zenDoc := resp.Settings
+	zenDoc.OpenCode.GoBindingCapacity = nil
+	raw, _ = json.Marshal(zenDoc)
+	w = httptest.NewRecorder()
+	e.s.apiSaveSettings(w, httptest.NewRequest(http.MethodPut, "/api/settings?provider=opencode-zen", bytes.NewReader(raw)))
+	if w.Code != 200 {
+		t.Fatalf("PUT zen settings failed: %d %s", w.Code, w.Body)
+	}
+	if limit, ind := e.s.pool.BindingCapacityFor(config.ProviderOpenCodeGo); limit != 16384 || !ind {
+		t.Fatalf("saving opencode-zen overwrote Go binding capacity: limit=%d ind=%v", limit, ind)
+	}
+
+	// Reject out-of-range values.
+	w = httptest.NewRecorder()
+	e.s.apiSettings(w, httptest.NewRequest(http.MethodGet, "/api/settings?provider=opencode-go", nil))
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	badDoc := resp.Settings
+	bad := -1
+	badDoc.OpenCode.GoBindingCapacity = &bad
+	raw, _ = json.Marshal(badDoc)
+	w = httptest.NewRecorder()
+	e.s.apiSaveSettings(w, httptest.NewRequest(http.MethodPut, "/api/settings?provider=opencode-go", bytes.NewReader(raw)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("negative goBindingCapacity should fail with 400, got %d %s", w.Code, w.Body)
+	}
+}

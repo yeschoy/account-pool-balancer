@@ -26,6 +26,7 @@ type OpenCode struct {
 	GoEgressCheckURL    string            `json:"goEgressCheckUrl"`
 	GoEgressCheckSec    int               `json:"goEgressCheckSec"`
 	GoPolicyCooldownSec int               `json:"goPolicyCooldownSec"`
+	GoBindingCapacity   *int              `json:"goBindingCapacity,omitempty"` // nil: default 8192 independent LRU; 0: legacy shared 4096; 1–1000000: independent LRU
 	CapabilitiesURL     string            `json:"capabilitiesUrl"`
 	ZenDocsURL          string            `json:"zenDocsUrl"`
 	GoDocsURL           string            `json:"goDocsUrl"`
@@ -43,6 +44,18 @@ type OpenCode struct {
 	ZenRetryRules       []rules.RetryRule `json:"zenRetryRules"`
 	GoErrorRules        []rules.ErrorRule `json:"goErrorRules"`
 	GoRetryRules        []rules.RetryRule `json:"goRetryRules"`
+}
+
+// DefaultOpenCodeGoBindingCapacity gives OpenCode Go an independent session
+// binding LRU so high-concurrency coding agents do not thrash the legacy
+// shared 4096-entry LRU or evict other pools' bindings.
+const DefaultOpenCodeGoBindingCapacity = 8192
+
+func (o OpenCode) EffectiveGoBindingCapacity() int {
+	if o.GoBindingCapacity != nil {
+		return *o.GoBindingCapacity
+	}
+	return DefaultOpenCodeGoBindingCapacity
 }
 
 // DefaultOpenCodeGoQuota keeps OpenCode Go's /usage polling independent of the
@@ -105,6 +118,9 @@ func (o *OpenCode) normalize() error {
 	}
 	if err := clampInt(&o.GoPolicyCooldownSec, 1, 86400, "opencode.goPolicyCooldownSec"); err != nil {
 		return err
+	}
+	if o.GoBindingCapacity != nil && (*o.GoBindingCapacity < 0 || *o.GoBindingCapacity > 1000000) {
+		return errors.New("opencode.goBindingCapacity must be 0 (legacy shared) or 1–1000000")
 	}
 	for _, bases := range []*map[string]string{&o.ZenProtocolBases, &o.GoProtocolBases} {
 		if *bases == nil {

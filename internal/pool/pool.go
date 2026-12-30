@@ -118,6 +118,7 @@ type binding struct {
 	clientKeyID   string // Mistral downstream owner; source also pins its credential
 	mistralPool   bool   // independent budget even before persistence confirmation
 	vipPool       bool   // a mistralPool binding of the VIP pool, budgeted separately
+	goPool        bool   // independent budget for OpenCode Go sessions, responses and cache hints
 	budgetElement *list.Element
 	expiryIndex   int
 }
@@ -159,6 +160,8 @@ type Pool struct {
 	mistralCapacity int
 	vipLRU          *list.List
 	vipCapacity     int
+	goLRU           *list.List
+	goCapacity      int
 	bindingConfig   *config.Config // latest publication; also tracks account group moves
 	bindingCounts   map[string]int
 	cacheBindings   int
@@ -188,7 +191,7 @@ func New(quotaFn func(string) *quota.Snapshot) *Pool {
 	}
 	return &Pool{
 		states: map[string]*AccountState{}, active: map[string]int{}, rpm: map[string]*rpmWindow{},
-		bindings: map[string]*list.Element{}, lru: list.New(), sharedLRU: list.New(), mistralLRU: list.New(), vipLRU: list.New(), bindingCounts: map[string]int{}, healthCache: map[string]healthTotal{}, waiters: map[string]*groupWaiters{},
+		bindings: map[string]*list.Element{}, lru: list.New(), sharedLRU: list.New(), mistralLRU: list.New(), vipLRU: list.New(), goLRU: list.New(), goCapacity: config.DefaultOpenCodeGoBindingCapacity, bindingCounts: map[string]int{}, healthCache: map[string]healthTotal{}, waiters: map[string]*groupWaiters{},
 		counters: Counters{Version: 1, Accounts: map[string]*Counter{}},
 		health:   map[string]*HealthRing{}, tokens: map[string]*decay{},
 		changed: make(chan struct{}), quota: quotaFn, now: time.Now, classes: map[string]classEntry{},
@@ -735,6 +738,9 @@ func (p *Pool) trimBindingsLocked() {
 	for p.vipCapacity > 0 && p.vipLRU.Len() > p.vipCapacity {
 		p.deleteBindingLocked(p.vipLRU.Back().Value.(*binding).key)
 	}
+	for p.goCapacity > 0 && p.goLRU.Len() > p.goCapacity {
+		p.deleteBindingLocked(p.goLRU.Back().Value.(*binding).key)
+	}
 	for p.sharedLRU.Len() > maxBindings {
 		// Evict through the common remover so persisted response-chain removal
 		// marks metadata dirty as well; it must not reappear after a restart.
@@ -754,10 +760,15 @@ func (p *Pool) putProvisionalLocked(cfg *config.Config, req Request, accountID s
 	p.gen++
 	b := &binding{key: req.Affinity, accountID: accountID, explicit: req.Explicit,
 		expiresAt: now.Add(ttl(cfg, req.Explicit)), generation: p.gen, owner: req.RequestID}
-	if a, ok := cfg.Account(accountID); ok && config.IsMistralFamily(a.Provider) {
-		b.mistralPool, b.vipPool = true, a.Provider == config.ProviderMistralVIP
-		b.source = mistralBindingSource(cfg, a, req.ClientKeyID)
-		b.mistral, b.clientKeyID = b.source != "", req.ClientKeyID
+	if a, ok := cfg.Account(accountID); ok {
+		switch {
+		case config.IsMistralFamily(a.Provider):
+			b.mistralPool, b.vipPool = true, a.Provider == config.ProviderMistralVIP
+			b.source = mistralBindingSource(cfg, a, req.ClientKeyID)
+			b.mistral, b.clientKeyID = b.source != "", req.ClientKeyID
+		case a.Provider == config.ProviderOpenCodeGo:
+			b.goPool = true
+		}
 	}
 	p.addBindingLocked(b, false)
 	p.trimBindingsLocked()
@@ -778,9 +789,14 @@ func (p *Pool) BindWithSession(cfg *config.Config, key, accountID, session strin
 	p.deleteBindingLocked(key)
 	p.gen++
 	b := &binding{key: key, accountID: accountID, explicit: true, expiresAt: now.Add(ttl(cfg, true)), confirmed: true, generation: p.gen, session: session}
-	if a, ok := cfg.Account(accountID); ok && config.StrictResponses(a.Provider) {
-		b.source = quota.ResponseBindingSource(cfg, a)
-		p.dirty = true
+	if a, ok := cfg.Account(accountID); ok {
+		if config.StrictResponses(a.Provider) {
+			b.source = quota.ResponseBindingSource(cfg, a)
+			p.dirty = true
+		}
+		if a.Provider == config.ProviderOpenCodeGo {
+			b.goPool = true
+		}
 	}
 	p.addBindingLocked(b, false)
 	p.trimBindingsLocked()
@@ -1718,10 +1734,20 @@ func (p *Pool) ImportState(e Export, valid map[string]bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, b := range e.Bindings {
-		if p.sharedLRU.Len() >= maxBindings {
-			break
-		}
 		if !valid[b.AccountID] || len(b.Key) != 64 || len(b.Source) != 64 || !p.now().Before(b.ExpiresAt) || p.bindings[b.Key] != nil {
+			continue
+		}
+		goPool := false
+		if p.bindingConfig != nil {
+			if a, ok := p.bindingConfig.Account(b.AccountID); ok && a.Provider == config.ProviderOpenCodeGo {
+				goPool = true
+			}
+		}
+		if goPool && p.goCapacity > 0 {
+			if p.goLRU.Len() >= p.goCapacity {
+				continue
+			}
+		} else if p.sharedLRU.Len() >= maxBindings {
 			continue
 		}
 		p.gen++
@@ -1731,7 +1757,7 @@ func (p *Pool) ImportState(e Export, valid map[string]bool) {
 		} else if _, err := hex.DecodeString(session[4:]); err != nil {
 			session = ""
 		}
-		v := &binding{key: b.Key, accountID: b.AccountID, source: b.Source, expiresAt: b.ExpiresAt, explicit: true, confirmed: true, generation: p.gen, session: session}
+		v := &binding{key: b.Key, accountID: b.AccountID, source: b.Source, expiresAt: b.ExpiresAt, explicit: true, confirmed: true, generation: p.gen, session: session, goPool: goPool}
 		p.addBindingLocked(v, true)
 	}
 	for id, st := range e.States {

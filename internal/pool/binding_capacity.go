@@ -35,6 +35,8 @@ func (p *Pool) budgetLocked(b *binding) *list.List {
 		return p.vipLRU
 	case b.mistralPool && !b.vipPool && p.mistralCapacity > 0:
 		return p.mistralLRU
+	case b.goPool && p.goCapacity > 0:
+		return p.goLRU
 	}
 	return p.sharedLRU
 }
@@ -94,16 +96,17 @@ func (p *Pool) ConfigureBindings(cfg *config.Config) {
 	if cfg.MistralVIP.BindingCapacity != nil {
 		vip = *cfg.MistralVIP.BindingCapacity
 	}
+	goCap := cfg.OpenCode.EffectiveGoBindingCapacity()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.bindingConfig != nil && cfg.Revision < p.bindingConfig.Revision {
 		return
 	}
 	p.bindingConfig = cfg
-	if capacity == p.mistralCapacity && vip == p.vipCapacity {
+	if capacity == p.mistralCapacity && vip == p.vipCapacity && goCap == p.goCapacity {
 		return
 	}
-	// Returning to the legacy budget may discard Mistral preferences, never
+	// Returning to the legacy budget may discard this pool's entries, never
 	// make its former independent entries evict another pool's strict owners.
 	if p.mistralCapacity > 0 && capacity == 0 {
 		for p.sharedLRU.Len()+p.mistralLRU.Len() > maxBindings && p.mistralLRU.Len() > 0 {
@@ -115,10 +118,16 @@ func (p *Pool) ConfigureBindings(cfg *config.Config) {
 			p.deleteBindingLocked(p.vipLRU.Back().Value.(*binding).key)
 		}
 	}
-	p.mistralCapacity, p.vipCapacity = capacity, vip
+	if p.goCapacity > 0 && goCap == 0 {
+		for p.sharedLRU.Len()+p.goLRU.Len() > maxBindings && p.goLRU.Len() > 0 {
+			p.deleteBindingLocked(p.goLRU.Back().Value.(*binding).key)
+		}
+	}
+	p.mistralCapacity, p.vipCapacity, p.goCapacity = capacity, vip, goCap
 	p.sharedLRU.Init()
 	p.mistralLRU.Init()
 	p.vipLRU.Init()
+	p.goLRU.Init()
 	for el := p.lru.Front(); el != nil; el = el.Next() {
 		b := el.Value.(*binding)
 		b.budgetElement = p.budgetLocked(b).PushBack(b)
@@ -127,8 +136,8 @@ func (p *Pool) ConfigureBindings(cfg *config.Config) {
 	p.trimBindingsLocked()
 }
 
-// BindingCapacityFor reports either the Mistral independent ordinary-session
-// allowance or the unchanged shared allowance. It is never per-account capacity.
+// BindingCapacityFor reports either a pool's independent session allowance or
+// the unchanged shared allowance. It is never per-account capacity.
 func (p *Pool) BindingCapacityFor(provider string) (int, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -137,6 +146,9 @@ func (p *Pool) BindingCapacityFor(provider string) (int, bool) {
 	}
 	if provider == config.ProviderMistralVIP && p.vipCapacity > 0 {
 		return p.vipCapacity, true
+	}
+	if provider == config.ProviderOpenCodeGo && p.goCapacity > 0 {
+		return p.goCapacity, true
 	}
 	return maxBindings, false
 }

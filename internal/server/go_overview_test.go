@@ -75,10 +75,16 @@ func TestGoOverviewEndpointIncludesBudget(t *testing.T) {
 	w := httptest.NewRecorder()
 	e.s.apiOverview(w, r)
 	var got struct {
-		Go goOverview `json:"go"`
+		Go                 goOverview `json:"go"`
+		BindingLimit       int        `json:"bindingLimit"`
+		BindingIndependent bool       `json:"bindingIndependent"`
+		SharedBindingLimit int        `json:"sharedBindingLimit"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatalf("invalid json: %v", err)
+	}
+	if got.BindingLimit != config.DefaultOpenCodeGoBindingCapacity || !got.BindingIndependent || got.SharedBindingLimit != 4096 {
+		t.Fatalf("unexpected Go binding capacity overview: limit=%d ind=%v shared=%d", got.BindingLimit, got.BindingIndependent, got.SharedBindingLimit)
 	}
 	b := got.Go.Budget
 	if b.Rolling.UnitUSD != 20 || b.Weekly.UnitUSD != 50 || b.Monthly.UnitUSD != 100 {

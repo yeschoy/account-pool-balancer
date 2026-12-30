@@ -14,7 +14,7 @@ func capacityConfig(n int) *config.Config {
 	c.Accounts[0].MaxConc = 0
 	c.Accounts[0].MaxRPM = 0
 	c.Mistral.BindingCapacity = &n
-	c.Accounts = append(c.Accounts, config.Account{ID: "strict", Provider: config.ProviderOpenCodeGo, Group: "strict", RuntimeKey: "synthetic-strict-key", Enabled: true})
+	c.Accounts = append(c.Accounts, config.Account{ID: "strict", Provider: config.ProviderOpenCodeZen, Group: "strict", RuntimeKey: "synthetic-strict-key", Enabled: true})
 	if err := c.Normalize(); err != nil {
 		panic(err)
 	}

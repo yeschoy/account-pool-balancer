@@ -642,7 +642,7 @@ async function loadOverview() {
     ...(isDeploy() ? [['Deploy 余额', '未知', o.deploy?.quotaReason || '仅绑定推理 Key，未绑定组织控制台会话；不按 Key 累加余额'], ['Deploy 模型目录', `${num(o.deploy?.catalogFresh || 0)} / ${num(o.accounts)}`, '新鲜目录账号 / 总数；目录不是 Key 激活或推理授权证明']] : []),
     ...(isALTapi() ? altOverviewCards() : []),
     [pool === 'opencode-go' ? '24h 已报告 Token' : '24h Token', pool === 'opencode-go' ? (!st.ikr && !st.okr ? '—' : num(st.p + st.o)) : num(st.i + st.o), pool === 'opencode-go' ? `提示（含缓存）${st.ikr ? num(st.p) : '未知'} · 输出 ${st.okr ? num(st.o) : '未知'} · 累计缓存读取 ${num(st.k || 0)}（缺失的上游用量不计）` : `输入 ${num(st.i)} · 输出 ${num(st.o)} · 缓存 ${num(st.k)}`],
-    ['会话绑定', num(o.bindings), `${o.bindingLimit ? (o.bindingIndependent ? 'Mistral独立 ' + num(o.bindings) : '共享 ' + num(o.sharedBindings ?? o.globalBindings)) + ' / ' + num(o.bindingLimit) + ' · LRU淘汰 · ' : ''}策略 ${o.strategy}`],
+    ['会话绑定', num(o.bindings), `${o.bindingLimit ? (o.bindingIndependent ? (isMistral() ? 'Mistral独立 ' : pool === 'opencode-go' ? 'Go独立 ' : '独立 ') + num(o.bindings) : '共享 ' + num(o.sharedBindings ?? o.globalBindings)) + ' / ' + num(o.bindingLimit) + ' · LRU淘汰 · ' : ''}策略 ${o.strategy}`],
     ...(isMistral() && o.mistralBufferLimitBytes ? [['本地字节预算', (o.mistralBufferedBytes / 1048576).toFixed(1) + ' / ' + (o.mistralBufferLimitBytes / 1048576).toFixed(0) + ' MiB', `日志排队 ${(Number(o.logQueuedBytes || 0) / 1048576).toFixed(1)} MiB · ${num(o.logQueueLength || 0)} 条 · 累计丢弃 ${num(o.logsDropped || 0)}；不等于进程RSS`]] : []),
   ];
   $('#ov-cards').innerHTML = cards.map(([l, v, s]) => `<div class="card"><div class="label">${esc(l)}</div><div class="value">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join('');
@@ -1733,8 +1733,9 @@ const OPENCODE_FIELDS = [
   ['goEgressCheckUrl', 'Go 出口 IP 校验 URL（可选）', 'text', '返回纯 IP 或 {"ip":"…"}；请求不带凭证，走账号固定出口；空值不联系第三方'],
   ['goEgressCheckSec', 'Go IP 校验新鲜度（秒）', 'int', '5–3600；不能让动态代理变成静态出口'],
   ['goPolicyCooldownSec', 'Go 政策拒绝暂停（秒）', 'int', '1–86400；不换号/出口，不清空订阅额度，可人工恢复'],
+  ['goBindingCapacity', 'Go 会话绑定容量', 'int', '默认 8192；1–1000000 为 OpenCode Go 独立 LRU 容量（与其他号池互不淘汰），0 退回共享 4096；不是每账号并发数'],
 ];
-const openCodeFields = () => OPENCODE_FIELDS.filter(([k]) => pool === 'opencode-go' ? !k.startsWith('zen') && k !== 'goFallbackGroup' : !['goEgressCheckUrl','goEgressCheckSec','goPolicyCooldownSec'].includes(k));
+const openCodeFields = () => OPENCODE_FIELDS.filter(([k]) => pool === 'opencode-go' ? !k.startsWith('zen') && k !== 'goFallbackGroup' : !['goEgressCheckUrl','goEgressCheckSec','goPolicyCooldownSec','goBindingCapacity'].includes(k));
 const MISTRAL_PERFORMANCE_FIELDS = [
   ['maxBufferedMB', '字节预算（MiB）', 'int', '1–65536；缺省2048，并收紧至Go软内存上限的1/3；满额明确拒绝，不无界排队'],
   ['maxWaitingRequests', '每组最多等待请求数', 'int', '0不等待；1–100000，缺省1024。满载等待毫秒仍决定等待时长，不是并发数'],
@@ -2026,7 +2027,7 @@ async function loadSettings() {
   $('#th-account-sync').value = s.tokenHarbor?.accountSyncSec ?? 300;
   $('#th-detail-log').checked = s.tokenHarbor?.detailLog === true;
   $('#opencode-settings').classList.toggle('hidden', !isOpenCode());
-  renderForm($('#form-opencode'), openCodeFields(), s.opencode || {}, 'oc');
+  renderForm($('#form-opencode'), openCodeFields(), { goBindingCapacity: 8192, ...(s.opencode || {}) }, 'oc');
   $('#oc-protocols').value = JSON.stringify((pool === 'opencode-go' ? s.opencode?.goProtocols : s.opencode?.zenProtocols) || {}, null, 2);
   $('#oc-bases').value = JSON.stringify((pool === 'opencode-go' ? s.opencode?.goProtocolBases : s.opencode?.zenProtocolBases) || {}, null, 2);
   renderForm($('#form-routing'), routingFields(), s.routing, 'rt');
