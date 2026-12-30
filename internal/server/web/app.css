@@ -361,6 +361,7 @@ td.actions .btn + .btn { margin-left: 6px; }
 .bar.warn > i { background: var(--warn); }
 .bar.bad > i { background: var(--bad); }
 .win + .win { margin-top: 8px; }
+.win-sep { border-top: 1px solid var(--line); margin: 12px 0; }
 .menu { position: relative; }
 .menu-list {
   position: fixed;

@@ -542,11 +542,40 @@ $('#pools-table').addEventListener('click', async (ev) => {
 // ---- overview ----
 const GO_CACHE_LABEL = { hit: '命中缓存偏好', miss: '暂无缓存偏好', 'session-preferred': '优先原会话', 'busy-fallback': '缓存账号忙，另选', unavailable: '缓存账号不可用', invalidated: '来源变化，偏好失效' };
 const GO_EGRESS_LABEL = { 'configured-only': '仅绑定出口，IP 未验证', unverified: '待验证', checking: '验证中', verified: 'IP 校验通过', observed: '已观测，未固定 IP', expired: '校验已过期', mismatch: '出口 IP 不符', failed: 'IP 校验失败' };
+const GO_BUDGET_META = [
+  ['rolling', '总 5h 限额', '5 小时', 20],
+  ['weekly', '总周限', '周限', 50],
+  ['monthly', '总月限', '月限', 100],
+];
+function goUsd(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '—';
+  return '$' + n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function goBudgetCards(o) {
+  const b = o.go?.budget; if (!b) return [];
+  const extras = [
+    b.unknownAccounts ? `未知 ${num(b.unknownAccounts)}` : '',
+    b.excludedAccounts ? `停用/隔离 ${num(b.excludedAccounts)} 不计` : '',
+  ].filter(Boolean).join(' · ');
+  return GO_BUDGET_META.map(([key, title, _short, fallbackUnit]) => {
+    const w = b[key] || {};
+    const unit = w.unitUsd || fallbackUnit;
+    if (!w.accounts) {
+      return [title + '剩余', '未知', `按单号 $${num(unit)} 估算 · 暂无新鲜额度数据${extras ? ' · ' + extras : ''}`];
+    }
+    return [
+      title + '剩余',
+      goUsd(w.remainingUsd),
+      `共 ${goUsd(w.totalUsd)} · 已用 ${goUsd(w.usedUsd)} (${Number(w.usedPercent || 0).toFixed(1)}%) · ${num(w.accounts)} 个账号（$${num(unit)}/号${extras ? ' · ' + extras : ''}）`,
+    ];
+  });
+}
 function goOverviewCards(o) {
   const g = o.go; if (!g) return [];
   return [
     ['Go 当前并发', num(g.inFlight), `已设限账号容量 ${num(g.capacity)} · ${num(g.unlimitedAccounts)} 个账号未限并发`],
-    ['Go 额度数据', `${num(g.quotaFresh)} / ${num(o.accounts)}`, `新鲜 / 总账号 · 未知 ${num(g.quotaUnknown)} · 已耗尽 ${num(g.quotaExhausted)}（共享订阅不相加）`],
+    ['Go 额度数据', `${num(g.quotaFresh)} / ${num(o.accounts)}`, `新鲜 / 总账号 · 未知 ${num(g.quotaUnknown)} · 已耗尽 ${num(g.quotaExhausted)}（按单号 5h $20 / 周 $50 / 月 $100 估算汇总）`],
     ['Go 出口校验', num(g.egress.verified || 0), Object.entries(g.egress).map(([k,v]) => `${GO_EGRESS_LABEL[k] || k} ${num(v)}`).join(' · ')],
     ['Go 风控暂停', num(g.policyPaused), '政策拒绝后暂停当前账号，不换出口绕过'],
     ['Go 缓存亲和', num(g.bindings.cache), `当前偏好记录 · 24h 亲和命中 ${num(o.stats.total.cah || 0)} 次；不是实际缓存读取`],
@@ -555,11 +584,22 @@ function goOverviewCards(o) {
   ];
 }
 function goQuotaWindows(g) {
-  if (!g?.quotas?.length) return '<p class="muted">暂无 Go 账号；额度按订阅共享窗口展示，不求和。</p>';
-  return g.quotas.map((a) => `<div class="win"><b>${esc(a.name)}</b> <span class="badge ${a.fresh ? '' : 'warn'}">${a.fresh ? '数据新鲜' : '未知 / 旧数据'}</span>${['rolling','weekly','monthly'].map((k) => {
+  if (!g?.quotas?.length) return '<p class="muted">暂无 Go 账号。</p>';
+  const b = g.budget;
+  const summary = b ? GO_BUDGET_META.map(([key, title, _short, fallbackUnit]) => {
+    const w = b[key] || {};
+    const unit = w.unitUsd || fallbackUnit;
+    if (!w.accounts) {
+      return `<div class="win"><div class="row"><b>${esc(title)}（$${num(unit)}/号）</b><span class="muted">未知</span></div><div class="acc-sub">暂无新鲜可调度账号数据${b.unknownAccounts ? ` · 未知 ${num(b.unknownAccounts)}` : ''}${b.excludedAccounts ? ` · 停用/隔离 ${num(b.excludedAccounts)} 不计` : ''}</div></div>`;
+    }
+    const used = Math.max(0, Math.min(100, Number(w.usedPercent || 0)));
+    return `<div class="win"><div class="row"><b>${esc(title)}（$${num(unit)}/号）</b><span class="muted">剩余 <b>${esc(goUsd(w.remainingUsd))}</b> / ${esc(goUsd(w.totalUsd))}</span></div><div class="bar ${used >= 98 ? 'bad' : used >= 90 ? 'warn' : ''}"><i data-w="${used}"></i></div><div class="acc-sub">已用 ${esc(goUsd(w.usedUsd))} (${used.toFixed(1)}%) · ${num(w.accounts)} 个账号${b.unknownAccounts ? ` · 未知 ${num(b.unknownAccounts)}` : ''}${b.excludedAccounts ? ` · 停用/隔离 ${num(b.excludedAccounts)} 不计` : ''}</div></div>`;
+  }).join('') : '';
+  const detail = g.quotas.map((a) => `<div class="win"><b>${esc(a.name)}</b> <span class="badge ${a.fresh ? '' : 'warn'}">${a.fresh ? '数据新鲜' : '未知 / 旧数据'}</span>${['rolling','weekly','monthly'].map((k) => {
     const w = a.usage?.[k]; if (!w) return `<div class="acc-sub">${({ rolling:'5 小时', weekly:'周', monthly:'月' })[k]}：未知</div>`;
     return `<div class="acc-sub">${({ rolling:'5 小时', weekly:'周', monthly:'月' })[k]}已用 ${num(w.usedPercent)}% · 剩余 ${num(w.remainingPercent)}% · 重置 ${esc(fmtTime(w.resetsAt,true))}</div>`;
-  }).join('')}<div class="acc-sub">更新 ${esc(fmtTime(a.usageAt,true))}；多个 Key 可能共享同一订阅，不可相加。</div></div>`).join('');
+  }).join('')}<div class="acc-sub">更新 ${esc(fmtTime(a.usageAt,true))}；若多个 Key 共享同一订阅，汇总会重复计。</div></div>`).join('');
+  return (summary ? summary + '<div class="win-sep"></div>' : '') + detail;
 }
 async function resetCacheRate() {
   const provider = pool;
@@ -581,11 +621,12 @@ async function loadOverview() {
   const o = await api('GET', withPool('/api/overview'));
   const st = o.stats.total;
   $('#ov-egress-title').textContent = pool === 'opencode-go' ? '各固定出口路由 24 小时成功率（不是实测 IP）' : '各出口 IP 24 小时成功率';
-  $('#ov-quota-title').textContent = isFactory() ? 'Factory 额度与能力边界' : isX50() ? '50X 余额与能力边界（逐账号查看）' : isDeploy() ? 'Deploy 余额与能力边界' : pool === 'opencode-go' ? 'Go 订阅窗口（逐账号展示，共享额度不相加）' : isMistral() ? 'Mistral 套餐总额度（按工作区去重）' : '套餐窗口（按工作区去重）';
+  $('#ov-quota-title').textContent = isFactory() ? 'Factory 额度与能力边界' : isX50() ? '50X 余额与能力边界（逐账号查看）' : isDeploy() ? 'Deploy 余额与能力边界' : pool === 'opencode-go' ? 'Go 订阅额度汇总与逐账号窗口（$20 / $50 / $100）' : isMistral() ? 'Mistral 套餐总额度（按工作区去重）' : '套餐窗口（按工作区去重）';
   const okRate = st.r ? (st.s / Math.max(1, st.r - st.c)) : null;
   const ok = o.status.ok || 0;
   const cards = [
     ['账号', `${ok} / ${o.accounts}`, `可调度 / 总数${o.authFailed ? ` · ${o.authFailed} 个控制密钥失效` : ''}`],
+    ...(pool === 'opencode-go' ? goBudgetCards(o) : []),
     ...(pool !== 'opendesign' ? [] : o.windows).map((w) => [`${fmtDur(w.durationSeconds)}窗口剩余`, num(w.remaining), `共 ${num(w.limit)} · ${w.workspaces} 个工作区 · 已用 ${w.limit ? (w.used / w.limit * 100).toFixed(1) : 0}%`]),
     ...(pool !== 'opendesign' ? [] : [['钱包合计', '$' + o.walletUsd.toFixed(2), `${o.walletAccounts} 个工作区`]]),
     ...(pool === 'ollama' && o.ollamaAccounts ? [['Ollama 额度合计', '$' + o.ollamaCredits.toFixed(2), `${o.ollamaAccounts} 个账号（含赠送额度 + 已购额度，同一团队的 key 会重复计）`]] : []),
