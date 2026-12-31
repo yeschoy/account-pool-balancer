@@ -38,21 +38,59 @@ func (p *Pool) hotPoolSaturatedLocked(cfg *config.Config, a config.Account, now 
 	return false
 }
 
+func (p *Pool) hotPoolTargetSizeLocked(cfg *config.Config, cands []candidate, now time.Time) int {
+	target := cfg.Routing.HotPoolSize
+	if target <= 0 || target >= len(cands) {
+		return len(cands)
+	}
+	maxConc := cfg.Routing.HotPoolMaxConcurrency
+	maxRPM := cfg.Routing.HotPoolMaxRPM
+	if maxConc <= 0 && maxRPM <= 0 {
+		return target
+	}
+	var totalConc, totalRPM int
+	for _, c := range cands {
+		if maxConc > 0 {
+			totalConc += p.active[c.a.ID]
+		}
+		if maxRPM > 0 {
+			totalRPM += p.rpmLoadLocked(c.a.ID, now)
+		}
+	}
+	if maxConc > 0 {
+		if need := totalConc/maxConc + 1; need > target {
+			target = need
+		}
+	}
+	if maxRPM > 0 {
+		if need := totalRPM/maxRPM + 1; need > target {
+			target = need
+		}
+	}
+	if target > len(cands) {
+		return len(cands)
+	}
+	return target
+}
+
 // orderCandidatesLocked orders unbound candidates. When HotPoolSize is set,
-// unbound requests stay inside the first HotPoolSize healthy candidates
-// (ordered by priority, then config order) and only expand into standby
-// candidates one by one once every hot candidate reaches its concurrency or
-// RPM threshold. Already-bound sticky sessions never enter this function.
+// the active hot pool starts at HotPoolSize healthy candidates (ordered by
+// priority, then config order) and dynamically expands its target size from
+// the group's total 1-minute RPM and in-flight concurrency relative to the
+// per-account soft thresholds, balancing uniformly across all unsaturated
+// accounts in the active hot pool and contracting automatically as load drops.
+// Already-bound sticky sessions never enter this function.
 func (p *Pool) orderCandidatesLocked(cfg *config.Config, strategy, group string, cands []candidate, seats []routes.Seat, cursor int64, now time.Time) []int {
 	params := routes.Params{
 		LowShare:   cfg.Routing.LowShare,
 		SpentShare: cfg.Routing.SpentShare,
 		Cursor:     cursor,
 	}
-	hotN := cfg.Routing.HotPoolSize
-	if hotN <= 0 || hotN >= len(cands) {
+	baseN := cfg.Routing.HotPoolSize
+	if baseN <= 0 || baseN >= len(cands) {
 		return routes.Order(strategy, group, seats, params)
 	}
+	targetN := p.hotPoolTargetSizeLocked(cfg, cands, now)
 
 	base := make([]int, len(cands))
 	singlePrio := true
@@ -85,8 +123,8 @@ func (p *Pool) orderCandidatesLocked(cfg *config.Config, strategy, group string,
 		return out
 	}
 
-	hot := base[:hotN]
-	standby := base[hotN:]
+	hot := base[:targetN]
+	standby := base[targetN:]
 
 	hotReady := make([]int, 0, len(hot))
 	hotBusy := make([]int, 0, len(hot))
@@ -106,9 +144,9 @@ func (p *Pool) orderCandidatesLocked(cfg *config.Config, strategy, group string,
 		return out
 	}
 
-	// All initial hot accounts are saturated: expand incrementally through
-	// standby accounts in deterministic order so the active working set grows
-	// by one account at a time and contracts automatically as load drops.
+	// Fallback when every account in the dynamic hot pool is already saturated
+	// (e.g., per-account hard limits lower than the global soft thresholds):
+	// spill into remaining standby accounts before reusing saturated ones.
 	standbyReady := make([]int, 0, len(standby))
 	standbyBusy := make([]int, 0, len(standby))
 	for _, idx := range standby {

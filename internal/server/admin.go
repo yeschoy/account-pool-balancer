@@ -616,7 +616,7 @@ func (s *Server) accountViews(cfg *config.Config) []accountView {
 				}
 			}
 		}
-		if q := snaps[a.ID]; q != nil && (q.WorkspaceID != "" || !q.PlanAt.IsZero() || q.LastError != "" || !q.CatalogAt.IsZero() || q.Ollama != nil || q.Mistral != nil || q.Factory != nil || q.X50 != nil || q.ALTAPI != nil) {
+		if q := snaps[a.ID]; q != nil && (q.WorkspaceID != "" || !q.PlanAt.IsZero() || q.LastError != "" || !q.CatalogAt.IsZero() || q.OpenCode != nil || q.Ollama != nil || q.Mistral != nil || q.Factory != nil || q.X50 != nil || q.ALTAPI != nil) {
 			v.Quota = q
 			switch a.Provider {
 			case config.ProviderOpenDesign:

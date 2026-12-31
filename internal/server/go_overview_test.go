@@ -94,3 +94,33 @@ func TestGoOverviewEndpointIncludesBudget(t *testing.T) {
 		t.Fatalf("unexpected default env budget: %+v", b)
 	}
 }
+
+func TestGoOverviewIncludesOpenCodeQuotaWithoutCatalogAt(t *testing.T) {
+	e := newGoGatewayEnv(t)
+	now := time.Now()
+	e.s.quota.Forget("go2")
+	e.s.quota.Load(map[string]*quota.Snapshot{
+		"go1": {
+			OpenCode: &opencode.State{
+				UsageAt: now.Add(-1 * time.Minute),
+				Usage: opencode.Usage{
+					"rolling": {Status: "ok", UsedPercent: 10, RemainingPercent: 90, ResetsAt: now.Add(3 * time.Hour)},
+					"weekly":  {Status: "ok", UsedPercent: 20, RemainingPercent: 80, ResetsAt: now.Add(24 * time.Hour)},
+					"monthly": {Status: "ok", UsedPercent: 30, RemainingPercent: 70, ResetsAt: now.Add(72 * time.Hour)},
+				},
+			},
+		},
+	})
+	r := httptest.NewRequest("GET", "/api/overview?provider=opencode-go", nil)
+	w := httptest.NewRecorder()
+	e.s.apiOverview(w, r)
+	var got struct {
+		Go goOverview `json:"go"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	if got.Go.Budget.FreshAccounts != 1 || got.Go.Budget.Rolling.TotalUSD != 20 {
+		t.Fatalf("expected g1 without CatalogAt to be counted in budget, got %+v", got.Go.Budget)
+	}
+}
