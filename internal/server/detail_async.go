@@ -181,7 +181,7 @@ func (s *Server) buildDetail(in detailInput) {
 		}
 	}
 	capturedBody := in.reqBody
-	if provider == config.ProviderOpenCodeGo {
+	if provider == config.ProviderOpenCodeGo || provider == config.ProviderTencentCloudMaaS {
 		d.RequestHeaders = maskHeaders(cfg, goPrivateHeaders(in.reqHeader))
 		redactSession()
 		d.ResponseHeaders = maskHeaders(cfg, goPrivateHeaders(in.respHeader))
@@ -199,7 +199,7 @@ func (s *Server) buildDetail(in detailInput) {
 	d.RequestBody, reqCut = maskBody(cfg, capturedBody, in.max)
 	d.RequestBodyTruncated = d.RequestBodyTruncated || reqCut
 	respBody := in.respBody
-	if provider == config.ProviderOpenCodeGo {
+	if provider == config.ProviderOpenCodeGo || provider == config.ProviderTencentCloudMaaS {
 		respBody = goPrivateBody(respBody)
 	} else if provider == config.ProviderTokenHarbor || config.IsMistralFamily(provider) || config.NativeGateway(provider) {
 		respBody = thPrivateBody(respBody, in.identities)

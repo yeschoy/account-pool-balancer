@@ -224,6 +224,9 @@ func (c *Config) InferenceBase(a Account, protocol string) string {
 	if a.Provider == ProviderModelStudio {
 		return c.ModelStudioInferenceBase(a, protocol)
 	}
+	if a.Provider == ProviderTencentCloudMaaS {
+		return c.TencentCloudMaaS.InferenceBase(protocol)
+	}
 	if a.Provider == ProviderFactory {
 		base := c.Factory.EffectiveInferenceBase()
 		switch protocol {
@@ -245,6 +248,10 @@ func (c *Config) InferenceBase(a Account, protocol string) string {
 func (c *Config) ForProvider(provider string) *Config {
 	var r *Routing
 	switch provider {
+	case ProviderTencentCloudMaaS:
+		out := *c
+		out.Routing, out.Quota, out.Pricing = c.TencentCloudMaaS.EffectiveRouting(), c.TencentCloudMaaS.EffectiveQuota(), c.TencentCloudMaaS.EffectivePricing()
+		return &out
 	case ProviderX50:
 		out := *c
 		out.Routing, out.Quota, out.Pricing = c.X50.EffectiveRouting(), c.X50.EffectiveQuota(), c.X50.EffectivePricing()

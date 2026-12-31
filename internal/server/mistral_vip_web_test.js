@@ -31,7 +31,7 @@ const settings = { revision: 1, upstream: {}, routing: { strategy: 'smart', sess
 const calls = [];
 const c = {
   $: node, $$: () => [], pool: 'mistral-vip', settingsCache: null, errRules: [], retRules: [], priceRows: [], POOL_LABEL: { mistral: 'Mistral', 'mistral-vip': 'Mistral VIP' },
-  isFactory() { return false; }, isMistral() { return c.pool === 'mistral' || c.pool === 'mistral-vip'; }, isALTapi() { return false; }, isDeploy() { return false; }, isX50() { return false; }, isModelStudio() { return false; }, isTokenHarbor() { return false; }, isOpenCode() { return false; },
+  isFactory() { return false; }, isMistral() { return c.pool === 'mistral' || c.pool === 'mistral-vip'; }, isALTapi() { return false; }, isDeploy() { return false; }, isX50() { return false; }, isModelStudio() { return false; }, isTencentCloudMaaS() { return false; }, isTokenHarbor() { return false; }, isOpenCode() { return false; },
   withPool(p) { return p + '?provider=' + c.pool; }, clone: structuredClone, esc: String, renderRules() {}, renderPrices() {}, readPricing() { return { models: [] }; }, toasts: [], toast(m) { c.toasts.push(m); },
   renderForm() {},
   api: async (method, url, body) => {

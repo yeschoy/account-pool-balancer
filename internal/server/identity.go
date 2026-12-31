@@ -22,7 +22,8 @@ type Identity struct {
 	KeyType         string // session_id, parent_session, prompt_cache_key, previous_response_id, …
 	Confidence      string // explicit | fallback | none
 	Fingerprint     string
-	UpstreamSession string // Go-only opaque session; never logged
+	UpstreamSession string // Go / TencentCloud MaaS opaque session; never logged
+	SessionHeader   string // TencentCloud MaaS X-Session-ID header; never logged
 }
 
 // Headers new-api passes through, in priority order: parents first so a

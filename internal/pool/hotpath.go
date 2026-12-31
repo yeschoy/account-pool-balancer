@@ -47,7 +47,8 @@ func (p *Pool) mistralHitLocked(cfg *config.Config, req Request, now time.Time) 
 // without scanning every account in the group under Pool.mu. Invalidation,
 // policy-paused reporting, overflow and busy-fallback stay on the full path.
 func (p *Pool) openCodeGoHitLocked(cfg *config.Config, req Request, forceOverflow bool, now time.Time) (*Lease, error, bool) {
-	if cfg.GroupPool(req.Group) != config.ProviderOpenCodeGo {
+	poolProvider := cfg.GroupPool(req.Group)
+	if !cacheAffinityProvider(poolProvider) {
 		return nil, nil, false
 	}
 	sticky := (cfg.Routing.Sticky || req.RequireBinding) && req.Affinity != ""
@@ -57,7 +58,7 @@ func (p *Pool) openCodeGoHitLocked(cfg *config.Config, req Request, forceOverflo
 			return nil, nil, false
 		}
 		a, ok := cfg.Account(b.accountID)
-		if !ok || a.Provider != config.ProviderOpenCodeGo || a.Group != req.Group || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
+		if !ok || a.Provider != poolProvider || a.Group != req.Group || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
 			return nil, nil, false
 		}
 		if req.RequireBinding && b.source != "" && b.source != quota.ResponseBindingSource(cfg, a) {
@@ -91,7 +92,7 @@ func (p *Pool) openCodeGoHitLocked(cfg *config.Config, req Request, forceOverflo
 			return nil, nil, false
 		}
 		a, ok := cfg.Account(b.accountID)
-		if !ok || a.Provider != config.ProviderOpenCodeGo || a.Group != req.Group || b.cacheSource != quota.OpenCodeSource(cfg, a) || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
+		if !ok || a.Provider != poolProvider || a.Group != req.Group || b.cacheSource != cacheSourceFor(cfg, a) || p.unavailableLocked(cfg, a, req.Model, now) != "" || p.healthExcludedLocked(cfg, a.ID, now) {
 			return nil, nil, false
 		}
 		if admitted, _, _ := p.admitLocked(cfg, a, now); admitted {

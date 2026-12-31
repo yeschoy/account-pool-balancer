@@ -412,6 +412,10 @@ func poolPathOK(provider, path string) bool {
 		// translated into a protocol the upstream does not speak. The model
 		// listing is a real catalogue endpoint and is served too.
 		return path == "/v1/chat/completions" || path == "/v1/messages" || path == "/v1/models"
+	case config.ProviderTencentCloudMaaS:
+		// Tencent Cloud TokenHub natively serves Chat Completions, Responses,
+		// Anthropic Messages, and Models (product/1300/78941).
+		return path == "/v1/chat/completions" || path == "/v1/responses" || path == "/v1/messages" || path == "/v1/models"
 	case config.ProviderPerch:
 		return perchPath(path)
 	case config.ProviderRiver:
@@ -646,13 +650,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			s.mistralCacheRange.record(lg, prompt, ended)
 		}
-		if (rec.Provider == config.ProviderOpenCodeGo || rec.Provider == config.ProviderTokenHarbor || config.NativeGateway(rec.Provider)) && result == "failed" && len(rec.Attempts) == 0 && (rec.Provider != config.ProviderX50 || cfg.X50.ErrorsEnabled()) {
+		if (rec.Provider == config.ProviderOpenCodeGo || rec.Provider == config.ProviderTencentCloudMaaS || rec.Provider == config.ProviderTokenHarbor || config.NativeGateway(rec.Provider)) && result == "failed" && len(rec.Attempts) == 0 && (rec.Provider != config.ProviderX50 || cfg.X50.ErrorsEnabled()) && (rec.Provider != config.ProviderTencentCloudMaaS || cfg.TencentCloudMaaS.ErrorsEnabled()) {
 			s.logs.Append("errors", rec.TS, errorLog{TS: rec.TS, RequestID: rid, Provider: rec.Provider, ClientKeyID: rec.ClientKeyID, ClientKeyName: rec.ClientKeyName, AccountID: rec.AccountID, AccountName: rec.AccountName, Model: rec.Model, Status: status, Category: rec.ErrorCategory, Terminal: "local_block", Origin: "local", Egress: rec.Proxy, Reason: rec.Provider + " gateway blocked " + rec.ErrorCategory, MatchedBy: "gateway", HealthAction: "none", RetryDecision: "stop"})
 		}
 		if rec.cacheAudit != nil {
 			rec.cacheAudit.done.Store(true)
 		}
-		if rec.Provider != config.ProviderX50 || cfg.X50.RequestsEnabled() {
+		if (rec.Provider != config.ProviderX50 || cfg.X50.RequestsEnabled()) && (rec.Provider != config.ProviderTencentCloudMaaS || cfg.TencentCloudMaaS.RequestsEnabled()) {
 			s.logs.Append("requests", rec.TS, rec)
 		}
 		if cw != nil && detailEnabled && ((rec.Provider != config.ProviderTokenHarbor && !config.NativeGateway(rec.Provider)) || result != "failed" || len(rec.failureDetails) == 0) {
@@ -713,16 +717,18 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	rootCfg := cfg
 	cfg = rootCfg.ForProvider(rec.Provider)
 	rec.Selector = cfg.Routing.Strategy
-	if config.IsMistralFamily(rec.Provider) {
+	if config.IsMistralFamily(rec.Provider) || rec.Provider == config.ProviderTencentCloudMaaS {
 		rec.ClientRequestHeaders, rec.ClientSessionHeaderStatus, rec.ClientRequestHeadersTruncated = mistralClientRequestHeaders(cfg, r.Header)
 	}
-	if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
+	if rec.Provider == config.ProviderTokenHarbor || rec.Provider == config.ProviderTencentCloudMaaS || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
 		if rec.Provider == config.ProviderFactory {
 			detailEnabled = cfg.Factory.DetailLog
 		} else if rec.Provider == config.ProviderX50 {
 			detailEnabled = cfg.X50.DetailLog
 		} else if rec.Provider == config.ProviderDeploy {
 			detailEnabled = cfg.Deploy.DetailLog
+		} else if rec.Provider == config.ProviderTencentCloudMaaS {
+			detailEnabled = cfg.TencentCloudMaaS.DetailLog
 		} else if rec.Provider == config.ProviderTokenHarbor {
 			detailEnabled = cfg.TokenHarbor.DetailLog
 		} else {
@@ -753,7 +759,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		finish(503, "failed")
 		return
 	}
-	if rec.Provider == config.ProviderOpenCodeGo || rec.Provider == config.ProviderTokenHarbor {
+	if rec.Provider == config.ProviderOpenCodeGo || rec.Provider == config.ProviderTokenHarbor || rec.Provider == config.ProviderTencentCloudMaaS {
 		rec.ClientFamily = goClientFamily(r.Header, nil)
 	}
 	if !poolPathOK(rec.Provider, r.URL.Path) {
@@ -842,7 +848,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		finish(499, "client_cancelled")
 		return
 	}
-	obj, err := parseRoutingBodyWithHistory(body, rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider), !config.IsMistralFamily(rec.Provider) && rec.Provider != config.ProviderOpenCodeGo)
+	obj, err := parseRoutingBodyWithHistory(body, rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider), !config.IsMistralFamily(rec.Provider) && rec.Provider != config.ProviderOpenCodeGo && rec.Provider != config.ProviderTencentCloudMaaS)
 	if err != nil {
 		if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
 			redactionObject, _ := parseRequestBody(body) // identity removal only; never used for admission
@@ -888,6 +894,21 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body = prepared
+	}
+	if rec.Provider == config.ProviderTencentCloudMaaS {
+		if _, hasAlias := obj["promptCacheKey"]; hasAlias {
+			prepared, aliasErr := normalizeTencentCloudCacheAlias(body, r.URL.Path)
+			if aliasErr == nil && !bytes.Equal(prepared, body) {
+				obj, aliasErr = parseRoutingBodyWithHistory(prepared, false, false)
+			}
+			if aliasErr != nil {
+				rec.ErrorCategory = "request"
+				writeLocalError(w, proto, 400, "invalid_request_error", "invalid_request", aliasErr.Error(), 0)
+				finish(400, "failed")
+				return
+			}
+			body = prepared
+		}
 	}
 	if rec.Provider == config.ProviderDeploy && r.URL.Path == "/v1/chat/completions" {
 		body = deployWithCachePreference(body, cfg.Deploy.EffectiveCachePreference())
@@ -957,7 +978,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			rec.Model = rec.factoryPlan.model
 		}
 	}
-	if !config.IsOpenCode(rec.Provider) && rec.Provider != config.ProviderTokenHarbor && !config.IsMistralFamily(rec.Provider) && rec.Provider != config.ProviderOllama && !config.NativeGateway(rec.Provider) {
+	if !config.IsOpenCode(rec.Provider) && rec.Provider != config.ProviderTokenHarbor && rec.Provider != config.ProviderTencentCloudMaaS && !config.IsMistralFamily(rec.Provider) && rec.Provider != config.ProviderOllama && !config.NativeGateway(rec.Provider) {
 		s.quota.NoteModel(rec.Model)
 	} // OpenCode must not feed OpenDesign preflight coverage
 	identityScope := ck.Group
@@ -966,6 +987,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	var ident Identity
 	cacheAffinity := ""
+	tcmaasSessionTrackKey, tcmaasBaseSessionID := "", ""
 	if rec.Provider == config.ProviderOpenCodeGo {
 		ident, cacheAffinity, rec.CacheHintSource = s.goIdentity(cfg, identityScope, r.Header, obj)
 		ident.UpstreamSession = s.goUpstreamSession(cfg, identityScope, r.Header, obj, ident)
@@ -978,6 +1000,17 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		rec.ClientFamily = goClientFamily(r.Header, obj)
 		rec.CacheControl = bytes.Contains(body, []byte(`"cache_control"`))
+	} else if rec.Provider == config.ProviderTencentCloudMaaS {
+		tcPlan := s.tencentCloudMaaSIdentity(cfg, identityScope, r.Header, obj, rid)
+		ident, cacheAffinity, rec.CacheHintSource = tcPlan.ident, tcPlan.cacheAffinity, tcPlan.cacheHintSource
+		tcmaasSessionTrackKey, tcmaasBaseSessionID = tcPlan.sessionTrackKey, tcPlan.baseSessionID
+		rec.ClientFamily = goClientFamily(r.Header, obj)
+		rec.CacheControl = bytes.Contains(body, []byte(`"cache_control"`))
+		if cfg.TencentCloudMaaS.EffectiveInjectPromptCacheKey() && !tcPlan.hasBodyCacheKey && tcPlan.promptCacheKey != "" {
+			if r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/responses" || (r.URL.Path == "/v1/messages" && cfg.TencentCloudMaaS.InjectPromptCacheKeyOnMessages) {
+				body = injectTencentCloudPromptCacheKey(body, tcPlan.promptCacheKey)
+			}
+		}
 	} else if rec.Provider == config.ProviderTokenHarbor || rec.Provider == config.ProviderFactory {
 		rec.ClientFamily = goClientFamily(r.Header, obj)
 		if rec.factoryPlan != nil && rec.factoryPlan.trustedPrompt {
@@ -1096,6 +1129,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	firstAccount := ""
 	var last *attemptResult
 	strippedTools := 0
+	tcmaasSessionRebuilds := 0
 	maxAttempts := rootCfg.ForProvider(keyPool(rootCfg, ck)).Routing.MaxAccounts
 	if owner.enabled {
 		maxAttempts = 1
@@ -1306,7 +1340,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			rec.UpstreamRequestID = upstreamRequestID(res.header, acct.Provider)
 			rec.Attempts = append(rec.Attempts, att)
 			if res.result == "success" {
-				if acct.Provider == config.ProviderOpenCodeGo {
+				if acct.Provider == config.ProviderOpenCodeGo || acct.Provider == config.ProviderTencentCloudMaaS {
 					s.pool.RememberCache(cfg, cacheAffinity, acct.ID, rec.Model)
 				}
 				s.pool.Sample(acct.ID, true)
@@ -1345,6 +1379,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 				i--
 				continue
 			}
+		}
+		if acct.Provider == config.ProviderTencentCloudMaaS && cfg.TencentCloudMaaS.EffectiveInjectSessionHeader() && tcmaasSessionRebuilds < 1 && tcmaasSessionTrackKey != "" && tcmaasBaseSessionID != "" && isTencentCloudSessionExpired(res) {
+			nextSess, _ := s.tcmaasSessions.rotate(tcmaasSessionTrackKey, tcmaasBaseSessionID, time.Now())
+			ident.SessionHeader = nextSess
+			tcmaasSessionRebuilds++
+			i--
+			continue
 		}
 		if stateful || !ev.switchAccount || i+1 >= maxAttempts {
 			break
@@ -1911,6 +1952,9 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	}
 
 	var ocFrom, ocTo opencode.Protocol
+	if acct.Provider == config.ProviderTencentCloudMaaS {
+		res.upstreamSession = ident.UpstreamSession
+	}
 	if acct.Provider == config.ProviderOpenCodeGo {
 		res.upstreamSession = ident.UpstreamSession
 		err := s.ensureGoEgress(actx, cfg, acct, false)
@@ -2026,7 +2070,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	// the caller names a model by the pool's public name (a base model when
 	// several accounts serve it under their own ids); this account may only
 	// know it by one of its own, so translate before sending
-	if acct.Provider != config.ProviderTokenHarbor && !config.IsMistralFamily(acct.Provider) && !config.NativeGateway(acct.Provider) && !config.IsOpenCode(acct.Provider) {
+	if acct.Provider != config.ProviderTokenHarbor && acct.Provider != config.ProviderTencentCloudMaaS && !config.IsMistralFamily(acct.Provider) && !config.NativeGateway(acct.Provider) && !config.IsOpenCode(acct.Provider) {
 		body = s.upstreamBody(cfg, acct.ID, rec.Model, body)
 	}
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(actx, trace), http.MethodPost, target, bytes.NewReader(body))
@@ -2059,6 +2103,11 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 			req.Header.Set("X-Opencode-Session", ident.UpstreamSession)
 		}
 	}
+	if acct.Provider == config.ProviderTencentCloudMaaS {
+		if cfg.TencentCloudMaaS.EffectiveInjectSessionHeader() && ident.SessionHeader != "" {
+			req.Header.Set("X-Session-ID", ident.SessionHeader)
+		}
+	}
 	req.Header.Set("Authorization", "Bearer "+acct.RuntimeKey)
 	switch acct.Provider {
 	case config.ProviderOpenCodeZen, config.ProviderOpenCodeGo:
@@ -2086,11 +2135,10 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 		// Ollama's /v1/messages explicitly refuses x-api-key on its own, and
 		// Modal authenticates a proxy token in Authorization only: neither
 		// wants the Anthropic header, so never send it
-	case config.ProviderModelStudio:
-		// The Anthropic-compatible endpoint authenticates with x-api-key
-		// (measured 2026-11-11: Bearer is not honoured there). A client that
-		// sent its own Authorization would otherwise hand the upstream a
-		// second, foreign credential, so it is dropped with the swap.
+	case config.ProviderModelStudio, config.ProviderTencentCloudMaaS:
+		// Anthropic-compatible /v1/messages authenticates with x-api-key.
+		// Drop Authorization when switching to x-api-key so no foreign or
+		// duplicate credential is sent.
 		if proto == "anthropic" {
 			req.Header.Del("Authorization")
 			req.Header.Set("X-Api-Key", acct.RuntimeKey)
@@ -2159,6 +2207,8 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 		client = s.x50HTTPClient(cfg, acct.ProxyURL)
 	} else if acct.Provider == config.ProviderDeploy {
 		client = s.deployHTTPClient(cfg, acct.ProxyURL)
+	} else if acct.Provider == config.ProviderTencentCloudMaaS {
+		client = s.tcmaasHTTPClient(cfg, acct.ProxyURL)
 	} else if config.IsOpenCode(acct.Provider) {
 		client = s.openCodeHTTPClient(cfg, acct.Provider, acct.ProxyURL)
 	} else {
@@ -2536,7 +2586,9 @@ func scanUsage(m map[string]any, u *usage) {
 	set(&u.out, intField(us, "completion_tokens"))
 	set(&u.out, intField(us, "output_tokens"))
 	set(&u.cached, intField(us, "cache_read_input_tokens"))
+	set(&u.cached, intField(us, "cache_read_tokens"))
 	set(&u.cacheWrite, intField(us, "cache_creation_input_tokens"))
+	set(&u.cacheWrite, intField(us, "cache_write_tokens"))
 	for _, k := range []string{"prompt_tokens_details", "input_tokens_details"} {
 		if d, ok := us[k].(map[string]any); ok {
 			set(&u.cached, intField(d, "cached_tokens"))
@@ -3164,6 +3216,9 @@ func (s *Server) filterModels(cfg *config.Config, group string, entry modelsEntr
 			if provider == config.ProviderDeploy && (snap == nil || snap.CatalogSource != quota.ResponseBindingSource(cfg, a) || !snap.DeployDiagnosis(now, time.Duration(cfg.Deploy.EffectiveQuota().StaleSec)*time.Second).CatalogFresh) {
 				continue
 			}
+			if provider == config.ProviderTencentCloudMaaS && (snap == nil || snap.CatalogSource != quota.ResponseBindingSource(cfg, a) || !snap.TencentCloudMaaSDiagnosis(now, time.Duration(cfg.TencentCloudMaaS.EffectiveQuota().StaleSec)*time.Second).CatalogFresh) {
+				continue
+			}
 			if ms := snap.PublicModels(now); ms != nil {
 				entry.expiresAt = minModelsExpiry(entry.expiresAt, snap.CatalogAt.Add(24*time.Hour))
 				if provider == config.ProviderX50 {
@@ -3171,6 +3226,9 @@ func (s *Server) filterModels(cfg *config.Config, group string, entry modelsEntr
 				}
 				if provider == config.ProviderDeploy {
 					entry.expiresAt = minModelsExpiry(entry.expiresAt, snap.CatalogAt.Add(time.Duration(cfg.Deploy.EffectiveQuota().StaleSec)*time.Second))
+				}
+				if provider == config.ProviderTencentCloudMaaS {
+					entry.expiresAt = minModelsExpiry(entry.expiresAt, snap.CatalogAt.Add(time.Duration(cfg.TencentCloudMaaS.EffectiveQuota().StaleSec)*time.Second))
 				}
 				known = true
 				for _, m := range ms {
@@ -3272,6 +3330,8 @@ func (s *Server) fetchModels(ctx context.Context, cfg *config.Config, group stri
 			client = s.x50HTTPClient(cfg, a.ProxyURL)
 		} else if a.Provider == config.ProviderDeploy {
 			client = s.deployHTTPClient(cfg, a.ProxyURL)
+		} else if a.Provider == config.ProviderTencentCloudMaaS {
+			client = s.tcmaasHTTPClient(cfg, a.ProxyURL)
 		}
 		if a.Provider == config.ProviderOllama {
 			client = egressid.OllamaClient(client)

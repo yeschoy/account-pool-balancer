@@ -7,21 +7,38 @@ import (
 	"account-pool-balancer/internal/quota"
 )
 
-// RememberCache records successful Go cache affinity in the existing bounded
-// LRU. It is deliberately not server-side response state and is not persisted.
+func cacheAffinityProvider(provider string) bool {
+	return provider == config.ProviderOpenCodeGo || provider == config.ProviderTencentCloudMaaS
+}
+
+func cacheSourceFor(cfg *config.Config, a config.Account) string {
+	switch a.Provider {
+	case config.ProviderOpenCodeGo:
+		return quota.OpenCodeSource(cfg, a)
+	case config.ProviderTencentCloudMaaS:
+		return quota.TencentCloudMaaSSource(cfg, a)
+	default:
+		return ""
+	}
+}
+
+// RememberCache records successful prompt-cache affinity in the pool's bounded
+// LRU for OpenCode Go and TencentCloud MaaS. It is not server-side response
+// state and is not persisted across restarts.
 func (p *Pool) RememberCache(cfg *config.Config, key, accountID, model string) {
 	if key == "" {
 		return
 	}
 	a, ok := cfg.Account(accountID)
-	if !ok || a.Provider != config.ProviderOpenCodeGo {
+	if !ok || !cacheAffinityProvider(a.Provider) {
 		return
 	}
+	src := cacheSourceFor(cfg, a)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
 	if old := p.getBindingLocked(key, now); old != nil {
-		if prev, ok := cfg.Account(old.accountID); ok && old.cacheSource == quota.OpenCodeSource(cfg, prev) && p.unavailableLocked(cfg, prev, model, now) == "" {
+		if prev, ok := cfg.Account(old.accountID); ok && old.cacheSource == cacheSourceFor(cfg, prev) && p.unavailableLocked(cfg, prev, model, now) == "" {
 			if old.accountID == accountID {
 				old.expiresAt = now.Add(ttl(cfg, false))
 				p.moveBindingLocked(old)
@@ -32,8 +49,15 @@ func (p *Pool) RememberCache(cfg *config.Config, key, accountID, model string) {
 	p.deleteBindingLocked(key)
 	p.expireBindingsLocked(now, 16)
 	budget, limit := p.sharedLRU, maxBindings
-	if p.goCapacity > 0 {
-		budget, limit = p.goLRU, p.goCapacity
+	switch a.Provider {
+	case config.ProviderOpenCodeGo:
+		if p.goCapacity > 0 {
+			budget, limit = p.goLRU, p.goCapacity
+		}
+	case config.ProviderTencentCloudMaaS:
+		if p.tcmaasCapacity > 0 {
+			budget, limit = p.tcmaasLRU, p.tcmaasCapacity
+		}
 	}
 	if budget.Len() >= limit {
 		if p.cacheBindings == 0 {
@@ -52,7 +76,17 @@ func (p *Pool) RememberCache(cfg *config.Config, key, accountID, model string) {
 		p.deleteBindingLocked(victim)
 	}
 	p.gen++
-	b := &binding{key: key, accountID: accountID, goPool: true, cache: true, cacheSource: quota.OpenCodeSource(cfg, a), confirmed: true, expiresAt: now.Add(ttl(cfg, false)), generation: p.gen}
+	b := &binding{
+		key:         key,
+		accountID:   accountID,
+		goPool:      a.Provider == config.ProviderOpenCodeGo,
+		tcmaasPool:  a.Provider == config.ProviderTencentCloudMaaS,
+		cache:       true,
+		cacheSource: src,
+		confirmed:   true,
+		expiresAt:   now.Add(ttl(cfg, false)),
+		generation:  p.gen,
+	}
 	p.addBindingLocked(b, false)
 	p.trimBindingsLocked()
 }

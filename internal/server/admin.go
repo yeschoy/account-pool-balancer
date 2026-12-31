@@ -509,7 +509,8 @@ type accountView struct {
 	ModelStudioQuotaNote  string                 `json:"modelStudioQuotaNote,omitempty"`
 	Factory               *quota.FactoryState    `json:"factory,omitempty"`
 	FactoryUsage          *factoryUsageAccount   `json:"factoryUsage,omitempty"`
-	Deploy                *quota.DeployDiagnosis `json:"deploy,omitempty"`
+	Deploy                *quota.DeployDiagnosis           `json:"deploy,omitempty"`
+	TencentCloudMaaS      *quota.TencentCloudMaaSDiagnosis `json:"tencentCloudMaaS,omitempty"`
 	// FactoryOAuth marks an account created by the WorkOS device login. Its
 	// access token is not shown through the generic key copy.
 	FactoryOAuth         bool      `json:"factoryOAuth,omitempty"`
@@ -591,6 +592,9 @@ func (s *Server) accountViews(cfg *config.Config) []accountView {
 		if a.Provider == config.ProviderDeploy {
 			v.Deploy = snaps[a.ID].DeployDiagnosis(now, time.Duration(cfg.ForProvider(a.Provider).Quota.StaleSec)*time.Second)
 		}
+		if a.Provider == config.ProviderTencentCloudMaaS {
+			v.TencentCloudMaaS = snaps[a.ID].TencentCloudMaaSDiagnosis(now, time.Duration(cfg.ForProvider(a.Provider).Quota.StaleSec)*time.Second)
+		}
 		if a.Provider == config.ProviderModelStudio {
 			v.ModelStudioPlan = cfg.ModelStudioPlan(a)
 			// Credits are unknowable from an inference key (see
@@ -658,6 +662,9 @@ func (s *Server) accountViews(cfg *config.Config) []accountView {
 			case config.ProviderModelStudio:
 				// only the catalogue is read; Credits stay unknown
 				v.QuotaFresh = q.FreshCatalog(now, time.Duration(cfg.ForProvider(a.Provider).Quota.StaleSec)*time.Second)
+			case config.ProviderTencentCloudMaaS:
+				// Catalogue & auth are verified via /v1/models; balance stays explicitly unknown.
+				v.QuotaFresh = false
 			case config.ProviderModal:
 				// no quota endpoint: the Endpoint catalogue is all that is read
 				v.QuotaFresh = q.FreshCatalog(now, time.Duration(cfg.Quota.StaleSec)*time.Second)
@@ -1055,6 +1062,26 @@ func (s *Server) apiAccountAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]any{"ok": err == nil, "quotaRefreshed": fresh, "identityRefreshed": err == nil, "message": message, "factory": q.Factory})
 			return
 		}
+		if a.Provider == config.ProviderTencentCloudMaaS {
+			current := s.cfg.Get()
+			next, exists := current.Account(id)
+			q := s.quota.Get(id)
+			if !exists || quota.ResponseBindingSource(cfg, a) != quota.ResponseBindingSource(current, next) || q == nil || q.CatalogSource != quota.ResponseBindingSource(current, next) {
+				apiError(w, http.StatusConflict, errors.New("腾讯云 TokenHub 账号来源已变化，请重新检测"))
+				return
+			}
+			if err != nil {
+				apiError(w, http.StatusBadGateway, errors.New("腾讯云 TokenHub 目录检测失败："+err.Error()))
+				return
+			}
+			if q.CatalogAt.Before(started) {
+				apiError(w, http.StatusConflict, errors.New("本次目录检测未完成，旧目录不代表本次成功"))
+				return
+			}
+			s.metaDirty.Store(true)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tencentCloudMaaS": q.TencentCloudMaaSDiagnosis(time.Now(), time.Duration(current.ForProvider(a.Provider).Quota.StaleSec)*time.Second)})
+			return
+		}
 		if a.Provider == config.ProviderDeploy {
 			current := s.cfg.Get()
 			next, exists := current.Account(id)
@@ -1214,6 +1241,8 @@ func (s *Server) apiTestAccount(w http.ResponseWriter, r *http.Request) {
 		client = s.x50HTTPClient(cfg, a.ProxyURL)
 	} else if a.Provider == config.ProviderDeploy {
 		client = s.deployHTTPClient(cfg, a.ProxyURL)
+	} else if a.Provider == config.ProviderTencentCloudMaaS {
+		client = s.tcmaasHTTPClient(cfg, a.ProxyURL)
 	}
 	if a.Provider == config.ProviderOllama {
 		client = egressid.OllamaClient(client)
@@ -1258,6 +1287,16 @@ func (s *Server) apiTestAccount(w http.ResponseWriter, r *http.Request) {
 			if a.Provider == config.ProviderDeploy {
 				out["quota"] = map[string]any{"state": "not-connected", "reason": quota.DeployQuotaReason, "hint": quota.DeployQuotaHint}
 			}
+		}
+		if a.Provider == config.ProviderTencentCloudMaaS {
+			ids := make([]string, 0, len(body.Data))
+			for _, m := range body.Data {
+				if m.ID != "" {
+					ids = append(ids, m.ID)
+				}
+			}
+			out["runtime"] = map[string]any{"ok": resp.StatusCode == 200 && len(body.Data) > 0, "status": resp.StatusCode, "models": len(body.Data), "modelIds": ids, "ms": time.Since(t0).Milliseconds()}
+			out["quota"] = map[string]any{"state": quota.TencentCloudMaaSQuotaNotConnected, "reason": quota.TencentCloudMaaSQuotaReason}
 		}
 	}
 	if a.Provider == config.ProviderX50 {
@@ -1313,6 +1352,11 @@ func (s *Server) apiTestAccount(w http.ResponseWriter, r *http.Request) {
 				model = s.firstCatalogModel(a)
 				if model == "" {
 					model = "qwen3.8-flash"
+				}
+			case config.ProviderTencentCloudMaaS:
+				model = s.firstCatalogModel(a)
+				if model == "" {
+					model = config.TencentCloudMaaSDefaultModel
 				}
 			case config.ProviderModal, config.ProviderTokenHarbor:
 				// Use the account catalog, never guess a model for these pools.
@@ -1740,7 +1784,8 @@ type settingsDoc struct {
 	OpenCode    *config.OpenCode     `json:"opencode,omitempty"`
 	TokenHarbor *tokenHarborSettings `json:"tokenHarbor,omitempty"`
 	Mistral     *config.Mistral      `json:"mistral,omitempty"`
-	ModelStudio *modelStudioSettings `json:"modelStudio,omitempty"`
+	ModelStudio      *modelStudioSettings      `json:"modelStudio,omitempty"`
+	TencentCloudMaaS *tencentCloudMaaSSettings `json:"tencentCloudMaaS,omitempty"`
 	X50         *x50Settings         `json:"x50,omitempty"`
 	Factory     *config.Factory      `json:"factory,omitempty"`
 	Deploy      *deploySettings      `json:"deploy,omitempty"`
@@ -1766,6 +1811,22 @@ type deploySettings struct {
 	CachePreference *int   `json:"cachePreference,omitempty"`
 	QuotaState      string `json:"quotaState,omitempty"`
 	QuotaReason     string `json:"quotaReason,omitempty"`
+}
+
+type tencentCloudMaaSSettings struct {
+	BaseURL                        string `json:"baseUrl"`
+	AnthropicBaseURL               string `json:"anthropicBaseUrl"`
+	ModelSyncSec                   int    `json:"modelSyncSec"`
+	BindingCapacity                *int   `json:"bindingCapacity,omitempty"`
+	InjectPromptCacheKey           *bool  `json:"injectPromptCacheKey,omitempty"`
+	InjectPromptCacheKeyOnMessages *bool  `json:"injectPromptCacheKeyOnMessages,omitempty"`
+	InjectSessionHeader            *bool  `json:"injectSessionHeader,omitempty"`
+	PromptCacheKeyPrefix           string `json:"promptCacheKeyPrefix"`
+	DetailLog                      *bool  `json:"detailLog,omitempty"`
+	RequestLog                     *bool  `json:"requestLog,omitempty"`
+	ErrorLog                       *bool  `json:"errorLog,omitempty"`
+	QuotaState                     string `json:"quotaState,omitempty"`
+	QuotaReason                    string `json:"quotaReason,omitempty"`
 }
 
 // modelStudioSettings is the projection of the Model Studio pool's own
@@ -1808,6 +1869,9 @@ func (s *Server) apiSettings(w http.ResponseWriter, r *http.Request) {
 	if prov == config.ProviderDeploy {
 		defaultPrices = config.DefaultDeployPricing().Models
 	}
+	if prov == config.ProviderTencentCloudMaaS {
+		defaultPrices = config.DefaultTencentCloudMaaSPricing().Models
+	}
 	if config.IsMistralFamily(prov) {
 		defaultPrices = config.DefaultMistralPricing().Models
 	}
@@ -1820,8 +1884,15 @@ func (s *Server) apiSettings(w http.ResponseWriter, r *http.Request) {
 	ocView := c.OpenCode
 	goBindCap := ocView.EffectiveGoBindingCapacity()
 	ocView.GoBindingCapacity = &goBindCap
+	tcBindCap := c.TencentCloudMaaS.EffectiveBindingCapacity()
+	tcInjectKey := c.TencentCloudMaaS.EffectiveInjectPromptCacheKey()
+	tcInjectMsg := c.TencentCloudMaaS.InjectPromptCacheKeyOnMessages
+	tcInjectSess := c.TencentCloudMaaS.EffectiveInjectSessionHeader()
+	tcDetail := c.TencentCloudMaaS.DetailLog
+	tcReqLog := c.TencentCloudMaaS.RequestsEnabled()
+	tcErrLog := c.TencentCloudMaaS.ErrorsEnabled()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"settings":   settingsDoc{Factory: &c.Factory, X50: &x50Settings{BaseURL: c.X50.BaseURL, ModelSyncSec: c.X50.ModelSyncSec, DetailLog: &c.X50.DetailLog, RequestLog: c.X50.RequestLog, ErrorLog: c.X50.ErrorLog}, Revision: c.Revision, Upstream: c.Upstream, Routing: c.ForProvider(prov).Routing, Quota: c.ForProvider(prov).Quota, Logs: c.Logs, Pricing: c.ForProvider(prov).Pricing, Deploy: &deploySettings{BaseURL: c.Deploy.BaseURL, ModelSyncSec: c.Deploy.ModelSyncSec, DetailLog: &c.Deploy.DetailLog, CachePreference: func() *int { v := c.Deploy.EffectiveCachePreference(); return &v }(), QuotaState: "not-connected", QuotaReason: quota.DeployQuotaReason}, ErrorRules: errRules, RetryRules: retRules, OpenCode: &ocView, Mistral: func() *config.Mistral { m := c.MistralFor(prov); return &m }(), TokenHarbor: &tokenHarborSettings{BaseURL: c.TokenHarbor.BaseURL, ModelSyncSec: c.TokenHarbor.ModelSyncSec, AccountSyncSec: c.TokenHarbor.AccountSyncSec, DetailLog: &c.TokenHarbor.DetailLog}, ALTAPI: &altapiSettings{BaseURL: c.ALTAPI.BaseURL, QuotaPerUnit: &c.ALTAPI.QuotaPerUnit, ModelSyncSec: &c.ALTAPI.ModelSyncSec, DetailLog: &c.ALTAPI.DetailLog, LowBalanceDisable: &c.ALTAPI.LowBalanceDisable, MinBalanceUSD: &c.ALTAPI.MinBalanceUSD}, ModelStudio: &modelStudioSettings{Region: c.ModelStudio.Region, ModelSyncSec: c.ModelStudio.ModelSyncSec, DetailLog: c.ModelStudio.DetailLog, PlanOverrides: c.ModelStudio.PlanOverrides, Console: modelStudioConsoleView{Enabled: c.ModelStudio.Console.Enabled, Endpoint: c.ModelStudio.Console.Endpoint, State: quota.ModelStudioQuotaNotConnected, Reason: quota.ModelStudioQuotaReason, SubscriptionPath: modelStudioSubscriptionPath}}},
+		"settings":   settingsDoc{Factory: &c.Factory, TencentCloudMaaS: &tencentCloudMaaSSettings{BaseURL: c.TencentCloudMaaS.EffectiveBaseURL(), AnthropicBaseURL: c.TencentCloudMaaS.AnthropicBaseURL, ModelSyncSec: c.TencentCloudMaaS.ModelSyncSec, BindingCapacity: &tcBindCap, InjectPromptCacheKey: &tcInjectKey, InjectPromptCacheKeyOnMessages: &tcInjectMsg, InjectSessionHeader: &tcInjectSess, PromptCacheKeyPrefix: c.TencentCloudMaaS.EffectivePromptCacheKeyPrefix(), DetailLog: &tcDetail, RequestLog: &tcReqLog, ErrorLog: &tcErrLog, QuotaState: quota.TencentCloudMaaSQuotaNotConnected, QuotaReason: quota.TencentCloudMaaSQuotaReason}, X50: &x50Settings{BaseURL: c.X50.BaseURL, ModelSyncSec: c.X50.ModelSyncSec, DetailLog: &c.X50.DetailLog, RequestLog: c.X50.RequestLog, ErrorLog: c.X50.ErrorLog}, Revision: c.Revision, Upstream: c.Upstream, Routing: c.ForProvider(prov).Routing, Quota: c.ForProvider(prov).Quota, Logs: c.Logs, Pricing: c.ForProvider(prov).Pricing, Deploy: &deploySettings{BaseURL: c.Deploy.BaseURL, ModelSyncSec: c.Deploy.ModelSyncSec, DetailLog: &c.Deploy.DetailLog, CachePreference: func() *int { v := c.Deploy.EffectiveCachePreference(); return &v }(), QuotaState: "not-connected", QuotaReason: quota.DeployQuotaReason}, ErrorRules: errRules, RetryRules: retRules, OpenCode: &ocView, Mistral: func() *config.Mistral { m := c.MistralFor(prov); return &m }(), TokenHarbor: &tokenHarborSettings{BaseURL: c.TokenHarbor.BaseURL, ModelSyncSec: c.TokenHarbor.ModelSyncSec, AccountSyncSec: c.TokenHarbor.AccountSyncSec, DetailLog: &c.TokenHarbor.DetailLog}, ALTAPI: &altapiSettings{BaseURL: c.ALTAPI.BaseURL, QuotaPerUnit: &c.ALTAPI.QuotaPerUnit, ModelSyncSec: &c.ALTAPI.ModelSyncSec, DetailLog: &c.ALTAPI.DetailLog, LowBalanceDisable: &c.ALTAPI.LowBalanceDisable, MinBalanceUSD: &c.ALTAPI.MinBalanceUSD}, ModelStudio: &modelStudioSettings{Region: c.ModelStudio.Region, ModelSyncSec: c.ModelStudio.ModelSyncSec, DetailLog: c.ModelStudio.DetailLog, PlanOverrides: c.ModelStudio.PlanOverrides, Console: modelStudioConsoleView{Enabled: c.ModelStudio.Console.Enabled, Endpoint: c.ModelStudio.Console.Endpoint, State: quota.ModelStudioQuotaNotConnected, Reason: quota.ModelStudioQuotaReason, SubscriptionPath: modelStudioSubscriptionPath}}},
 		"provider":   prov,
 		"strategies": config.Strategies,
 		"defaults":   defaults,
@@ -1838,7 +1909,7 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 	cfg, err := s.cfg.Update(in.Revision, func(c *config.Config) error {
 		// Independent opaque-key pools must not overwrite shared/other-pool
 		// settings even when the console submits a full settings document.
-		independent := config.NativeGateway(prov) || prov == config.ProviderALTAPI
+		independent := config.NativeGateway(prov) || prov == config.ProviderALTAPI || prov == config.ProviderTencentCloudMaaS
 		if !independent {
 			c.Upstream, c.Logs = in.Upstream, in.Logs
 			// Mistral-family pools show and save their own price table.
@@ -2006,6 +2077,43 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			c.ALTAPI.Routing, c.ALTAPI.Quota, c.ALTAPI.Pricing = &in.Routing, &in.Quota, &in.Pricing
 			c.ALTAPIErrorRules, c.ALTAPIRetryRules = in.ErrorRules, in.RetryRules
+		case config.ProviderTencentCloudMaaS:
+			if in.TencentCloudMaaS != nil {
+				c.TencentCloudMaaS.BaseURL = strings.TrimSpace(in.TencentCloudMaaS.BaseURL)
+				c.TencentCloudMaaS.AnthropicBaseURL = strings.TrimSpace(in.TencentCloudMaaS.AnthropicBaseURL)
+				c.TencentCloudMaaS.ModelSyncSec = in.TencentCloudMaaS.ModelSyncSec
+				if in.TencentCloudMaaS.BindingCapacity != nil {
+					v := *in.TencentCloudMaaS.BindingCapacity
+					c.TencentCloudMaaS.BindingCapacity = &v
+				}
+				if in.TencentCloudMaaS.InjectPromptCacheKey != nil {
+					v := *in.TencentCloudMaaS.InjectPromptCacheKey
+					c.TencentCloudMaaS.InjectPromptCacheKey = &v
+				}
+				if in.TencentCloudMaaS.InjectPromptCacheKeyOnMessages != nil {
+					c.TencentCloudMaaS.InjectPromptCacheKeyOnMessages = *in.TencentCloudMaaS.InjectPromptCacheKeyOnMessages
+				}
+				if in.TencentCloudMaaS.InjectSessionHeader != nil {
+					v := *in.TencentCloudMaaS.InjectSessionHeader
+					c.TencentCloudMaaS.InjectSessionHeader = &v
+				}
+				c.TencentCloudMaaS.PromptCacheKeyPrefix = strings.TrimSpace(in.TencentCloudMaaS.PromptCacheKeyPrefix)
+				if in.TencentCloudMaaS.DetailLog != nil {
+					c.TencentCloudMaaS.DetailLog = *in.TencentCloudMaaS.DetailLog
+				}
+				if in.TencentCloudMaaS.RequestLog != nil {
+					v := *in.TencentCloudMaaS.RequestLog
+					c.TencentCloudMaaS.RequestLog = &v
+				}
+				if in.TencentCloudMaaS.ErrorLog != nil {
+					v := *in.TencentCloudMaaS.ErrorLog
+					c.TencentCloudMaaS.ErrorLog = &v
+				}
+			}
+			c.TencentCloudMaaS.Routing = &in.Routing
+			c.TencentCloudMaaS.Quota = &in.Quota
+			c.TencentCloudMaaS.Pricing = &in.Pricing
+			c.TencentCloudMaaSErrorRules, c.TencentCloudMaaSRetryRules = in.ErrorRules, in.RetryRules
 		case config.ProviderModelStudio:
 			if in.ModelStudio != nil {
 				// Reject an unknown region instead of silently falling back:
@@ -2391,9 +2499,14 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(groupList)
 	clientKeys, strategy := len(cfg.ClientKeys), cfg.ForProvider(want).Routing.Strategy
 	var goView *goOverview
+	var tcView *tencentCloudMaaSOverview
 	if want == config.ProviderOpenCodeGo {
 		goView = s.goOverview(cfg, views)
 		bindings = goView.Bindings.Sessions + goView.Bindings.Responses
+	}
+	if want == config.ProviderTencentCloudMaaS {
+		tcView = s.tencentCloudMaaSOverviewFor(cfg, views)
+		bindings = tcView.Bindings.Sessions + tcView.Bindings.Responses
 	}
 	if want != "" {
 		clientKeys = 0
@@ -2432,6 +2545,7 @@ func (s *Server) apiOverview(w http.ResponseWriter, r *http.Request) {
 		"cacheRange":              cacheRangeView,
 		"factory":                 factoryOverviewFor(views),
 		"deploy":                  deployOverviewFor(views),
+		"tencentCloudMaaS":        tcView,
 		"accounts":                len(views),
 		"status":                  statusCount,
 		"groups":                  groupList,
@@ -2476,7 +2590,7 @@ func (s *Server) apiResetCacheRate(w http.ResponseWriter, r *http.Request) {
 	switch provider {
 	case config.ProviderOpenDesign, config.ProviderRiver, config.ProviderOllama,
 		config.ProviderModal, config.ProviderMistral, config.ProviderMistralVIP, config.ProviderTokenHarbor,
-		config.ProviderOpenCodeZen, config.ProviderOpenCodeGo, config.ProviderFactory, config.ProviderDeploy, config.ProviderX50:
+		config.ProviderOpenCodeZen, config.ProviderOpenCodeGo, config.ProviderFactory, config.ProviderDeploy, config.ProviderX50, config.ProviderTencentCloudMaaS:
 	default:
 		apiError(w, http.StatusBadRequest, errors.New("请指定有效的号池"))
 		return

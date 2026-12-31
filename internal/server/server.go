@@ -88,6 +88,8 @@ type Server struct {
 		hasEntries atomic.Bool
 	}
 
+	tcmaasSessions tcmaasSessionTracker
+
 	models struct {
 		sync.Mutex
 		entries     map[modelsKey]modelsEntry
@@ -464,6 +466,16 @@ func (s *Server) onConfigChange(old, next *config.Config) {
 				old.ModelStudioPlan(o) != next.ModelStudioPlan(a) || old.RuntimeBase(o) != next.RuntimeBase(a) {
 				s.quota.Forget(a.ID)
 				s.quota.RefreshSession(a.ID)
+			}
+		}
+		if a.Provider == config.ProviderTencentCloudMaaS {
+			if o, ok := old.Account(a.ID); !ok || quota.ResponseBindingSource(old, o) != quota.ResponseBindingSource(next, a) || old.TencentCloudMaaS.ModelSyncSec != next.TencentCloudMaaS.ModelSyncSec || old.ForProvider(a.Provider).Quota != next.ForProvider(a.Provider).Quota {
+				if !ok || quota.ResponseBindingSource(old, o) != quota.ResponseBindingSource(next, a) {
+					s.quota.Forget(a.ID)
+				}
+				if next.ForProvider(a.Provider).Quota.Enabled {
+					s.quota.RefreshSession(a.ID)
+				}
 			}
 		}
 		if config.IsMistralFamily(a.Provider) && next.ForProvider(a.Provider).Quota.Enabled {

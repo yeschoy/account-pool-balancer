@@ -67,6 +67,7 @@ func (s *Server) pruneNativeChatTransports(old, next *config.Config) {
 	s.pruneProviderTransports(old.Factory.EffectiveRouting(), next.Factory.EffectiveRouting(), factoryTransportPrefix)
 	s.pruneProviderTransports(old.X50.EffectiveRouting(), next.X50.EffectiveRouting(), "\x00x50:")
 	s.pruneProviderTransports(old.Deploy.EffectiveRouting(), next.Deploy.EffectiveRouting(), deployTransportPrefix)
+	s.pruneProviderTransports(old.TencentCloudMaaS.EffectiveRouting(), next.TencentCloudMaaS.EffectiveRouting(), tcmaasTransportPrefix)
 }
 func (s *Server) pruneProviderTransports(a, b config.Routing, prefix string) {
 	if a.DirectMaxConns == b.DirectMaxConns && a.ProxyMaxConns == b.ProxyMaxConns {

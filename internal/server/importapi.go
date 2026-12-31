@@ -367,6 +367,9 @@ func (s *Server) importOne(ik config.ImportKey, it importItem, now time.Time) im
 		if config.IsOpenCode(provider) {
 			return fail("OpenCode runtimeKey must be an 8..512 character ASCII API token without whitespace")
 		}
+		if provider == config.ProviderTencentCloudMaaS {
+			return fail("TencentCloud MaaS runtimeKey must be an 8..512 character ASCII API token without whitespace")
+		}
 		return fail("runtimeKey must start with sk-amr- (OpenDesign), rv_ (River) or wk- (Modal); an Ollama key has no prefix and needs \"provider\":\"ollama\"")
 	case controlKey != "" && provider != config.ProviderOpenDesign:
 		return fail(provider + " accounts have no controlKey")

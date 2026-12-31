@@ -27,7 +27,7 @@ func goPrivateBody(b []byte) []byte {
 	if json.Unmarshal(b, &m) != nil || m == nil {
 		return []byte("[Go body omitted: identity redaction unavailable]")
 	}
-	for _, k := range []string{"prompt_cache_key", "session_id", "conversation_id", "thread_id", "previous_response_id"} {
+	for _, k := range []string{"prompt_cache_key", "promptCacheKey", "session_id", "conversation_id", "thread_id", "previous_response_id"} {
 		if _, ok := m[k]; ok {
 			m[k] = "[REDACTED]"
 		}

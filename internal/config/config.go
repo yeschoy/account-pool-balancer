@@ -60,7 +60,7 @@ func GroupForProvider(provider string) string {
 		return PerchGroup
 	case ProviderTokenHarbor:
 		return TokenHarborGroup
-	case ProviderOpenCodeZen, ProviderOpenCodeGo, ProviderMistral, ProviderMistralVIP, ProviderModelStudio, ProviderDeploy, ProviderFactory, ProviderALTAPI, ProviderX50:
+	case ProviderOpenCodeZen, ProviderOpenCodeGo, ProviderMistral, ProviderMistralVIP, ProviderModelStudio, ProviderTencentCloudMaaS, ProviderDeploy, ProviderFactory, ProviderALTAPI, ProviderX50:
 		return provider
 	}
 	return DefaultGroup
@@ -137,7 +137,7 @@ const (
 )
 
 // Providers are the pools Validate accepts.
-var Providers = []string{ProviderOpenDesign, ProviderRiver, ProviderOllama, ProviderModal, ProviderPerch, ProviderTokenHarbor, ProviderOpenCodeZen, ProviderOpenCodeGo, ProviderMistral, ProviderMistralVIP, ProviderModelStudio, ProviderDeploy, ProviderFactory, ProviderALTAPI, ProviderX50}
+var Providers = []string{ProviderOpenDesign, ProviderRiver, ProviderOllama, ProviderModal, ProviderPerch, ProviderTokenHarbor, ProviderOpenCodeZen, ProviderOpenCodeGo, ProviderMistral, ProviderMistralVIP, ProviderModelStudio, ProviderTencentCloudMaaS, ProviderDeploy, ProviderFactory, ProviderALTAPI, ProviderX50}
 
 // ProviderForKey infers the provider from a runtime key's prefix. It returns
 // "" for a key whose prefix identifies no provider (an ollama.com API key or a
@@ -212,7 +212,7 @@ func ValidRuntimeKeyFor(provider, key string) bool {
 		return len(key) >= 8 && openCodeTokenRe.MatchString(key)
 	case ProviderOllama:
 		return !strings.ContainsAny(key, " \t\r\n")
-	case ProviderOpenCodeZen, ProviderOpenCodeGo:
+	case ProviderOpenCodeZen, ProviderOpenCodeGo, ProviderTencentCloudMaaS:
 		return len(key) >= 8 && openCodeTokenRe.MatchString(key)
 	case ProviderModal:
 		return strings.HasPrefix(key, ModalKeyPrefix) && !strings.ContainsAny(key, " \t\r\n")
@@ -251,7 +251,7 @@ func KnownProvider(p string) bool {
 func ResolveProvider(declared, key string) string {
 	// OpenCode credentials are opaque and can overlap sk-/other prefixes.
 	// Only an explicit declaration selects a tier; never infer it from a key.
-	if IsOpenCode(declared) || IsMistralFamily(declared) || declared == ProviderDeploy || declared == ProviderFactory || declared == ProviderALTAPI {
+	if IsOpenCode(declared) || IsMistralFamily(declared) || declared == ProviderDeploy || declared == ProviderFactory || declared == ProviderALTAPI || declared == ProviderTencentCloudMaaS {
 		return declared
 	}
 	switch inferred := ProviderForKey(key); inferred {
@@ -352,6 +352,8 @@ func runtimeKeyError(provider string) string {
 		return "runtime key must be a Token Harbor key thk_live_…"
 	case ProviderModelStudio:
 		return "runtime key must be a Model Studio key sk-… (按量付费) or sk-sp-… (Token Plan)"
+	case ProviderTencentCloudMaaS:
+		return "TencentCloud MaaS runtime key must be an 8..512 character ASCII API token without whitespace"
 	default:
 		return "runtime key must start with sk-amr- (or rv_ for River, oll- for Ollama, wk- for Modal)"
 	}
@@ -388,6 +390,8 @@ func (c *Config) RulesFor(provider string) ([]rules.ErrorRule, []rules.RetryRule
 		return c.ALTAPIErrorRules, c.ALTAPIRetryRules
 	case ProviderModelStudio:
 		return c.ModelStudioErrorRules, c.ModelStudioRetryRules
+	case ProviderTencentCloudMaaS:
+		return c.TencentCloudMaaSErrorRules, c.TencentCloudMaaSRetryRules
 	}
 	return c.ErrorRules, c.RetryRules
 }
@@ -425,6 +429,8 @@ func DefaultErrorRulesFor(provider string) []rules.ErrorRule {
 		return rules.DefaultALTAPIErrorRules()
 	case ProviderModelStudio:
 		return rules.DefaultModelStudioErrorRules()
+	case ProviderTencentCloudMaaS:
+		return rules.DefaultTencentCloudMaaSErrorRules()
 	}
 	return rules.DefaultErrorRules()
 }
@@ -461,6 +467,8 @@ func DefaultRetryRulesFor(provider string) []rules.RetryRule {
 		return rules.DefaultALTAPIRetryRules()
 	case ProviderModelStudio:
 		return rules.DefaultModelStudioRetryRules()
+	case ProviderTencentCloudMaaS:
+		return rules.DefaultTencentCloudMaaSRetryRules()
 	}
 	return rules.DefaultRetryRules()
 }
@@ -593,6 +601,8 @@ func (c *Config) RuntimeBase(a Account) string {
 		// the per-protocol (Anthropic) variant.
 		openAI, _ := c.ModelStudio.EndpointsFor(c.ModelStudioPlan(a))
 		return openAI
+	case ProviderTencentCloudMaaS:
+		return c.TencentCloudMaaS.EffectiveBaseURL()
 	}
 	return c.Upstream.RuntimeBase
 }
@@ -1242,9 +1252,12 @@ type Config struct {
 	MistralVIPRetryRules []rules.RetryRule `json:"mistralVipRetryRules"`
 	// ModelStudio* are the Alibaba Cloud Model Studio pool's own settings and
 	// rules, isolated from every other pool.
-	ModelStudio           ModelStudio       `json:"modelstudio"`
-	ModelStudioErrorRules []rules.ErrorRule `json:"modelStudioErrorRules"`
-	ModelStudioRetryRules []rules.RetryRule `json:"modelStudioRetryRules"`
+	ModelStudio                ModelStudio       `json:"modelstudio"`
+	ModelStudioErrorRules      []rules.ErrorRule `json:"modelStudioErrorRules"`
+	ModelStudioRetryRules      []rules.RetryRule `json:"modelStudioRetryRules"`
+	TencentCloudMaaS           TencentCloudMaaS  `json:"tencentCloudMaaS"`
+	TencentCloudMaaSErrorRules []rules.ErrorRule `json:"tencentCloudMaaSErrorRules"`
+	TencentCloudMaaSRetryRules []rules.RetryRule `json:"tencentCloudMaaSRetryRules"`
 	X50                   X50               `json:"x50"`
 	X50ErrorRules         []rules.ErrorRule `json:"x50ErrorRules"`
 	X50RetryRules         []rules.RetryRule `json:"x50RetryRules"`
@@ -1321,9 +1334,12 @@ func Default() *Config {
 		ALTAPI:                DefaultALTAPI(),
 		ALTAPIErrorRules:      rules.DefaultALTAPIErrorRules(),
 		ALTAPIRetryRules:      rules.DefaultALTAPIRetryRules(),
-		ModelStudio:           DefaultModelStudio(),
-		ModelStudioErrorRules: rules.DefaultModelStudioErrorRules(),
-		ModelStudioRetryRules: rules.DefaultModelStudioRetryRules(),
+		ModelStudio:                DefaultModelStudio(),
+		ModelStudioErrorRules:      rules.DefaultModelStudioErrorRules(),
+		ModelStudioRetryRules:      rules.DefaultModelStudioRetryRules(),
+		TencentCloudMaaS:           DefaultTencentCloudMaaS(),
+		TencentCloudMaaSErrorRules: rules.DefaultTencentCloudMaaSErrorRules(),
+		TencentCloudMaaSRetryRules: rules.DefaultTencentCloudMaaSRetryRules(),
 		Pricing:               pricing.Config{Models: pricing.Defaults(), Holidays: []string{}},
 		Logs:                  Logs{RetentionDays: 7, MaxRequests: 50000, MaxErrors: 10000, MaxTotalMB: 100, MaxDetails: 500, DetailBodyKB: 6144},
 	}
@@ -1765,6 +1781,9 @@ func (c *Config) Normalize() error {
 	if err := c.normalizeModelStudio(); err != nil {
 		return err
 	}
+	if err := c.normalizeTencentCloudMaaS(); err != nil {
+		return err
+	}
 	if err := c.OpenCode.normalize(); err != nil {
 		return err
 	}
@@ -1930,7 +1949,7 @@ func (c *Config) Normalize() error {
 		if !groupRe.MatchString(a.Group) {
 			return fmt.Errorf("accounts[%s]: invalid group", a.ID)
 		}
-		if IsOpenCode(a.Provider) || IsMistralFamily(a.Provider) || a.Group == MistralGroup || a.Group == MistralVIPGroup || a.Provider == ProviderDeploy || a.Group == ProviderDeploy || a.Provider == ProviderFactory || a.Group == ProviderFactory || a.Provider == ProviderX50 || a.Group == ProviderX50 {
+		if IsOpenCode(a.Provider) || IsMistralFamily(a.Provider) || a.Group == MistralGroup || a.Group == MistralVIPGroup || a.Provider == ProviderDeploy || a.Group == ProviderDeploy || a.Provider == ProviderFactory || a.Group == ProviderFactory || a.Provider == ProviderX50 || a.Group == ProviderX50 || a.Provider == ProviderTencentCloudMaaS || a.Group == TencentCloudMaaSGroup {
 			for _, p := range Providers {
 				if p != a.Provider && GroupForProvider(p) == a.Group {
 					return fmt.Errorf("accounts[%s]: provider requires its own group", a.ID)
@@ -2136,13 +2155,13 @@ func (c *Config) Normalize() error {
 	if err := c.Pricing.Normalize(); err != nil {
 		return err
 	}
-	for _, r := range []*Routing{c.OpenCode.ZenRouting, c.OpenCode.GoRouting, c.TokenHarbor.Routing, c.Mistral.Routing, c.MistralVIP.Routing, c.ModelStudio.Routing, c.Deploy.Routing, c.Factory.Routing, c.ALTAPI.Routing, c.X50.Routing} {
+	for _, r := range []*Routing{c.OpenCode.ZenRouting, c.OpenCode.GoRouting, c.TokenHarbor.Routing, c.Mistral.Routing, c.MistralVIP.Routing, c.ModelStudio.Routing, c.TencentCloudMaaS.Routing, c.Deploy.Routing, c.Factory.Routing, c.ALTAPI.Routing, c.X50.Routing} {
 		if r == nil {
 			continue
 		}
 		nested := c.Clone()
 		nested.OpenCode.ZenRouting, nested.OpenCode.GoRouting = nil, nil
-		nested.TokenHarbor.Routing, nested.Mistral.Routing, nested.ModelStudio.Routing, nested.Deploy.Routing, nested.ALTAPI.Routing, nested.X50.Routing = nil, nil, nil, nil, nil, nil
+		nested.TokenHarbor.Routing, nested.Mistral.Routing, nested.ModelStudio.Routing, nested.TencentCloudMaaS.Routing, nested.Deploy.Routing, nested.ALTAPI.Routing, nested.X50.Routing = nil, nil, nil, nil, nil, nil, nil
 		nested.Factory.Routing, nested.MistralVIP.Routing = nil, nil
 		nested.Routing = *r
 		if err := nested.Normalize(); err != nil {

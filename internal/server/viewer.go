@@ -90,6 +90,11 @@ func viewerAccount(a accountView) accountView {
 		d.CatalogError = ""
 		v.Deploy = &d
 	}
+	if a.TencentCloudMaaS != nil {
+		d := *a.TencentCloudMaaS
+		d.CatalogError = ""
+		v.TencentCloudMaaS = &d
+	}
 	if a.Factory != nil {
 		f := *a.Factory
 		f.UserID, f.OrgID, f.QuotaError = "", "", ""

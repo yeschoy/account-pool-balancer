@@ -101,13 +101,43 @@ func goClientFamily(h http.Header, body map[string]any) string {
 	case strings.Contains(ua, "pi/") || strings.Contains(ua, "pi-agent"):
 		return "pi"
 	}
-	if strings.Contains(strings.ToLower(h.Get("Originator")), "codex") {
+	if strings.Contains(strings.ToLower(h.Get("Originator")), "codex") ||
+		headerValue(h, "X-Codex-Session-Id") != "" ||
+		headerValue(h, "X-Codex-Thread-Id") != "" ||
+		headerValue(h, "X-Codex-Conversation-Id") != "" ||
+		headerValue(h, "X-Codex-Parent-Thread-Id") != "" ||
+		headerValue(h, "X-Codex-Parent-Session-Id") != "" {
 		return "codex"
 	}
-	if headerValue(h, "X-Claude-Code-Session-Id") != "" || claudeUserSession(lookup(body, "metadata.user_id")) != "" || claudeUserSession(lookup(body, "user")) != "" {
+	if headerValue(h, "X-Claude-Code-Session-Id") != "" ||
+		headerValue(h, "X-Claude-Session-Id") != "" ||
+		headerValue(h, "X-Claude-Code-Parent-Session-Id") != "" ||
+		headerValue(h, "X-Claude-Code-Parent-Agent-Id") != "" ||
+		claudeUserSession(lookup(body, "metadata.user_id")) != "" ||
+		claudeUserSession(lookup(body, "user")) != "" ||
+		hasClaudeJSONSession(lookup(body, "metadata.user_id")) ||
+		hasClaudeJSONSession(lookup(body, "user")) {
 		return "claude-code"
 	}
 	return "other"
+}
+
+func hasClaudeJSONSession(uid string) bool {
+	uid = strings.TrimSpace(uid)
+	if !strings.HasPrefix(uid, "{") {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(uid), &fields) != nil {
+		return false
+	}
+	var value string
+	if json.Unmarshal(fields["claude_session_id"], &value) == nil {
+		if _, ok := validValue(value); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func goUserAgent(ua string) string {

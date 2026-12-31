@@ -119,6 +119,7 @@ type binding struct {
 	mistralPool   bool   // independent budget even before persistence confirmation
 	vipPool       bool   // a mistralPool binding of the VIP pool, budgeted separately
 	goPool        bool   // independent budget for OpenCode Go sessions, responses and cache hints
+	tcmaasPool    bool   // independent budget for TencentCloud MaaS sessions, responses and cache hints
 	budgetElement *list.Element
 	expiryIndex   int
 }
@@ -162,6 +163,8 @@ type Pool struct {
 	vipCapacity     int
 	goLRU           *list.List
 	goCapacity      int
+	tcmaasLRU       *list.List
+	tcmaasCapacity  int
 	bindingConfig   *config.Config // latest publication; also tracks account group moves
 	bindingCounts   map[string]int
 	cacheBindings   int
@@ -191,7 +194,7 @@ func New(quotaFn func(string) *quota.Snapshot) *Pool {
 	}
 	return &Pool{
 		states: map[string]*AccountState{}, active: map[string]int{}, rpm: map[string]*rpmWindow{},
-		bindings: map[string]*list.Element{}, lru: list.New(), sharedLRU: list.New(), mistralLRU: list.New(), vipLRU: list.New(), goLRU: list.New(), goCapacity: config.DefaultOpenCodeGoBindingCapacity, bindingCounts: map[string]int{}, healthCache: map[string]healthTotal{}, waiters: map[string]*groupWaiters{},
+		bindings: map[string]*list.Element{}, lru: list.New(), sharedLRU: list.New(), mistralLRU: list.New(), vipLRU: list.New(), goLRU: list.New(), goCapacity: config.DefaultOpenCodeGoBindingCapacity, tcmaasLRU: list.New(), tcmaasCapacity: config.DefaultTencentCloudMaaSBindingCapacity, bindingCounts: map[string]int{}, healthCache: map[string]healthTotal{}, waiters: map[string]*groupWaiters{},
 		counters: Counters{Version: 1, Accounts: map[string]*Counter{}},
 		health:   map[string]*HealthRing{}, tokens: map[string]*decay{},
 		changed: make(chan struct{}), quota: quotaFn, now: time.Now, classes: map[string]classEntry{},
@@ -741,6 +744,9 @@ func (p *Pool) trimBindingsLocked() {
 	for p.goCapacity > 0 && p.goLRU.Len() > p.goCapacity {
 		p.deleteBindingLocked(p.goLRU.Back().Value.(*binding).key)
 	}
+	for p.tcmaasCapacity > 0 && p.tcmaasLRU.Len() > p.tcmaasCapacity {
+		p.deleteBindingLocked(p.tcmaasLRU.Back().Value.(*binding).key)
+	}
 	for p.sharedLRU.Len() > maxBindings {
 		// Evict through the common remover so persisted response-chain removal
 		// marks metadata dirty as well; it must not reappear after a restart.
@@ -768,6 +774,8 @@ func (p *Pool) putProvisionalLocked(cfg *config.Config, req Request, accountID s
 			b.mistral, b.clientKeyID = b.source != "", req.ClientKeyID
 		case a.Provider == config.ProviderOpenCodeGo:
 			b.goPool = true
+		case a.Provider == config.ProviderTencentCloudMaaS:
+			b.tcmaasPool = true
 		}
 	}
 	p.addBindingLocked(b, false)
@@ -796,6 +804,9 @@ func (p *Pool) BindWithSession(cfg *config.Config, key, accountID, session strin
 		}
 		if a.Provider == config.ProviderOpenCodeGo {
 			b.goPool = true
+		}
+		if a.Provider == config.ProviderTencentCloudMaaS {
+			b.tcmaasPool = true
 		}
 	}
 	p.addBindingLocked(b, false)
@@ -1175,7 +1186,7 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 		if b := p.getBindingLocked(req.CacheAffinity, now); b != nil && b.cache {
 			d.CacheResult = "unavailable"
 			for pos, i := range order {
-				if cands[i].a.ID == b.accountID && b.cacheSource != quota.OpenCodeSource(cfg, *cands[i].a) {
+				if cands[i].a.ID == b.accountID && b.cacheSource != cacheSourceFor(cfg, *cands[i].a) {
 					p.deleteBindingLocked(req.CacheAffinity)
 					d.CacheResult = "invalidated"
 					break
@@ -1737,14 +1748,19 @@ func (p *Pool) ImportState(e Export, valid map[string]bool) {
 		if !valid[b.AccountID] || len(b.Key) != 64 || len(b.Source) != 64 || !p.now().Before(b.ExpiresAt) || p.bindings[b.Key] != nil {
 			continue
 		}
-		goPool := false
+		goPool, tcmaasPool := false, false
 		if p.bindingConfig != nil {
-			if a, ok := p.bindingConfig.Account(b.AccountID); ok && a.Provider == config.ProviderOpenCodeGo {
-				goPool = true
+			if a, ok := p.bindingConfig.Account(b.AccountID); ok {
+				goPool = a.Provider == config.ProviderOpenCodeGo
+				tcmaasPool = a.Provider == config.ProviderTencentCloudMaaS
 			}
 		}
 		if goPool && p.goCapacity > 0 {
 			if p.goLRU.Len() >= p.goCapacity {
+				continue
+			}
+		} else if tcmaasPool && p.tcmaasCapacity > 0 {
+			if p.tcmaasLRU.Len() >= p.tcmaasCapacity {
 				continue
 			}
 		} else if p.sharedLRU.Len() >= maxBindings {
@@ -1757,7 +1773,7 @@ func (p *Pool) ImportState(e Export, valid map[string]bool) {
 		} else if _, err := hex.DecodeString(session[4:]); err != nil {
 			session = ""
 		}
-		v := &binding{key: b.Key, accountID: b.AccountID, source: b.Source, expiresAt: b.ExpiresAt, explicit: true, confirmed: true, generation: p.gen, session: session, goPool: goPool}
+		v := &binding{key: b.Key, accountID: b.AccountID, source: b.Source, expiresAt: b.ExpiresAt, explicit: true, confirmed: true, generation: p.gen, session: session, goPool: goPool, tcmaasPool: tcmaasPool}
 		p.addBindingLocked(v, true)
 	}
 	for id, st := range e.States {

@@ -86,6 +86,7 @@
       <button class="pool-tab" data-pool="mistral-vip" role="tab">Mistral VIP</button>
       <button class="pool-tab" data-pool="tokenharbor" role="tab">Token Harbor 号池</button>
       <button class="pool-tab" data-pool="modelstudio" role="tab">百炼 Model Studio</button>
+      <button class="pool-tab" data-pool="tencentcloudmaas" role="tab">腾讯云 TokenHub</button>
       <button class="pool-tab" data-pool="factory" role="tab">Factory AI</button>
       <button class="pool-tab" data-pool="deploy" role="tab">Deploy 号池</button>
       <button class="pool-tab" data-pool="perch" role="tab">Perch 号池</button>
@@ -1725,6 +1726,40 @@
         </div>
         <p id="deploy-quota-note" class="muted small" role="status"></p>
         <p class="muted small">路由、目录轮询、模型缓存、连接上限、详细日志、价格表与错误/重试规则均独立保存。余额未知，因此不展示 OpenDesign 的钱包/套餐阈值；默认按在途最少选号，权重/优先级和账号并发/RPM 在账号页修改。默认429停止轮换且遵守 Retry-After；405组织暂停需人工检查余额或条款，不直接判零余额。</p>
+      </div>
+      <div class="panel hidden" id="tencentcloudmaas-settings">
+        <h2>腾讯云 TokenHub（TencentCloud MaaS）独立设置</h2>
+        <p class="muted small">接入腾讯云 TokenHub（<code>tencentcloudmaas.com</code>）。原生支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 <code>/v1/models</code>。为最大化 Prompt Cache 命中率（官方文档 <code>product/1300/85047</code>），本池会自动从 Claude Code / Codex / OpenCode 等客户端的会话请求头（如 <code>X-Claude-Code-Session-Id</code>、<code>Session_id</code>、<code>X-Codex-Session-Id</code>、<code>X-Session-Id</code> 等）或 <code>metadata.user_id</code> 提取会话标识并无损写入 <code>prompt_cache_key</code> 与 <code>X-Session-ID</code>；未携带会话头的请求自动按对话前缀生成稳定的 <code>conv-…</code> 缓存键，在保持请求字节不变的前提下把同一对话固定到同一账号与同一推理实例。</p>
+        <div class="form">
+          <label for="tcmaas-base-preset">常用接入点快捷填入</label>
+          <select id="tcmaas-base-preset">
+            <option value="">— 选择预设以填入下方 API Base —</option>
+            <option value="https://tokenhub-intl.tencentcloudmaas.com/v1">新加坡全球标准（tokenhub-intl.tencentcloudmaas.com/v1）</option>
+            <option value="https://tokenhub.tencentcloudmaas.com/v1">广州标准（tokenhub.tencentcloudmaas.com/v1）</option>
+            <option value="https://tokenhub-us.tencentcloudmaas.com/v1">硅谷标准（tokenhub-us.tencentcloudmaas.com/v1）</option>
+            <option value="https://tokenhub-intl.tencentcloudmaas.com/plan/v3">Token Plan 国际（tokenhub-intl.tencentcloudmaas.com/plan/v3）</option>
+            <option value="https://tokenhub.tencentcloudmaas.com/plan/v3">Token Plan 国内（tokenhub.tencentcloudmaas.com/plan/v3）</option>
+          </select>
+          <label for="tcmaas-base">API Base（OpenAI / Models）</label><input id="tcmaas-base" placeholder="https://tokenhub-intl.tencentcloudmaas.com/v1" autocomplete="off">
+          <label for="tcmaas-anthropic-base">Anthropic Base（可选）</label><input id="tcmaas-anthropic-base" placeholder="留空自动跟随 API Base（/plan/v3 自动推导 /plan/anthropic/v1）" autocomplete="off">
+          <span></span><span class="hint">标准接入点（<code>/v1</code>）同时支持 OpenAI 与 Anthropic；Token Plan（<code>/plan/v3</code>）留空时自动推导 <code>/plan/anthropic/v1</code>，也可手动覆盖。</span>
+          <label for="tcmaas-inject-cache-key">自动注入 prompt_cache_key</label><label class="check"><input id="tcmaas-inject-cache-key" type="checkbox">开启（推荐）</label>
+          <span></span><span class="hint">默认开启。客户端已传 <code>prompt_cache_key</code> 时原样保留；否则提取 Claude Code / Codex / OpenCode 会话头，缺失时按 system + 首条 user 消息稳定生成并无损拼接到 Chat / Responses 请求体尾部（不重排原 JSON 字段）。</span>
+          <label for="tcmaas-inject-cache-key-messages">向 /v1/messages 注入 prompt_cache_key</label><label class="check"><input id="tcmaas-inject-cache-key-messages" type="checkbox">开启</label>
+          <span></span><span class="hint">默认关闭。Anthropic Messages 原生使用 <code>cache_control</code> 与 <code>X-Session-ID</code> 请求头，仅在确认上游接受顶层 <code>prompt_cache_key</code> 时开启。</span>
+          <label for="tcmaas-inject-session-header">自动注入 X-Session-ID 请求头</label><label class="check"><input id="tcmaas-inject-session-header" type="checkbox">开启（推荐）</label>
+          <span></span><span class="hint">默认开启。与 <code>prompt_cache_key</code> 保持同一对话标识（客户端已传长度 ≥ 8 的 <code>X-Session-ID</code> 时原样保留），配合 TokenHub 粘性路由把同一会话发往同一推理实例。</span>
+          <label for="tcmaas-cache-key-prefix">自动生成缓存键前缀</label><input id="tcmaas-cache-key-prefix" placeholder="conv-" autocomplete="off">
+          <label for="tcmaas-binding-capacity">独立会话/缓存绑定容量</label><input id="tcmaas-binding-capacity" type="number" min="0" max="65536" step="1">
+          <span></span><span class="hint">默认 8192（独立 LRU 预算，不与其他号池互相淘汰）；填 0 退回共享 4096 预算，启用时 256–65536。</span>
+          <label for="tcmaas-sync">目录刷新间隔（秒）</label><input id="tcmaas-sync" type="number" min="0" max="86400">
+          <span></span><span class="hint">默认 600 秒；0 关闭周期目录同步，首次与手动刷新仍调用免费 <code>/v1/models</code> 校验 Key 并同步模型列表。</span>
+          <label for="tcmaas-detail-log">本池详情日志</label><label class="check"><input id="tcmaas-detail-log" type="checkbox">开启</label>
+          <label for="tcmaas-request-log">本池请求日志</label><label class="check"><input id="tcmaas-request-log" type="checkbox">开启</label>
+          <label for="tcmaas-error-log">本池错误日志</label><label class="check"><input id="tcmaas-error-log" type="checkbox">开启</label>
+          <span></span><span class="hint">详情日志默认关闭且独立于其他池，采集时自动脱敏凭据与会话/缓存标识；日志保留与容量为全局共享，本池只读。</span>
+        </div>
+        <p id="tcmaas-quota-note" class="muted small" role="status"></p>
       </div>
       <div class="panel hidden" id="modelstudio-settings">
         <h2>百炼 Model Studio 独立设置</h2>

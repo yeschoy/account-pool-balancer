@@ -917,6 +917,14 @@ func (p *Poller) dispatch(ctx context.Context) {
 	// OpenCode Go owns an independent /usage quota block and worker budget so
 	// large Go pools keep up and slow legacy polls never starve it.
 	openCodeGoLimit := cfg.OpenCode.EffectiveGoQuota().Concurrency
+	tcmaasInFlight := 0
+	for _, a := range cfg.Accounts {
+		if a.Provider == config.ProviderTencentCloudMaaS && p.running[a.ID] != nil {
+			tcmaasInFlight++
+		}
+	}
+	inFlight -= tcmaasInFlight
+	tcmaasLimit := cfg.TencentCloudMaaS.EffectiveQuota().Concurrency
 	var urgent, due []config.Account
 	for _, a := range cfg.Accounts {
 		if !cfg.PoolEnabled(a.Provider) {
@@ -962,6 +970,11 @@ func (p *Poller) dispatch(ctx context.Context) {
 				continue
 			}
 			openCodeGoInFlight++
+		} else if a.Provider == config.ProviderTencentCloudMaaS {
+			if tcmaasInFlight >= tcmaasLimit {
+				continue
+			}
+			tcmaasInFlight++
 		} else {
 			if inFlight >= max(cfg.Quota.Concurrency, mistralLimit, vipLimit) {
 				continue
@@ -1077,6 +1090,9 @@ func (p *Poller) RefreshNow(ctx context.Context, a config.Account) (err error) {
 	}
 	if a.Provider == config.ProviderModelStudio {
 		return p.fetchModelStudio(ctx, p.Cfg(), a, true)
+	}
+	if a.Provider == config.ProviderTencentCloudMaaS {
+		return p.fetchTencentCloudMaaS(ctx, p.Cfg(), a, true)
 	}
 	if a.Provider == config.ProviderX50 {
 		return p.fetchX50(ctx, p.Cfg(), a, true)
@@ -1195,6 +1211,8 @@ func (p *Poller) fetch(ctx context.Context, cfg *config.Config, a config.Account
 		return p.fetchMistral(ctx, cfg, a, false)
 	case config.ProviderModelStudio:
 		return p.fetchModelStudio(ctx, cfg, a, false)
+	case config.ProviderTencentCloudMaaS:
+		return p.fetchTencentCloudMaaS(ctx, cfg, a, false)
 	case config.ProviderFactory:
 		return p.fetchFactory(ctx, cfg, a, false)
 	case config.ProviderDeploy:
