@@ -980,8 +980,8 @@ func mistralChatMessagesWithLayout(raw []byte, deepSeek, reasoningAlias bool, la
 					return nil, false, err
 				}
 			}
-			if deepSeek && (role == "user" || role == "assistant") {
-				if err := mistralDeepSeekTextChunks(message, role == "assistant"); err != nil {
+			if deepSeek && (role == "user" || role == "assistant" || role == "tool") {
+				if err := mistralDeepSeekTextChunks(message, role); err != nil {
 					return nil, false, err
 				}
 			}

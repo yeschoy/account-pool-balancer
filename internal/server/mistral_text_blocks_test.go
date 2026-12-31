@@ -141,3 +141,96 @@ func TestMistralDeepSeekUserTextDuplicateCacheTTL(t *testing.T) {
 		}
 	}
 }
+
+func TestMistralDeepSeekToolTextCacheHint(t *testing.T) {
+	e := newMistralEnv(t)
+	e.setHandler(func(w http.ResponseWriter, _ *http.Request) {
+		var sent struct {
+			Messages []struct {
+				Role       string          `json:"role"`
+				ToolCallID string          `json:"tool_call_id"`
+				Content    json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		var chunks []map[string]json.RawMessage
+		if json.Unmarshal([]byte(e.call(e.count()-1).body), &sent) != nil || len(sent.Messages) != 4 ||
+			sent.Messages[3].Role != "tool" || sent.Messages[3].ToolCallID != "call_120" ||
+			json.Unmarshal(sent.Messages[3].Content, &chunks) != nil || len(chunks) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, found := chunks[0]["cache_control"]; found {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			fmt.Fprint(w, `{"detail":[{"type":"string_type","loc":["body","messages",3,"tool","content","str"]},{"type":"extra_forbidden","loc":["body","messages",3,"tool","content","list[...]",0,"text","cache_control"]}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	})
+
+	// Matches production key order: cache_control before text/type, plus trailing and escaped variants.
+	const head = `{"model":"deepseek-v4-1-flash-1017","reasoning_effort":"high","prompt_cache_key":"tool-cache","tools":[{"n":9007199254740993}],"messages":[{"role":"system","content":"instruction"},{"role":"user","content":"read file"},{"role":"assistant","content":"","tool_calls":[{"id":"call_120","type":"function","function":{"name":"Read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_120","content":[{`
+	const tail = `}]}]}`
+	cases := []struct {
+		raw, want string
+	}{
+		{
+			raw:  `"cache_control":{"type":"ephemeral"},"text":"tool output\n","type":"text"`,
+			want: `"text":"tool output\n","type":"text"`,
+		},
+		{
+			raw:  `"type":"text","text":"tool output\n","cache_control":{"type":"ephemeral","ttl":"1h"}`,
+			want: `"type":"text","text":"tool output\n"`,
+		},
+		{
+			raw:  `"type":"text","text":"tool output\n","cache_contro\u006c":{"t\u0074l":"1\u0068","type":"ephemeral"}`,
+			want: `"type":"text","text":"tool output\n"`,
+		},
+	}
+	for _, tc := range cases {
+		before := e.count()
+		status, reply := e.post(t, "/v1/chat/completions", head+tc.raw+tail, nil)
+		if status != http.StatusOK || e.count() != before+1 || !strings.Contains(reply, `"content":"ok"`) {
+			t.Fatalf("tool cache hint failed: %d %s", status, reply)
+		}
+		call := e.call(before)
+		if call.body != head+tc.want+tail || call.header.Get("X-Affinity") != "tool-cache" {
+			t.Fatalf("unexpected prepared body or affinity:\ngot:  %s\nwant: %s", call.body, head+tc.want+tail)
+		}
+	}
+
+	// Tool text chunks do not invent empty text slots, and unknown hints stay native.
+	for _, msg := range []string{
+		`{"role":"tool","tool_call_id":"c1","content":[{"type":"text"}]}`,
+		`{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"ok","cache_control":{"type":"ephemeral","ttl":"5m"}}]}`,
+		`{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"ok","cache_control":{"type":"ephemeral","ttl":"1h","scope":"other"}}]}`,
+		`{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"ok","cache_control":null}]}`,
+	} {
+		body := []byte(`{"model":"deepseek-v4-1-flash-1017","reasoning_effort":"high","messages":[` + msg + `]}`)
+		out, _, err := prepareMistralRequest(body, "/v1/chat/completions", "")
+		if err != nil || !bytes.Equal(out, body) {
+			t.Fatalf("tool passthrough case changed: %s (%v)", msg, err)
+		}
+	}
+
+	// Model and path isolation for tool text cache_control.
+	for _, tc := range []struct{ model, path string }{
+		{"zai-glm-5-3", "/v1/chat/completions"},
+		{"zai-glm-5-3-flash", "/v1/chat/completions"},
+		{"other-model", "/v1/chat/completions"},
+	} {
+		body := []byte(fmt.Sprintf(`{"model":%q,"reasoning_effort":"high","messages":[{"role":"tool","tool_call_id":"c1","content":[{"cache_control":{"type":"ephemeral"},"text":"ok","type":"text"}]}]}`, tc.model))
+		out, _, err := prepareMistralRequest(body, tc.path, "")
+		if err != nil || !bytes.Equal(out, body) {
+			t.Fatalf("tool text compatibility escaped model scope: %s (%v)", tc.model, err)
+		}
+	}
+
+	// Ambiguous duplicate ttl on tool text chunk is rejected locally before upstream.
+	dupBody := `{"model":"deepseek-v4-1-flash-1017","messages":[{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"ok","cache_control":{"type":"ephemeral","ttl":"5m","t\u0074l":"1h"}}]}]}`
+	before := e.count()
+	status, reply := e.post(t, "/v1/chat/completions", dupBody, nil)
+	if status != http.StatusBadRequest || e.count() != before || !strings.Contains(reply, "duplicate ttl") {
+		t.Fatalf("ambiguous tool ttl was not rejected locally: %d %s", status, reply)
+	}
+}

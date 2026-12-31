@@ -45,11 +45,14 @@ func mistralAssistantEmptyAnnotations(message *mistralWireObject) error {
 }
 
 // Only exact DeepSeek Chat calls this compatibility boundary. Strip the
-// standard Anthropic performance hint and the observed user-text 1h variant;
-// neither sets a Mistral cache TTL. Unknown hints stay native. Complete a
-// known empty slot without deleting it. Empty assistant annotations are
-// already consumed by mistralAssistantEmptyAnnotations.
-func mistralDeepSeekTextChunks(message *mistralWireObject, assistant bool) error {
+// standard Anthropic performance hint on user/assistant/tool text chunks, plus
+// the observed 1h variant on user/tool text chunks; neither sets a Mistral
+// cache TTL. Unknown hints stay native. Complete a known empty assistant slot
+// without deleting it. Empty assistant annotations are already consumed by
+// mistralAssistantEmptyAnnotations.
+func mistralDeepSeekTextChunks(message *mistralWireObject, role string) error {
+	assistant := role == "assistant"
+	allowOneHourTTL := role == "user" || role == "tool"
 	content := message.get("content")
 	if len(content) == 0 || content[0] != '[' {
 		return nil
@@ -75,7 +78,7 @@ func mistralDeepSeekTextChunks(message *mistralWireObject, assistant bool) error
 					return err
 				}
 				consume := len(hint.fields) == 1
-				if !consume && !assistant {
+				if !consume && allowOneHourTTL {
 					if err := hint.unique("ttl"); err != nil {
 						return err
 					}
