@@ -828,7 +828,7 @@ func adaptMistralReasoningParameters(o *mistralWireObject, responses, allowNone 
 	}
 	thinkingOn := false
 	if !responses {
-		if err := o.unique("messages", "thinking", "enable_thinking"); err != nil {
+		if err := o.unique("messages", "thinking", "enable_thinking", "chat_template_kwargs"); err != nil {
 			return err
 		}
 		if raw := o.get("thinking"); raw != nil {
@@ -849,6 +849,45 @@ func adaptMistralReasoningParameters(o *mistralWireObject, responses, allowNone 
 			}
 			thinkingOn = thinkingOn || bytes.Equal(raw, []byte("true"))
 			o.set("enable_thinking", nil)
+		}
+		if raw := o.get("chat_template_kwargs"); raw != nil {
+			// vLLM/SGLang clients pass thinking/template switches inside
+			// chat_template_kwargs; Mistral Chat rejects the root field with
+			// 422 code 3051 (extra_forbidden). Preserve boolean/typed thinking
+			// intent into unset effort before dropping the unsupported wrapper.
+			if !bytes.Equal(raw, []byte("null")) {
+				kwargs := scanMistralObject(raw)
+				if kwargs == nil {
+					return errors.New("Mistral Chat chat_template_kwargs must be an object or null")
+				}
+				if err := kwargs.unique("enable_thinking", "thinking"); err != nil {
+					return err
+				}
+				if v := kwargs.get("enable_thinking"); v != nil && !bytes.Equal(v, []byte("null")) {
+					if !bytes.Equal(v, []byte("true")) && !bytes.Equal(v, []byte("false")) {
+						return errors.New("Mistral Chat chat_template_kwargs.enable_thinking must be boolean or null")
+					}
+					thinkingOn = thinkingOn || bytes.Equal(v, []byte("true"))
+				}
+				if v := kwargs.get("thinking"); v != nil && !bytes.Equal(v, []byte("null")) {
+					switch {
+					case bytes.Equal(v, []byte("true")):
+						thinkingOn = true
+					case bytes.Equal(v, []byte("false")):
+					default:
+						nested := scanMistralObject(v)
+						if nested == nil || len(nested.fields) != 1 || nested.fields[0].key != "type" {
+							return errors.New("Mistral Chat chat_template_kwargs.thinking must be boolean, null, or {type:enabled|disabled}")
+						}
+						kind := mistralString(nested.get("type"))
+						if kind != "enabled" && kind != "disabled" {
+							return errors.New("Mistral Chat chat_template_kwargs.thinking.type must be enabled or disabled")
+						}
+						thinkingOn = thinkingOn || kind == "enabled"
+					}
+				}
+			}
+			o.set("chat_template_kwargs", nil)
 		}
 	}
 	unset := []byte(`"high"`)

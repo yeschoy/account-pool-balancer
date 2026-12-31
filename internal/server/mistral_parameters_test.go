@@ -277,7 +277,7 @@ func TestMistralNewParametersScope(t *testing.T) {
 		{"deepseek-v4-1-flash-1017", "/v1/responses"},
 		{"deepseek-v4-1-flash-1017", "/v1/fim/completions"},
 	} {
-		body := []byte(` { "model":"` + tc.model + `", "reasoning":{"effort":"high"},"thinking":{"type":"disabled"},"enable_thinking":true,"seed":42,"store":false,"logit_bias":{},"verbosity":"high","user":"marker","safety_identifier":"label","prompt_cache_retention":"24h","metadata":{"session_id":"keep"},"messages":[{"role":"developer","content":"keep"}] } `)
+		body := []byte(` { "model":"` + tc.model + `", "reasoning":{"effort":"high"},"thinking":{"type":"disabled"},"enable_thinking":true,"chat_template_kwargs":{"enable_thinking":true},"seed":42,"store":false,"logit_bias":{},"verbosity":"high","user":"marker","safety_identifier":"label","prompt_cache_retention":"24h","metadata":{"session_id":"keep"},"messages":[{"role":"developer","content":"keep"}] } `)
 		out, _, err := prepareMistralRequest(body, tc.path, "")
 		if err != nil || !bytes.Equal(out, body) {
 			t.Fatalf("new adaptation escaped exact scope: %s %s", tc.model, tc.path)
@@ -304,6 +304,82 @@ func TestMistralNewParametersScope(t *testing.T) {
 		st, reply := e.post(t, "/v1/chat/completions", body, map[string]string{"Authorization": "Bearer other-client"})
 		if st != 200 || e.count() != before+1 || e.call(before).body != body {
 			t.Fatalf("other provider changed: %d %s", st, reply)
+		}
+	}
+}
+func TestMistralChatTemplateKwargs(t *testing.T) {
+	e := newMistralEnv(t)
+	e.setHandler(func(w http.ResponseWriter, _ *http.Request) {
+		var sent map[string]json.RawMessage
+		if json.Unmarshal([]byte(e.call(e.count()-1).body), &sent) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, found := sent["chat_template_kwargs"]; found {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			fmt.Fprint(w, `{"object":"error","message":"chat_template_kwargs: Extra inputs are not permitted","type":"invalid_request_invalid_args","param":"chat_template_kwargs","code":"3051","raw_status_code":422}`)
+			return
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	})
+
+	for _, tc := range []struct {
+		name, model, fields, wantEffort string
+	}{
+		{"deepseek enable_thinking true", "deepseek-v4-1-flash-1017", `"chat_template_kwargs":{"enable_thinking":true},`, `"high"`},
+		{"deepseek enable_thinking false", "deepseek-v4-1-flash-1017", `"chat_template_kwargs":{"enable_thinking":false},`, `"none"`},
+		{"deepseek thinking true", "deepseek-v4-1-flash-1017", `"chat_template_kwargs":{"thinking":true,"clear_thinking":false},`, `"high"`},
+		{"deepseek thinking false", "deepseek-v4-1-flash-1017", `"chat_template_kwargs":{"thinking":false},`, `"none"`},
+		{"deepseek thinking enabled obj", "deepseek-v4-1-flash-1017", `"chat_template_kwargs":{"thinking":{"type":"enabled"}},`, `"high"`},
+		{"deepseek thinking disabled obj", "deepseek-v4-1-flash-1017", `"chat_template_kwargs":{"thinking":{"type":"disabled"}},`, `"none"`},
+		{"deepseek empty kwargs", "deepseek-v4-1-flash-1017", `"chat_template_kwargs":{},`, `"none"`},
+		{"deepseek null kwargs", "deepseek-v4-1-flash-1017", `"chat_template_kwargs":null,`, `"none"`},
+		{"deepseek escaped key", "deepseek-v4-1-flash-1017", `"chat_template_kwarg\u0073":{"enable_thinkin\u0067":true},`, `"high"`},
+		{"deepseek explicit none overrides kwargs", "deepseek-v4-1-flash-1017", `"reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":true},`, `"none"`},
+		{"deepseek explicit low overrides kwargs", "deepseek-v4-1-flash-1017", `"reasoning_effort":"low","chat_template_kwargs":{"enable_thinking":false},`, `"low"`},
+		{"glm enable_thinking false keeps high", "zai-glm-5-4", `"chat_template_kwargs":{"enable_thinking":false,"clear_thinking":false},`, `"high"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := e.count()
+			body := fmt.Sprintf(`{"model":%q,%s"prompt_cache_key":"ctk-cache","tools":[{"n":9007199254740993}],"messages":[{"role":"user","content":"hi"}]}`, tc.model, tc.fields)
+			status, reply := e.post(t, "/v1/chat/completions", body, nil)
+			if status != http.StatusOK || e.count() != before+1 || !strings.Contains(reply, `"content":"ok"`) {
+				t.Fatalf("chat_template_kwargs failed: status=%d calls=%d reply=%s", status, e.count()-before, reply)
+			}
+			call := e.call(before)
+			var got map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(call.body), &got); err != nil {
+				t.Fatalf("invalid outbound json: %v", err)
+			}
+			if _, found := got["chat_template_kwargs"]; found {
+				t.Fatalf("chat_template_kwargs leaked upstream: %s", call.body)
+			}
+			if string(got["reasoning_effort"]) != tc.wantEffort {
+				t.Fatalf("reasoning_effort = %s, want %s (body=%s)", got["reasoning_effort"], tc.wantEffort, call.body)
+			}
+			if string(got["tools"]) != `[{"n":9007199254740993}]` || call.header.Get("X-Affinity") != "ctk-cache" {
+				t.Fatalf("unrelated wire bytes or cache affinity changed: %s", call.body)
+			}
+		})
+	}
+
+	// Invalid / duplicate chat_template_kwargs fail locally with zero upstream attempts.
+	for _, bad := range []string{
+		`"chat_template_kwargs":true`,
+		`"chat_template_kwargs":[]`,
+		`"chat_template_kwargs":{"enable_thinking":"yes"}`,
+		`"chat_template_kwargs":{"thinking":"yes"}`,
+		`"chat_template_kwargs":{"thinking":{"type":"adaptive"}}`,
+		`"chat_template_kwargs":{},"chat_template_kwargs":{}`,
+		`"chat_template_kwargs":{},"chat_template_kwarg\u0073":{}`,
+		`"chat_template_kwargs":{"enable_thinking":true,"enable_thinkin\u0067":false}`,
+	} {
+		before := e.count()
+		body := `{"model":"deepseek-v4-1-flash-1017",` + bad + `,"messages":[{"role":"user","content":"hi"}]}`
+		status, reply := e.post(t, "/v1/chat/completions", body, nil)
+		if status != http.StatusBadRequest || e.count() != before {
+			t.Fatalf("invalid chat_template_kwargs was not rejected locally (%s): status=%d calls=%d reply=%s", bad, status, e.count()-before, reply)
 		}
 	}
 }
