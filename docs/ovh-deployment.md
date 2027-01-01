@@ -87,6 +87,14 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
   3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
   4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
 
+## TokenHub 兜底缓存键对齐 Mistral 流式扫描与防碰撞修复上线主服务（2027-01-01 21:43 UTC，bae0921）
+
+- 目标服务：主服务 `account-pool-balancer`（蓝绿零中断切换：`green -> blue`，入口网关 `account-pool-balancer` 未重启）。
+- 入库：`bae0921`（基于 `b30930b`）：重构 `internal/server/tencentcloudmaas.go` 的 `tcmaasStableConversation`，直接复用 `mistral_stable_conversation.go` 的零 `map` 分配 `json.RawMessage` 流式扫描器与单遍零正则时间戳归一化器（保留 TokenHub 的 `model` 隔离分段）——修复 >256B Base64 PNG/JPEG 截图同头碰撞（改用 `uint64(len) + 头尾 64KiB` SHA-256 采样）、修复 Responses `reasoning -> function_call` 锚点遗漏、将 `firstAssistant` 截断至 4096B 并对 `followUp` 流式时间戳归一化、非短开场白遇首条 `assistant` 立即退出、Gemini `contents` 扫描限 12 条。新增 `TestTencentCloudMaaSStreamingFallbackHardening`，本地 17 组 TokenHub + 3 组 Mistral `-race` 测试全过；GitHub Actions `CI & Publish Image`（`53203592163`）全套测试与 GHCR 推送通过（`ghcr.io/yeschoy/account-pool-balancer:bae0921`，`sha256:61e082338a4a…`）。
+- 切换：执行 `./scripts/deploy-ovh.sh --service account-pool-balancer --tag bae0921` 完成蓝绿切换（`pull=1.35s`、`warm=1.26s`、`switch=0.04s`、`verify_and_drain=75.48s`、**停机 `0.00s`**）；回退镜像保留为 `account-pool-balancer:rollback-20270101T214158Z`，轻量原子备份存 `/home/ubuntu/backups/account-pool-balancer/20270101T214158Z-bae0921d668563b1545ad750bfaf2332`。
+- 验收：`account-pool-balancer-blue`（`bae0921`，`healthy`、0 重启、1000:1000）与网关 `account-pool-balancer`（`healthy`、0 重启）均正常；`new-api` 分别探活 `http://account-pool-balancer:8790/healthz` 与 `http://opendesign-balancer:8790/healthz` 均通过；公网 `https://ods.yeschoy.io/healthz` 200；`config.json` SHA256 一致（`cfba9cfe866feecc`）。
+- 回退：`./scripts/rollback-ovh.sh --service account-pool-balancer`。
+
 ## 主服务迁移至 Rust 稳定网关 + 蓝绿零中断架构并上线（2027-01-01 21:00 UTC，daf6242）
 
 - 目标服务：主服务 `account-pool-balancer`（`/home/ubuntu/project/account-pool-balancer`）；`tokenhub-balancer`（`9c655da`）未触碰。
