@@ -141,7 +141,7 @@ func TestMistralOrdinaryBindingSurvivesServerRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { restarted.stopPerch(); restarted.logs.Close() })
+	t.Cleanup(func() { restarted.logs.Close() })
 	headers := http.Header{}
 	headers.Set("Session-Id", h["Session-Id"])
 	obj, _ := parseRequestBody([]byte(body))

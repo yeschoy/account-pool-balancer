@@ -33,11 +33,7 @@ func deleteLogReq(s *Server, kind, id string) *httptest.ResponseRecorder {
 	req.SetPathValue("kind", kind)
 	req.SetPathValue("id", id)
 	out := httptest.NewRecorder()
-	if kind == "perch" {
-		s.apiDeletePerchLog(out, req)
-	} else {
-		s.apiDeleteLog(out, req)
-	}
+	s.apiDeleteLog(out, req)
 	return out
 }
 

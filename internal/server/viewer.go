@@ -102,16 +102,11 @@ func viewerAccount(a accountView) accountView {
 	}
 	if a.Quota != nil {
 		q := *a.Quota
-		q.WorkspaceMemberID, q.LastError, q.CatalogError, q.PerchError = "", "", "", ""
+		q.WorkspaceMemberID, q.LastError, q.CatalogError = "", "", ""
 		if q.Factory != nil {
 			f := *q.Factory
 			f.UserID, f.OrgID, f.QuotaError = "", "", ""
 			q.Factory = &f
-		}
-		if q.ALTAPI != nil {
-			alt := *q.ALTAPI
-			alt.UserID, alt.Username, alt.BalanceSource = 0, "", ""
-			q.ALTAPI = &alt
 		}
 		v.Quota = &q
 	}

@@ -45,22 +45,13 @@ const context = {
   logState: {},
   setInterval(fn) { const id = nextTimer++; timers.set(id, fn); return id; },
   clearInterval(id) { timers.delete(id); },
-  stopPerchRegistrationPolling() {}, stopTHPolling() {}, stopMistralPolling() {},
-  startX50Polling() {}, stopX50Polling() {}, startTelnyxPolling() {}, stopTelnyxPolling() {},
-  startLinerPolling() {}, stopLinerPolling() {},
-  startALTPolling() {}, stopALTPolling() {},
-  startALTAutoPolling() {}, stopALTAutoPolling() {},
+  stopTHPolling() {}, stopMistralPolling() {},
   startDeployPolling() {}, stopDeployPolling() {},
   toast(message) { throw new Error(message); },
 };
 for (const name of ['loadOverview', 'loadAccounts', 'loadKeys', 'loadSettings', 'loadLogs',
-  'loadPerchOverview', 'loadPerchAccounts', 'loadPerchRequests', 'loadPerchRegistrations',
-  'loadPerchAutosignup', 'loadPerchKeys', 'loadPerchSettings', 'loadTHOverview',
-  'loadTHRegistrations', 'loadTHSettings', 'loadMistralRegistrations',
-  'loadDeployRegistrations', 'loadDeploySettings',
-  'loadX50Registrations', 'loadX50Settings', 'loadTelnyxRegistrations', 'loadTelnyxSettings',
-  'loadLinerRegistrations', 'loadLinerSettings', 'loadPools',
-  'loadALTStatus', 'loadALTRegistrations', 'loadALTSettings']) {
+  'loadTHOverview', 'loadTHRegistrations', 'loadTHSettings', 'loadMistralRegistrations',
+  'loadDeployRegistrations', 'loadDeploySettings', 'loadPools']) {
   context[name] = async () => { loaded.push(name); };
 }
 vm.createContext(context);
@@ -76,8 +67,7 @@ for (const provider of vm.runInContext('POOLS', context)) {
   assert.equal(mistralSeparator.classList.contains('hidden'), provider !== 'mistral', provider + ' separator visibility');
   const before = loaded.length;
   context.go('mregister');
-  // 50X 已具有通用推理管理页，跨池专属深链回到概览。
-  assert.equal(context.currentPage, provider === 'mistral' ? 'mregister' : provider === 'perch' ? 'perch' : provider === 'telnyx' ? 'telnyxreg' : provider === 'liner' ? 'linerreg' : 'overview');
+  assert.equal(context.currentPage, provider === 'mistral' ? 'mregister' : 'overview');
   assert.equal(context.hash, '#' + context.currentPage);
   assert.equal(sections.find(el => el.id === 'page-mregister').classList.contains('hidden'), provider !== 'mistral');
   assert.equal(loaded.slice(before).includes('loadMistralRegistrations'), provider === 'mistral', provider + ' deep-link isolation');
@@ -86,7 +76,7 @@ for (const provider of vm.runInContext('POOLS.filter(p => p !== "mistral")', con
   switchPool('mistral');
   context.go('mregister');
   switchPool(provider);
-  assert.equal(context.currentPage, provider === 'perch' ? 'perch' : provider === 'telnyx' ? 'telnyxreg' : provider === 'liner' ? 'linerreg' : 'overview');
+  assert.equal(context.currentPage, 'overview');
   assert.equal(registration.classList.contains('hidden'), true);
   assert.equal(mistralSeparator.classList.contains('hidden'), true);
 }
@@ -97,46 +87,12 @@ for (const provider of vm.runInContext('POOLS', context)) {
     assert.equal(anchors.find(el => el.dataset.page === page).classList.contains('hidden'), provider !== 'deploy');
     const before = loaded.length;
     context.go(page);
-    assert.equal(context.currentPage, provider === 'deploy' ? page : provider === 'perch' ? 'perch' : provider === 'telnyx' ? 'telnyxreg' : provider === 'liner' ? 'linerreg' : 'overview');
+    assert.equal(context.currentPage, provider === 'deploy' ? page : 'overview');
     assert.equal(loaded.slice(before).includes(loader), provider === 'deploy', provider + ' Deploy deep-link isolation');
     assert.equal(loaded.slice(before).includes('initDeployPage'), provider === 'deploy', 'Deploy deep links bind handlers');
   }
 }
-// 50X owns exactly its two pages: the registration machine and its settings.
-for (const provider of vm.runInContext('POOLS', context)) {
-  vm.runInContext(`pool = ${JSON.stringify(provider)}; renderPoolTabs();`, context);
-  for (const [page, loader] of [['x50reg', 'loadX50Registrations'], ['x50settings', 'loadX50Settings']]) {
-    assert.equal(anchors.find(el => el.dataset.page === page).classList.contains('hidden'), provider !== 'x50', provider + ' 50X page visibility');
-    const before = loaded.length;
-    context.go(page);
-    assert.equal(loaded.slice(before).includes(loader), provider === 'x50', provider + ' 50X page isolation');
-  }
-}
-
-// Liner 只有注册机：两个专属页只属于 liner。
-for (const provider of vm.runInContext('POOLS', context)) {
-  vm.runInContext(`pool = ${JSON.stringify(provider)}; renderPoolTabs();`, context);
-  for (const [page, loader] of [['linerreg', 'loadLinerRegistrations'], ['linersettings', 'loadLinerSettings']]) {
-    assert.equal(anchors.find(el => el.dataset.page === page).classList.contains('hidden'), provider !== 'liner', provider + ' Liner page visibility');
-    const before = loaded.length;
-    context.go(page);
-    assert.equal(loaded.slice(before).includes(loader), provider === 'liner', provider + ' Liner page isolation');
-  }
-}
-
-// ALTapi 有自己的推理号池：通用管理页（概览/账号/密钥/路由/日志）在它下面也要
-// 可见可用，另外还有两个注册机专属页。这里守的是「通用页不被误隐藏」和
-// 「专属页只在 altapi 出现」两件事。
-for (const provider of vm.runInContext('POOLS', context)) {
-  vm.runInContext(`pool = ${JSON.stringify(provider)}; renderPoolTabs();`, context);
-  for (const [page, loader] of [['altreg', 'loadALTRegistrations'], ['altsettings', 'loadALTSettings']]) {
-    assert.equal(anchors.find(el => el.dataset.page === page).classList.contains('hidden'), provider !== 'altapi', provider + ' ALTapi page visibility');
-    const before = loaded.length;
-    context.go(page);
-    assert.equal(loaded.slice(before).includes(loader), provider === 'altapi', provider + ' ALTapi page isolation');
-  }
-}
-// 通用页在任何池下都不能被隐藏（包括 altapi）。
+// 通用页在任何池下都不能被隐藏。
 for (const provider of vm.runInContext('POOLS', context)) {
   vm.runInContext(`pool = ${JSON.stringify(provider)}; renderPoolTabs();`, context);
   for (const page of ['overview', 'accounts', 'keys', 'routing', 'requests', 'errors', 'details']) {
@@ -147,10 +103,10 @@ for (const provider of vm.runInContext('POOLS', context)) {
 }
 
 // Existing provider-owned registration links retain their original scope.
-for (const provider of ['perch', 'tokenharbor', 'mistral', 'deploy']) {
+for (const provider of ['tokenharbor', 'mistral', 'deploy']) {
   switchPool(provider);
-  for (const page of ['pregister', 'thregister', 'mregister', 'dreg', 'dsettings']) {
-    const owner = { pregister: 'perch', thregister: 'tokenharbor', mregister: 'mistral', dreg: 'deploy', dsettings: 'deploy' }[page];
+  for (const page of ['thregister', 'mregister', 'dreg', 'dsettings']) {
+    const owner = { thregister: 'tokenharbor', mregister: 'mistral', dreg: 'deploy', dsettings: 'deploy' }[page];
     assert.equal(anchors.find(el => el.dataset.page === page).classList.contains('hidden'), provider !== owner);
   }
 }
@@ -168,7 +124,7 @@ context.loadMistralCandidates = async () => {};
   await context.loadMistralRegistrations();
   const timer = vm.runInContext('mistralPollTimer', context);
   assert.ok(timers.has(timer));
-  switchPool('perch');
+  switchPool('tokenharbor');
   assert.equal(timers.has(timer), false, 'leaving Mistral clears its polling timer');
   assert.equal(vm.runInContext('mistralPollTimer', context), null);
 
@@ -193,7 +149,7 @@ context.loadMistralCandidates = async () => {};
   assert.equal(calls, 0, 'other pools cannot directly load Mistral registration');
   // A sub-account sees only its granted log pages on its granted pools, and
   // deep links to anything else land on a granted page without loading it.
-  vm.runInContext('me = { role: "viewer", username: "ops", pages: ["requests"] }; poolStates = { mistral: true, perch: true }; pool = "mistral"; renderPoolTabs();', context);
+  vm.runInContext('me = { role: "viewer", username: "ops", pages: ["requests"] }; poolStates = { mistral: true, tokenharbor: true }; pool = "mistral"; renderPoolTabs();', context);
   for (const el of anchors) assert.equal(el.classList.contains('hidden'), el.dataset.page !== 'requests', 'viewer nav ' + el.dataset.page);
   for (const page of ['overview', 'accounts', 'routing', 'errors', 'details', 'pools', 'users', 'mregister']) {
     const before = loaded.length;
@@ -203,8 +159,8 @@ context.loadMistralCandidates = async () => {};
   }
   assert.equal(vm.runInContext('poolEnabled("river")', context), false, 'ungranted pools are not tabs');
   assert.equal(node('#btn-rq-clear').classList.contains('hidden'), true, 'viewer cannot clear logs');
-  switchPool('perch');
-  assert.equal(context.currentPage, 'prequests', 'Perch request logs are its granted page');
+  switchPool('tokenharbor');
+  assert.equal(context.currentPage, 'requests', 'TokenHarbor request logs are its granted page');
   vm.runInContext('poolStates = { mistral: false }; pool = "mistral";', context);
   context.go('requests');
   assert.equal(context.currentPage, 'noaccess', 'a switched-off granted pool shows no data');

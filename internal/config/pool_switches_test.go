@@ -12,7 +12,7 @@ func TestPoolSwitchesBackwardsCompatibility(t *testing.T) {
 			t.Fatal("legacy pool disabled", p)
 		}
 	}
-	c.PoolSwitches = map[string]bool{ProviderFactory: false, ProviderDeploy: false, "telnyx": false}
+	c.PoolSwitches = map[string]bool{ProviderFactory: false, ProviderDeploy: false}
 	if e := c.Normalize(); e != nil {
 		t.Fatal(e)
 	}

@@ -340,7 +340,7 @@ func newMistralWorkspaceServer(t *testing.T) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.stopPerch(); s.logs.Close() })
+	t.Cleanup(func() { s.logs.Close() })
 	if _, err := s.cfg.Update(-1, func(c *config.Config) error {
 		c.Quota.Enabled = false
 		c.Mistral.BaseURL = up.URL + "/v1"

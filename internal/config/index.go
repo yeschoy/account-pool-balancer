@@ -92,9 +92,6 @@ func (c *Config) ClientKey(id string) (ClientKey, bool) {
 // trusted merely because the account ID matched a previously indexed entry.
 func (c *Config) NativeBindingSource(a Account) string {
 	base := c.RuntimeBase(a)
-	if a.Provider == ProviderX50 {
-		return HashKey(a.Provider + "\x00" + a.RuntimeKey + "\x00" + a.ControlKey + "\x00" + a.ProxyURL + "\x00" + base)
-	}
 	if a.Provider == ProviderFactory && a.FactoryRefreshToken != "" {
 		// OAuth access tokens rotate; the quota/account source must not, or
 		// every refresh would discard its snapshot and bindings. The WorkOS

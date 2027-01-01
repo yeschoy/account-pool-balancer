@@ -125,3 +125,10 @@ func (c *Config) normalizeDeploy() error {
 	}
 	return nil
 }
+
+// NativeChatOnly reports pools that only serve native OpenAI Chat Completions
+// (plus Responses/Messages adapters where applicable) and bind model catalogs
+// to credential/source hashes.
+func NativeChatOnly(provider string) bool {
+	return provider == ProviderDeploy
+}

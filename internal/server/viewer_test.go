@@ -71,7 +71,7 @@ func TestViewerScopedReadOnlyAccess(t *testing.T) {
 	if w := admin.do("POST", "/api/viewers", `{"username":"OPS","password":"viewer-pass-1","pools":[],"pages":[]}`); w.Code != 400 {
 		t.Fatalf("duplicate username accepted: %d", w.Code)
 	}
-	if w := admin.do("POST", "/api/viewers", `{"username":"x2","password":"viewer-pass-1","pools":["telnyx"],"pages":[]}`); w.Code != 400 {
+	if w := admin.do("POST", "/api/viewers", `{"username":"x2","password":"viewer-pass-1","pools":["unknown-pool"],"pages":[]}`); w.Code != 400 {
 		t.Fatalf("ungrantable pool accepted: %d", w.Code)
 	}
 	if w := admin.do("POST", "/api/viewers", `{"username":"x3","password":"viewer-pass-1","pools":[],"pages":["details"]}`); w.Code != 400 {

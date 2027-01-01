@@ -31,7 +31,6 @@ func newFactoryEnv(t *testing.T) *deployTestEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(e.s.stopAltAuto)
 	e.mu.Lock()
 	e.handler = func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -196,7 +195,7 @@ func TestFactoryManagementRoundTripAndQuotaPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { loaded.stopAltAuto(); loaded.stopPerch(); loaded.logs.Close() })
+	t.Cleanup(func() { loaded.logs.Close() })
 	if q := loaded.quota.Get("f1"); q == nil || q.Factory == nil || q.Factory.QuotaState != "unsupported-credential" {
 		t.Fatal("persisted quota missing")
 	}

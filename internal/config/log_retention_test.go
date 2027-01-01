@@ -4,7 +4,7 @@ import "testing"
 
 func TestLogRetentionDefaultsSevenDaysAndPreservesConfiguredValue(t *testing.T) {
 	c := Default()
-	if c.Logs.RetentionDays != 7 || c.Perch.LogRetentionDays != 7 {
+	if c.Logs.RetentionDays != 7 {
 		t.Fatal("new configurations must default to seven days")
 	}
 	for _, days := range []int{1, 7, 30, 365} {

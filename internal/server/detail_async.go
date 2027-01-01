@@ -3,7 +3,6 @@ package server
 import (
 	"log"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -24,8 +23,8 @@ import (
 // blocking the request: a diagnostic record must never slow the link it
 // describes. The request log itself is still written synchronously.
 const (
-	detailWorkers  = 2
-	detailMaxJobs  = 256
+	detailWorkers  = 4
+	detailMaxJobs  = 512
 	detailMaxBytes = 256 << 20
 )
 
@@ -40,8 +39,8 @@ type detailJob struct {
 }
 
 type detailQueue struct {
-	mu      sync.Mutex
-	started bool
+	mu      sync.RWMutex
+	started atomic.Bool
 	closed  bool
 	ch      chan detailJob
 	queued  atomic.Int64
@@ -61,32 +60,54 @@ func (s *Server) deferDetail(cost int64, build func()) bool {
 	return s.enqueueDetail(cost, build)
 }
 
+func (q *detailQueue) reserveBytes(cost int64) bool {
+	for {
+		used := q.queued.Load()
+		if cost > detailMaxBytes-used {
+			return false
+		}
+		if q.queued.CompareAndSwap(used, used+cost) {
+			return true
+		}
+	}
+}
+
 func (s *Server) enqueueDetail(cost int64, build func()) bool {
 	q := &s.details
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	if !q.started.Load() {
+		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			s.noteDetailDropped()
+			return false
+		}
+		if !q.started.Load() {
+			q.ch = make(chan detailJob, detailMaxJobs)
+			for range detailWorkers {
+				q.workers.Add(1)
+				go q.run(s.noteDetailDropped)
+			}
+			q.started.Store(true)
+		}
+		q.mu.Unlock()
+	}
+	// Hold RLock so concurrent request goroutines enqueue in parallel while
+	// closeDetails acquires Lock to drain and close q.ch without racing sends.
+	q.mu.RLock()
+	defer q.mu.RUnlock()
 	if q.closed {
 		s.noteDetailDropped()
 		return false
 	}
-	if !q.started {
-		q.started = true
-		q.ch = make(chan detailJob, detailMaxJobs)
-		for range detailWorkers {
-			q.workers.Add(1)
-			go q.run(s.noteDetailDropped)
-		}
-	}
 	if cost < 0 {
 		cost = 0
 	}
-	if q.queued.Load()+cost > detailMaxBytes {
+	if !q.reserveBytes(cost) {
 		s.noteDetailDropped()
 		return false
 	}
 	// Reserve before publishing: a worker may complete as soon as it receives
 	// the job, and queued bytes must never transiently become negative.
-	q.queued.Add(cost)
 	q.pending.Add(1)
 	select {
 	case q.ch <- detailJob{cost: cost, build: build}:
@@ -129,7 +150,7 @@ func (s *Server) closeDetails() {
 		return
 	}
 	q.closed = true
-	if q.started {
+	if q.started.Load() {
 		close(q.ch)
 	}
 	q.mu.Unlock()
@@ -169,41 +190,28 @@ func (s *Server) buildDetail(in detailInput) {
 		}
 		d.UpstreamAttempts = attempts
 	}
-	d.RequestHeaders = maskHeaders(cfg, in.reqHeader)
-	d.ResponseHeaders = maskHeaders(cfg, in.respHeader)
-	redactSession := func() {
-		for _, name := range cfg.Routing.SessionHeaders {
-			for key := range d.RequestHeaders {
-				if strings.EqualFold(key, name) {
-					d.RequestHeaders[key] = []string{"[REDACTED]"}
-				}
-			}
-		}
-	}
 	capturedBody := in.reqBody
-	if provider == config.ProviderOpenCodeGo || provider == config.ProviderTencentCloudMaaS {
-		d.RequestHeaders = maskHeaders(cfg, goPrivateHeaders(in.reqHeader))
-		redactSession()
-		d.ResponseHeaders = maskHeaders(cfg, goPrivateHeaders(in.respHeader))
+	respBody := in.respBody
+	switch {
+	case provider == config.ProviderOpenCodeGo || provider == config.ProviderTencentCloudMaaS:
+		d.RequestHeaders = maskHeadersFor(cfg, in.reqHeader, headerMaskGo, cfg.Routing.SessionHeaders)
+		d.ResponseHeaders = maskHeadersFor(cfg, in.respHeader, headerMaskGo, nil)
 		capturedBody = goPrivateBody(in.reqBody)
-	}
-	if provider == config.ProviderTokenHarbor || config.IsMistralFamily(provider) || config.NativeGateway(provider) {
-		d.RequestHeaders = maskHeaders(cfg, thPrivateHeaders(in.reqHeader))
-		redactSession()
-		d.ResponseHeaders = maskHeaders(cfg, thPrivateHeaders(in.respHeader))
+		respBody = goPrivateBody(respBody)
+	case provider == config.ProviderTokenHarbor || config.IsMistralFamily(provider) || config.NativeGateway(provider):
+		d.RequestHeaders = maskHeadersFor(cfg, in.reqHeader, headerMaskTH, cfg.Routing.SessionHeaders)
+		d.ResponseHeaders = maskHeadersFor(cfg, in.respHeader, headerMaskTH, nil)
 		var cut bool
 		capturedBody, cut = thBodyPreview(in.reqBody, in.identities, in.max)
 		d.RequestBodyTruncated = d.RequestBodyTruncated || cut
+		respBody = thPrivateBody(respBody, in.identities)
+	default:
+		d.RequestHeaders = maskHeadersFor(cfg, in.reqHeader, headerMaskDefault, nil)
+		d.ResponseHeaders = maskHeadersFor(cfg, in.respHeader, headerMaskDefault, nil)
 	}
 	var reqCut bool
 	d.RequestBody, reqCut = maskBody(cfg, capturedBody, in.max)
 	d.RequestBodyTruncated = d.RequestBodyTruncated || reqCut
-	respBody := in.respBody
-	if provider == config.ProviderOpenCodeGo || provider == config.ProviderTencentCloudMaaS {
-		respBody = goPrivateBody(respBody)
-	} else if provider == config.ProviderTokenHarbor || config.IsMistralFamily(provider) || config.NativeGateway(provider) {
-		respBody = thPrivateBody(respBody, in.identities)
-	}
 	d.ResponseBody, _ = maskBody(cfg, respBody, len(respBody))
 	d.ResponseBodyTruncated = in.respCut
 	s.logs.Append("details", d.TS, d)

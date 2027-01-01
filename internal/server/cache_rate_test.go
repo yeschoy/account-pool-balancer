@@ -33,7 +33,6 @@ func TestResetCacheRateAdminScopeAndPersistence(t *testing.T) {
 		{"mistral", true, false, http.StatusForbidden},
 		{"", true, true, http.StatusBadRequest},
 		{"unknown", true, true, http.StatusBadRequest},
-		{"perch", true, true, http.StatusBadRequest},
 		{"mistral", true, true, http.StatusOK},
 	} {
 		r := httptest.NewRequest("POST", "/api/stats/reset-cache-rate?provider="+tc.provider, nil)

@@ -148,7 +148,7 @@ func TestMistralCacheAuditStartupOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { s.stopPerch(); s.logs.Close() }()
+	defer func() { s.logs.Close() }()
 	if s.mistralAudit == nil || s.mistralAudit.keyID != "startup-audit" {
 		t.Fatal("startup option not wired")
 	}

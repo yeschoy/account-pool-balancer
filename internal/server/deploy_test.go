@@ -75,7 +75,7 @@ func newDeployEnv(t *testing.T) *deployTestEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { e.s.stopPerch(); e.s.logs.Close() })
+	t.Cleanup(func() { e.s.logs.Close() })
 	_, err = e.s.cfg.Update(-1, func(c *config.Config) error {
 		c.Deploy.BaseURL = e.up.URL + "/api/v1"
 		r := c.Deploy.EffectiveRouting()

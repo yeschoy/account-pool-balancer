@@ -60,7 +60,7 @@ func newMSEEnv(t testing.TB) *msEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { e.s.stopPerch(); e.s.logs.Close() })
+	t.Cleanup(func() { e.s.logs.Close() })
 	_, err = e.s.cfg.Update(-1, func(c *config.Config) error {
 		c.Quota.Enabled = false
 		c.ModelStudio.BaseOverride = e.up.URL

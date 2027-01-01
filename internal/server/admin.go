@@ -26,7 +26,6 @@ import (
 	"account-pool-balancer/internal/egressid"
 	"account-pool-balancer/internal/logstore"
 	"account-pool-balancer/internal/opencode"
-	"account-pool-balancer/internal/perchstore"
 	"account-pool-balancer/internal/pool"
 	"account-pool-balancer/internal/pricing"
 	"account-pool-balancer/internal/quota"
@@ -148,14 +147,9 @@ func (s *Server) registerAdmin(mux *http.ServeMux) {
 	a("POST /api/workflow/preview", s.apiPreview)
 	a("POST /api/workflow/reset-counts", s.apiResetCounts)
 	a("POST /api/config/reload", s.apiReload)
-	s.registerPerch(mux, a)
 	s.registerTokenHarbor(mux, a)
 	s.registerMistral(mux, a)
 	s.registerDeploy(mux, a)
-	s.registerALTAPI(mux, a)
-	s.registerX50(mux, a)
-	s.registerTelnyx(mux, a)
-	s.registerLiner(mux, a)
 }
 
 func readBody(r *http.Request, v any) error {
@@ -495,12 +489,6 @@ type accountView struct {
 	Usage24h stats.Bucket `json:"usage24h"`
 	// CacheLifetime is the account's never-expiring cache tally.
 	CacheLifetime stats.CacheTally `json:"cacheLifetime"`
-	// Perch accounts have no API key: these carry their session state and
-	// the link to the Perch console page (never a token).
-	PerchUserID        string    `json:"perchUserId,omitempty"`
-	PerchRefreshFailed bool      `json:"perchRefreshFailed,omitempty"`
-	PerchLastError     string    `json:"perchLastError,omitempty"`
-	PerchLastErrorAt   time.Time `json:"perchLastErrorAt,omitzero"`
 	// ModelStudio accounts report their plan and an explicit Credits state:
 	// the upstream has no balance API for an inference key, so the console
 	// must show "unknown / not connected" rather than a fabricated number.
@@ -602,25 +590,7 @@ func (s *Server) accountViews(cfg *config.Config) []accountView {
 			v.ModelStudioQuotaState = quota.ModelStudioQuotaNotConnected
 			v.ModelStudioQuotaNote = quota.ModelStudioQuotaReason
 		}
-		if a.Provider == config.ProviderPerch {
-			v.PerchUserID, v.PerchRefreshFailed = a.PerchUserID, a.PerchRefreshFailed
-			v.PerchLastError, v.PerchLastErrorAt = a.PerchLastError, a.PerchLastErrorAt
-			// the session lives in perch-secrets.json, not in config.json
-			v.RuntimeKey, v.ControlKey, v.HasControlKey = "", "", false
-			if s.perch != nil {
-				if sec, ok := s.perch.keeper.Get(a.ID); ok {
-					sm := perchstore.Summarize(sec)
-					if sm.ExpiresAt.After(time.Now()) {
-						v.Runtime.Status = "ok"
-					} else if v.Runtime.Status == "no-key" {
-						v.Runtime.Status = "session-expired"
-					}
-				} else if v.Runtime.Status == "" || v.Runtime.Status == "no-key" {
-					v.Runtime.Status = "no-session"
-				}
-			}
-		}
-		if q := snaps[a.ID]; q != nil && (q.WorkspaceID != "" || !q.PlanAt.IsZero() || q.LastError != "" || !q.CatalogAt.IsZero() || q.OpenCode != nil || q.Ollama != nil || q.Mistral != nil || q.Factory != nil || q.X50 != nil || q.ALTAPI != nil) {
+		if q := snaps[a.ID]; q != nil && (q.WorkspaceID != "" || !q.PlanAt.IsZero() || q.LastError != "" || !q.CatalogAt.IsZero() || q.OpenCode != nil || q.Ollama != nil || q.Mistral != nil || q.Factory != nil) {
 			v.Quota = q
 			switch a.Provider {
 			case config.ProviderOpenDesign:
@@ -651,10 +621,6 @@ func (s *Server) accountViews(cfg *config.Config) []accountView {
 					q.WorkspaceID = q.Mistral.Org
 				}
 				v.QuotaFresh = q.FreshMistral(now, time.Duration(cfg.ForProvider(a.Provider).Quota.StaleSec)*time.Second)
-			case config.ProviderALTAPI:
-				v.QuotaFresh = q.FreshALTAPIBalance(cfg, a, now)
-			case config.ProviderX50:
-				v.QuotaFresh = q.FreshX50(now, time.Duration(cfg.X50.EffectiveQuota().StaleSec)*time.Second)
 			case config.ProviderFactory:
 				v.QuotaFresh = q.Factory.Fresh(now, time.Duration(cfg.Factory.EffectiveQuota().StaleSec)*time.Second)
 			case config.ProviderDeploy:
@@ -724,9 +690,7 @@ type accountInput struct {
 	Provider         *string `json:"provider"`
 	Name             *string `json:"name"`
 	Email            *string `json:"email"`
-	// UserID is the provider-side account id. For altapi it is not cosmetic:
-	// /api/user/self requires New-Api-User to equal it, so without it the
-	// balance read is impossible.
+	// UserID is the provider-side account id.
 	UserID          *string `json:"userId"`
 	Note            *string `json:"note"`
 	Group           *string `json:"group"`
@@ -808,10 +772,6 @@ func (s *Server) apiCreateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.RuntimeKey == nil || strings.TrimSpace(*in.RuntimeKey) == "" {
 		apiError(w, http.StatusBadRequest, errors.New("runtimeKey is required"))
-		return
-	}
-	if config.ProviderForKey(strings.TrimSpace(*in.RuntimeKey)) == config.ProviderX50 && in.Provider != nil && strings.TrimSpace(*in.Provider) != config.ProviderX50 {
-		apiError(w, 400, errors.New("50X Key不能导入其他号池"))
 		return
 	}
 	a := config.Account{ID: config.NewID("acc_"), Enabled: true}
@@ -1020,26 +980,6 @@ func (s *Server) apiAccountAction(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		started := time.Now()
 		err := s.quota.RefreshNow(ctx, a)
-		if a.Provider == config.ProviderX50 {
-			current := s.cfg.Get()
-			n, exists := current.Account(id)
-			q := s.quota.Get(id)
-			if !exists || quota.ResponseBindingSource(cfg, a) != quota.ResponseBindingSource(current, n) || q == nil || q.CatalogSource != quota.ResponseBindingSource(current, n) {
-				apiError(w, 409, errors.New("50X来源已变化，请重新刷新"))
-				return
-			}
-			fresh := q.FreshX50(time.Now(), time.Duration(current.X50.EffectiveQuota().StaleSec)*time.Second) && !q.X50.At.Before(started)
-			message := "额度已刷新"
-			if !fresh {
-				message = "额度未知或刷新失败，保留历史读数"
-				if err != nil {
-					message = err.Error()
-				}
-			}
-			s.metaDirty.Store(true)
-			writeJSON(w, 200, map[string]any{"ok": fresh, "quotaRefreshed": fresh, "catalogRefreshed": q.CatalogError == "" && !q.CatalogAt.Before(started), "message": message})
-			return
-		}
 		if a.Provider == config.ProviderFactory {
 			current := s.cfg.Get()
 			n, exists := current.Account(id)
@@ -1237,9 +1177,7 @@ func (s *Server) apiTestAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client := s.httpClient(a.ProxyURL)
-	if a.Provider == config.ProviderX50 {
-		client = s.x50HTTPClient(cfg, a.ProxyURL)
-	} else if a.Provider == config.ProviderDeploy {
+	if a.Provider == config.ProviderDeploy {
 		client = s.deployHTTPClient(cfg, a.ProxyURL)
 	} else if a.Provider == config.ProviderTencentCloudMaaS {
 		client = s.tcmaasHTTPClient(cfg, a.ProxyURL)
@@ -1299,18 +1237,7 @@ func (s *Server) apiTestAccount(w http.ResponseWriter, r *http.Request) {
 			out["quota"] = map[string]any{"state": quota.TencentCloudMaaSQuotaNotConnected, "reason": quota.TencentCloudMaaSQuotaReason}
 		}
 	}
-	if a.Provider == config.ProviderX50 {
-		err := s.quota.RefreshNow(ctx, a)
-		q := s.quota.Get(a.ID)
-		fresh := q != nil && q.CatalogSource == quota.ResponseBindingSource(s.cfg.Get(), a) && q.FreshX50(time.Now(), time.Duration(cfg.X50.EffectiveQuota().StaleSec)*time.Second)
-		msg := ""
-		if err != nil {
-			msg = err.Error()
-		}
-		out["balance"] = map[string]any{"ok": fresh, "error": msg, "state": q}
-		s.metaDirty.Store(true)
-	}
-	if a.ControlKey != "" && a.Provider != config.ProviderX50 {
+	if a.ControlKey != "" {
 		qc := &quota.Client{Base: cfg.Upstream.ControlBase, HTTP: client}
 		if ws, err := qc.Workspace(ctx, a.ControlKey, a.ID); err != nil {
 			out["control"] = map[string]any{"ok": false, "error": err.Error()}
@@ -1333,8 +1260,6 @@ func (s *Server) apiTestAccount(w http.ResponseWriter, r *http.Request) {
 		model := in.Model
 		if model == "" {
 			switch a.Provider {
-			case config.ProviderX50:
-				model = config.X50DefaultModel
 			case config.ProviderDeploy:
 				model = config.DeployDefaultModel
 			case config.ProviderRiver:
@@ -1786,22 +1711,8 @@ type settingsDoc struct {
 	Mistral     *config.Mistral      `json:"mistral,omitempty"`
 	ModelStudio      *modelStudioSettings      `json:"modelStudio,omitempty"`
 	TencentCloudMaaS *tencentCloudMaaSSettings `json:"tencentCloudMaaS,omitempty"`
-	X50         *x50Settings         `json:"x50,omitempty"`
-	Factory     *config.Factory      `json:"factory,omitempty"`
-	Deploy      *deploySettings      `json:"deploy,omitempty"`
-	ALTAPI      *altapiSettings      `json:"altapi,omitempty"`
-}
-
-// altapiSettings is the console-editable part of the altapi pool. The balance
-// divisor lives here because a fork could change quota_per_unit; the live
-// /api/status value still wins per read.
-type altapiSettings struct {
-	BaseURL           string   `json:"baseUrl"`
-	QuotaPerUnit      *float64 `json:"quotaPerUnit,omitempty"`
-	ModelSyncSec      *int     `json:"modelSyncSec,omitempty"`
-	DetailLog         *bool    `json:"detailLog,omitempty"`
-	LowBalanceDisable *bool    `json:"lowBalanceDisable,omitempty"`
-	MinBalanceUSD     *float64 `json:"minBalanceUsd,omitempty"`
+	Factory          *config.Factory           `json:"factory,omitempty"`
+	Deploy           *deploySettings           `json:"deploy,omitempty"`
 }
 
 type deploySettings struct {
@@ -1860,9 +1771,6 @@ func (s *Server) apiSettings(w http.ResponseWriter, r *http.Request) {
 	errRules, retRules := c.RulesFor(prov)
 	defErr := config.DefaultErrorRulesFor(prov)
 	defaultPrices := pricing.Defaults()
-	if prov == config.ProviderX50 {
-		defaultPrices = c.X50.EffectivePricing().Models
-	}
 	if prov == config.ProviderFactory {
 		defaultPrices = c.Factory.EffectivePricing().Models
 	}
@@ -1892,7 +1800,7 @@ func (s *Server) apiSettings(w http.ResponseWriter, r *http.Request) {
 	tcReqLog := c.TencentCloudMaaS.RequestsEnabled()
 	tcErrLog := c.TencentCloudMaaS.ErrorsEnabled()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"settings":   settingsDoc{Factory: &c.Factory, TencentCloudMaaS: &tencentCloudMaaSSettings{BaseURL: c.TencentCloudMaaS.EffectiveBaseURL(), AnthropicBaseURL: c.TencentCloudMaaS.AnthropicBaseURL, ModelSyncSec: c.TencentCloudMaaS.ModelSyncSec, BindingCapacity: &tcBindCap, InjectPromptCacheKey: &tcInjectKey, InjectPromptCacheKeyOnMessages: &tcInjectMsg, InjectSessionHeader: &tcInjectSess, PromptCacheKeyPrefix: c.TencentCloudMaaS.EffectivePromptCacheKeyPrefix(), DetailLog: &tcDetail, RequestLog: &tcReqLog, ErrorLog: &tcErrLog, QuotaState: quota.TencentCloudMaaSQuotaNotConnected, QuotaReason: quota.TencentCloudMaaSQuotaReason}, X50: &x50Settings{BaseURL: c.X50.BaseURL, ModelSyncSec: c.X50.ModelSyncSec, DetailLog: &c.X50.DetailLog, RequestLog: c.X50.RequestLog, ErrorLog: c.X50.ErrorLog}, Revision: c.Revision, Upstream: c.Upstream, Routing: c.ForProvider(prov).Routing, Quota: c.ForProvider(prov).Quota, Logs: c.Logs, Pricing: c.ForProvider(prov).Pricing, Deploy: &deploySettings{BaseURL: c.Deploy.BaseURL, ModelSyncSec: c.Deploy.ModelSyncSec, DetailLog: &c.Deploy.DetailLog, CachePreference: func() *int { v := c.Deploy.EffectiveCachePreference(); return &v }(), QuotaState: "not-connected", QuotaReason: quota.DeployQuotaReason}, ErrorRules: errRules, RetryRules: retRules, OpenCode: &ocView, Mistral: func() *config.Mistral { m := c.MistralFor(prov); return &m }(), TokenHarbor: &tokenHarborSettings{BaseURL: c.TokenHarbor.BaseURL, ModelSyncSec: c.TokenHarbor.ModelSyncSec, AccountSyncSec: c.TokenHarbor.AccountSyncSec, DetailLog: &c.TokenHarbor.DetailLog}, ALTAPI: &altapiSettings{BaseURL: c.ALTAPI.BaseURL, QuotaPerUnit: &c.ALTAPI.QuotaPerUnit, ModelSyncSec: &c.ALTAPI.ModelSyncSec, DetailLog: &c.ALTAPI.DetailLog, LowBalanceDisable: &c.ALTAPI.LowBalanceDisable, MinBalanceUSD: &c.ALTAPI.MinBalanceUSD}, ModelStudio: &modelStudioSettings{Region: c.ModelStudio.Region, ModelSyncSec: c.ModelStudio.ModelSyncSec, DetailLog: c.ModelStudio.DetailLog, PlanOverrides: c.ModelStudio.PlanOverrides, Console: modelStudioConsoleView{Enabled: c.ModelStudio.Console.Enabled, Endpoint: c.ModelStudio.Console.Endpoint, State: quota.ModelStudioQuotaNotConnected, Reason: quota.ModelStudioQuotaReason, SubscriptionPath: modelStudioSubscriptionPath}}},
+		"settings":   settingsDoc{Factory: &c.Factory, TencentCloudMaaS: &tencentCloudMaaSSettings{BaseURL: c.TencentCloudMaaS.EffectiveBaseURL(), AnthropicBaseURL: c.TencentCloudMaaS.AnthropicBaseURL, ModelSyncSec: c.TencentCloudMaaS.ModelSyncSec, BindingCapacity: &tcBindCap, InjectPromptCacheKey: &tcInjectKey, InjectPromptCacheKeyOnMessages: &tcInjectMsg, InjectSessionHeader: &tcInjectSess, PromptCacheKeyPrefix: c.TencentCloudMaaS.EffectivePromptCacheKeyPrefix(), DetailLog: &tcDetail, RequestLog: &tcReqLog, ErrorLog: &tcErrLog, QuotaState: quota.TencentCloudMaaSQuotaNotConnected, QuotaReason: quota.TencentCloudMaaSQuotaReason}, Revision: c.Revision, Upstream: c.Upstream, Routing: c.ForProvider(prov).Routing, Quota: c.ForProvider(prov).Quota, Logs: c.Logs, Pricing: c.ForProvider(prov).Pricing, Deploy: &deploySettings{BaseURL: c.Deploy.BaseURL, ModelSyncSec: c.Deploy.ModelSyncSec, DetailLog: &c.Deploy.DetailLog, CachePreference: func() *int { v := c.Deploy.EffectiveCachePreference(); return &v }(), QuotaState: "not-connected", QuotaReason: quota.DeployQuotaReason}, ErrorRules: errRules, RetryRules: retRules, OpenCode: &ocView, Mistral: func() *config.Mistral { m := c.MistralFor(prov); return &m }(), TokenHarbor: &tokenHarborSettings{BaseURL: c.TokenHarbor.BaseURL, ModelSyncSec: c.TokenHarbor.ModelSyncSec, AccountSyncSec: c.TokenHarbor.AccountSyncSec, DetailLog: &c.TokenHarbor.DetailLog}, ModelStudio: &modelStudioSettings{Region: c.ModelStudio.Region, ModelSyncSec: c.ModelStudio.ModelSyncSec, DetailLog: c.ModelStudio.DetailLog, PlanOverrides: c.ModelStudio.PlanOverrides, Console: modelStudioConsoleView{Enabled: c.ModelStudio.Console.Enabled, Endpoint: c.ModelStudio.Console.Endpoint, State: quota.ModelStudioQuotaNotConnected, Reason: quota.ModelStudioQuotaReason, SubscriptionPath: modelStudioSubscriptionPath}}},
 		"provider":   prov,
 		"strategies": config.Strategies,
 		"defaults":   defaults,
@@ -1909,7 +1817,7 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 	cfg, err := s.cfg.Update(in.Revision, func(c *config.Config) error {
 		// Independent opaque-key pools must not overwrite shared/other-pool
 		// settings even when the console submits a full settings document.
-		independent := config.NativeGateway(prov) || prov == config.ProviderALTAPI || prov == config.ProviderTencentCloudMaaS
+		independent := config.NativeGateway(prov) || prov == config.ProviderTencentCloudMaaS
 		if !independent {
 			c.Upstream, c.Logs = in.Upstream, in.Logs
 			// Mistral-family pools show and save their own price table.
@@ -1923,7 +1831,7 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 		if !config.StrictResponses(prov) && !config.IsMistralFamily(prov) && prov != config.ProviderModelStudio && !independent {
 			c.Routing = in.Routing
 		}
-		if in.OpenCode != nil && !independent {
+		if in.OpenCode != nil && config.IsOpenCode(prov) {
 			prevGoQuota := c.OpenCode.GoQuota
 			prevGoBindingCap := c.OpenCode.GoBindingCapacity
 			c.OpenCode = *in.OpenCode
@@ -1972,22 +1880,6 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			c.Factory.Routing, c.Factory.Quota, c.Factory.Pricing = &in.Routing, &in.Quota, &in.Pricing
 			c.FactoryErrorRules, c.FactoryRetryRules = in.ErrorRules, in.RetryRules
-		case config.ProviderX50:
-			if in.X50 != nil {
-				c.X50.BaseURL = in.X50.BaseURL
-				c.X50.ModelSyncSec = in.X50.ModelSyncSec
-				if in.X50.DetailLog != nil {
-					c.X50.DetailLog = *in.X50.DetailLog
-				}
-				if in.X50.RequestLog != nil {
-					c.X50.RequestLog = in.X50.RequestLog
-				}
-				if in.X50.ErrorLog != nil {
-					c.X50.ErrorLog = in.X50.ErrorLog
-				}
-			}
-			c.X50.Routing, c.X50.Quota, c.X50.Pricing = &in.Routing, &in.Quota, &in.Pricing
-			c.X50ErrorRules, c.X50RetryRules = in.ErrorRules, in.RetryRules
 		case config.ProviderDeploy:
 			if in.Deploy != nil {
 				c.Deploy.BaseURL, c.Deploy.ModelSyncSec = in.Deploy.BaseURL, in.Deploy.ModelSyncSec
@@ -2052,31 +1944,6 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 		case config.ProviderTokenHarbor:
 			c.TokenHarbor.Routing = &in.Routing
 			c.TokenHarborErrorRules, c.TokenHarborRetryRules = in.ErrorRules, in.RetryRules
-		case config.ProviderALTAPI:
-			// altapi carries its own base URL and divisor; the pool settings
-			// replace this pool's rules only, never another pool's.
-			if in.ALTAPI != nil {
-				if v := strings.TrimSpace(in.ALTAPI.BaseURL); v != "" {
-					c.ALTAPI.BaseURL = v
-				}
-				if in.ALTAPI.QuotaPerUnit != nil {
-					c.ALTAPI.QuotaPerUnit = *in.ALTAPI.QuotaPerUnit
-				}
-				if in.ALTAPI.ModelSyncSec != nil {
-					c.ALTAPI.ModelSyncSec = *in.ALTAPI.ModelSyncSec
-				}
-				if in.ALTAPI.DetailLog != nil {
-					c.ALTAPI.DetailLog = *in.ALTAPI.DetailLog
-				}
-				if in.ALTAPI.LowBalanceDisable != nil {
-					c.ALTAPI.LowBalanceDisable = *in.ALTAPI.LowBalanceDisable
-				}
-				if in.ALTAPI.MinBalanceUSD != nil {
-					c.ALTAPI.MinBalanceUSD = *in.ALTAPI.MinBalanceUSD
-				}
-			}
-			c.ALTAPI.Routing, c.ALTAPI.Quota, c.ALTAPI.Pricing = &in.Routing, &in.Quota, &in.Pricing
-			c.ALTAPIErrorRules, c.ALTAPIRetryRules = in.ErrorRules, in.RetryRules
 		case config.ProviderTencentCloudMaaS:
 			if in.TencentCloudMaaS != nil {
 				c.TencentCloudMaaS.BaseURL = strings.TrimSpace(in.TencentCloudMaaS.BaseURL)
@@ -2297,7 +2164,7 @@ func (s *Server) apiClearLogs(w http.ResponseWriter, r *http.Request) {
 
 // logIDField is the record member DELETE /api/logs/{kind}/log/{id} matches.
 // Each kind is addressed by the identifier it is displayed and searched by.
-var logIDField = map[string]string{"requests": "requestId", "errors": "requestId", "details": "requestId", "perch": "id"}
+var logIDField = map[string]string{"requests": "requestId", "errors": "requestId", "details": "requestId"}
 
 // logMatches reports whether rec carries id under kind's identity field.
 func logMatches(kind string, rec json.RawMessage, id string) bool {
@@ -2329,21 +2196,6 @@ func (s *Server) apiDeleteLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := s.deleteLog(kind, r.PathValue("id"))
-	switch {
-	case errors.Is(err, logstore.ErrNotReady):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, http.StatusServiceUnavailable, err)
-	case errors.Is(err, logstore.ErrNotFound):
-		apiError(w, http.StatusNotFound, err)
-	case err != nil:
-		apiError(w, http.StatusInternalServerError, errors.New("删除日志失败"))
-	default:
-		writeJSON(w, http.StatusOK, out)
-	}
-}
-
-func (s *Server) apiDeletePerchLog(w http.ResponseWriter, r *http.Request) {
-	out, err := s.deleteLog("perch", r.PathValue("id"))
 	switch {
 	case errors.Is(err, logstore.ErrNotReady):
 		w.Header().Set("Retry-After", "2")
@@ -2590,7 +2442,7 @@ func (s *Server) apiResetCacheRate(w http.ResponseWriter, r *http.Request) {
 	switch provider {
 	case config.ProviderOpenDesign, config.ProviderRiver, config.ProviderOllama,
 		config.ProviderModal, config.ProviderMistral, config.ProviderMistralVIP, config.ProviderTokenHarbor,
-		config.ProviderOpenCodeZen, config.ProviderOpenCodeGo, config.ProviderFactory, config.ProviderDeploy, config.ProviderX50, config.ProviderTencentCloudMaaS:
+		config.ProviderOpenCodeZen, config.ProviderOpenCodeGo, config.ProviderFactory, config.ProviderDeploy, config.ProviderTencentCloudMaaS:
 	default:
 		apiError(w, http.StatusBadRequest, errors.New("请指定有效的号池"))
 		return

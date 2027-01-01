@@ -215,7 +215,7 @@ func mistralPerfGateway(tb testing.TB) (post func(body []byte) (firstByte, total
 	if err != nil {
 		tb.Fatal(err)
 	}
-	tb.Cleanup(func() { srv.stopPerch(); srv.logs.Close() })
+	tb.Cleanup(func() { srv.logs.Close() })
 	if _, err := srv.cfg.Update(-1, func(c *config.Config) error {
 		c.Quota.Enabled = false
 		c.Mistral.BaseURL = up.URL + "/v1"

@@ -302,7 +302,7 @@ func TestMistralLayoutNormalServerRestartAndPrivacy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { next.stopPerch(); next.logs.Close() })
+	t.Cleanup(func() { next.logs.Close() })
 	if !bytes.Equal(secret, next.secret) {
 		t.Fatal("layout checkpoint rotated routingSecret")
 	}

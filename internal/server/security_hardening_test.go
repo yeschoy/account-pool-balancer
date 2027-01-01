@@ -262,8 +262,6 @@ func TestBlockExecPathOverrideViaAdminSettingsAPI(t *testing.T) {
 		{"mistral workerPath", http.MethodPut, "/api/mistral/settings", `{"settings":{"workerPath":"/etc/passwd"}}`},
 		{"mistral bad proxy", http.MethodPut, "/api/mistral/settings", `{"settings":{"proxyUrls":["not a proxy url"]}}`},
 		{"deploy python_bin", http.MethodPut, "/api/deploy/settings", `{"python_bin":"/bin/sh"}`},
-		{"altapi python_bin", http.MethodPut, "/api/altapi/settings", `{"python_bin":"/bin/sh"}`},
-		{"liner pythonBin", http.MethodPut, "/api/liner/settings", `{"pythonBin":"/bin/sh"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

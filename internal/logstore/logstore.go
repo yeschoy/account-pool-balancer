@@ -50,18 +50,27 @@ type record struct {
 }
 
 type kind struct {
-	name    string
-	filters []string
-	mu      sync.RWMutex
-	ring    []record
-	head    int // next write position once full
-	seq     int64
+	name      string
+	filters   []string
+	mu        sync.RWMutex
+	ring      []record
+	ringBytes int // sum of len(r.data) across ring, maintained under mu
+	head      int // next write position once full
+	seq       int64
 	// current is the newest segment number, stamped on live records so a
 	// rewrite can find them; the writer sets it as the segment really opens.
 	current int64
 	file    *os.File
 	w       *bufio.Writer // over file; flushed every flushEvery
 	size    int64
+}
+
+func (k *kind) recountBytes() {
+	total := 0
+	for i := range k.ring {
+		total += len(k.ring[i].data)
+	}
+	k.ringBytes = total
 }
 
 // push inserts r and stamps it with the current segment; caller holds k.mu.
@@ -73,14 +82,18 @@ func (k *kind) push(r record, max int) {
 		// the limit shrank: keep the newest max
 		k.ring = k.ordered()[len(k.ring)-max:]
 		k.head = 0
+		k.recountBytes()
 	}
 	if len(k.ring) < max {
 		k.ring = append(k.ring, r)
+		k.ringBytes += len(r.data)
 	} else {
+		k.ringBytes -= len(k.ring[k.head].data)
 		k.ring[k.head] = r
+		k.ringBytes += len(r.data)
 		k.head = (k.head + 1) % max
 	}
-	if k.name == "details" {
+	if k.name == "details" && k.ringBytes > detailRingBytes {
 		k.trimBytes(detailRingBytes)
 	}
 }
@@ -88,20 +101,17 @@ func (k *kind) push(r record, max int) {
 // trimBytes drops the oldest records while the ring holds more than budget
 // bytes, always keeping the newest (caller holds the lock).
 func (k *kind) trimBytes(budget int) {
-	total := 0
-	for i := range k.ring {
-		total += len(k.ring[i].data)
-	}
-	if total <= budget {
+	if k.ringBytes <= budget {
 		return
 	}
 	all := k.ordered()
 	drop := 0
+	total := k.ringBytes
 	for total > budget && drop < len(all)-1 {
 		total -= len(all[drop].data)
 		drop++
 	}
-	k.ring, k.head = append([]record(nil), all[drop:]...), 0
+	k.ring, k.head, k.ringBytes = append([]record(nil), all[drop:]...), 0, total
 }
 
 // ordered is the ring oldest first (caller holds the lock).
@@ -139,6 +149,7 @@ type Store struct {
 	dropped atomic.Int64
 	queued  atomic.Int64
 	ready   atomic.Bool
+	handoff atomic.Bool
 	closed  chan struct{}
 }
 
@@ -147,11 +158,6 @@ var Filters = map[string][]string{
 	"requests": {"provider", "requestId", "accountId", "status", "result", "model", "errorCategory", "bindingResult", "clientKeyId", "stream", "protocol", "affinityKeyType", "affinityConfidence", "clientFamily", "cacheAffinityResult"},
 	"errors":   {"provider", "requestId", "accountId", "status", "category", "ruleId", "model", "clientKeyId", "origin"},
 	"details":  {"provider", "requestId", "accountId", "status", "model", "protocol", "clientKeyId", "attemptIndex"},
-	// perch is the Perch pool's own event log: imports, renewals, session
-	// expiry, status changes and usage reads. It carries no token: the
-	// records are written by internal/server/perch_log.go and only name
-	// accounts and outcomes.
-	"perch": {"provider", "accountId", "event", "userId", "outcome", "kind"},
 	// tokenharbor is the Token Harbor pool's registration log: one line per
 	// stage per mailbox. Written by internal/server/tokenharbor_log.go; no
 	// record carries a password, a key or a session cookie.
@@ -169,7 +175,7 @@ func Open(dir string, limits func() Limits) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, limits: limits, kinds: map[string]*kind{}, ch: make(chan job, 8192), closed: make(chan struct{})}
+	s := &Store{dir: dir, limits: limits, kinds: map[string]*kind{}, ch: make(chan job, 16384), closed: make(chan struct{})}
 	for name, f := range Filters {
 		s.kinds[name] = &kind{name: name, filters: f}
 	}
@@ -200,6 +206,10 @@ func (s *Store) reserveQueue(n, limit int64) bool {
 	}
 }
 func (s *Store) Ready() bool { return s.ready.Load() }
+
+// SetHandoff pauses background retention pruning while a successor process
+// takes over the same log directory during blue/green switchover.
+func (s *Store) SetHandoff(on bool) { s.handoff.Store(on) }
 
 func keyString(v any) (string, bool) {
 	switch x := v.(type) {
@@ -234,13 +244,50 @@ type Keyed interface {
 	LogKeys() map[string]string
 }
 
+func marshalLine(rec any) (data []byte, line []byte, err error) {
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return nil, nil, err
+	}
+	line = append(b, '\n')
+	return line[:len(line)-1], line, nil
+}
+
+// extractTS extracts only the RFC3339Nano "ts" field from a JSONL line without
+// allocating a map[string]any for the whole record.
+func extractTS(data []byte) (time.Time, bool) {
+	if i := bytes.Index(data, []byte(`"ts":"`)); i >= 0 {
+		rest := data[i+6:]
+		if j := bytes.IndexByte(rest, '"'); j > 0 && j < 64 {
+			if ts, err := time.Parse(time.RFC3339Nano, string(rest[:j])); err == nil {
+				return ts, true
+			}
+		}
+	}
+	var hdr struct {
+		TS string `json:"ts"`
+	}
+	if json.Unmarshal(data, &hdr) != nil {
+		return time.Time{}, false
+	}
+	ts, err := time.Parse(time.RFC3339Nano, hdr.TS)
+	if err != nil {
+		return time.Time{}, true
+	}
+	return ts, true
+}
+
 // Append queues rec (already a strict projection) for kind.
 func (s *Store) Append(kindName string, ts time.Time, rec any) {
 	k := s.kinds[kindName]
 	if k == nil {
 		return
 	}
-	data, err := json.Marshal(rec)
+	lim := s.limits()
+	if ts.Before(retentionCutoff(lim, time.Now())) {
+		return
+	}
+	data, line, err := marshalLine(rec)
 	if err != nil || len(data) > recordLimit(kindName) {
 		s.dropped.Add(1)
 		return
@@ -251,11 +298,7 @@ func (s *Store) Append(kindName string, ts time.Time, rec any) {
 	} else {
 		keys, _, _ = extractKeys(data, k.filters)
 	}
-	lim := s.limits()
-	if ts.Before(retentionCutoff(lim, time.Now())) {
-		return
-	}
-	charge := int64(len(data) + 1)
+	charge := int64(len(line))
 	if !s.reserveQueue(charge, lim.MaxQueuedBytes) {
 		s.dropped.Add(1)
 		return
@@ -263,7 +306,7 @@ func (s *Store) Append(kindName string, ts time.Time, rec any) {
 	// Open the job under the same lock as the ring insert: the writer may bump
 	// k.current between these two steps otherwise, and the record would be
 	// stamped with the previous segment.
-	j := job{k: k, line: append(data, '\n')}
+	j := job{k: k, line: line}
 	k.mu.Lock()
 	k.push(record{ts: ts, data: data, keys: keys}, max(lim.MaxRecords[kindName], 1))
 	k.mu.Unlock()
@@ -342,7 +385,9 @@ func (s *Store) writer() {
 			}
 			s.queued.Add(-int64(len(j.line)))
 		case <-enforce.C:
-			s.enforce()
+			if !s.handoff.Load() {
+				s.enforce()
+			}
 		case <-flush.C:
 			for _, k := range s.kinds {
 				if k.w != nil && k.w.Buffered() > 0 && k.w.Flush() != nil {
@@ -365,22 +410,66 @@ func (s *Store) closeFile(k *kind) {
 	k.file, k.w = nil, nil
 }
 
+func (s *Store) maxSegmentOnDisk(kindName string) int64 {
+	var maxNum int64
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return 0
+	}
+	prefix := kindName + "-"
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		if n := segmentIndex(name); n > maxNum {
+			maxNum = n
+		}
+	}
+	return maxNum
+}
+
+func (s *Store) openNextSegment(k *kind) error {
+	diskMax := s.maxSegmentOnDisk(k.name)
+	k.mu.Lock()
+	base := k.current
+	if diskMax > base {
+		base = diskMax
+	}
+	k.mu.Unlock()
+
+	var lastErr error
+	for attempt := int64(1); attempt <= 64; attempt++ {
+		num := base + attempt
+		path := s.segmentName(k, num)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				lastErr = err
+				continue
+			}
+			return err
+		}
+		k.mu.Lock()
+		k.current = num
+		k.mu.Unlock()
+		k.file, k.w, k.size = f, bufio.NewWriterSize(f, 64<<10), 0
+		return nil
+	}
+	return lastErr
+}
+
 func (s *Store) write(k *kind, line []byte) error {
 	if k.file != nil && k.size+int64(len(line)) > segmentBytes {
 		s.closeFile(k)
-		s.enforce()
+		if !s.handoff.Load() {
+			s.enforceSize(s.limits())
+		}
 	}
 	if k.file == nil {
-		// current is read by Append under k.mu; bump it there too.
-		k.mu.Lock()
-		k.current++
-		num := k.current
-		k.mu.Unlock()
-		f, err := os.OpenFile(s.segmentName(k, num), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-		if err != nil {
+		if err := s.openNextSegment(k); err != nil {
 			return err
 		}
-		k.file, k.w, k.size = f, bufio.NewWriterSize(f, 64<<10), 0
 	}
 	n, err := k.w.Write(line)
 	k.size += int64(n)
@@ -461,6 +550,7 @@ func (s *Store) pruneExpired(cut time.Time) {
 			}
 		}
 		k.ring, k.head = append([]record(nil), kept...), 0
+		k.recountBytes()
 		k.mu.Unlock()
 		if k.w != nil && k.w.Flush() != nil {
 			s.dropped.Add(1)
@@ -473,7 +563,7 @@ func (s *Store) pruneExpired(cut time.Time) {
 		}
 		removed := false
 		data, count, err := deal(seg.path, recordLimit(seg.kind), func(line []byte, _ int64) bool {
-			_, ts, ok := extractKeys(line, nil)
+			ts, ok := extractTS(line)
 			if !ok || ts.IsZero() {
 				ts = seg.mod
 			}
@@ -511,6 +601,12 @@ func (s *Store) enforce() {
 	lim := s.limits()
 	cut := retentionCutoff(lim, time.Now())
 	s.pruneExpired(cut)
+	s.enforceSize(lim)
+}
+
+// enforceSize removes oldest rotated segments when disk usage exceeds
+// MaxTotalBytes without scanning or unmarshaling segment contents.
+func (s *Store) enforceSize(lim Limits) {
 	segs := s.segments()
 	var total int64
 	var keep []segFile
@@ -641,6 +737,7 @@ func (s *Store) recover() {
 		if len(k.ring) == max {
 			k.head = 0
 		}
+		k.recountBytes()
 		k.mu.Unlock()
 	}
 }
@@ -752,8 +849,8 @@ func (s *Store) Remove(kindName, rid string) (Removed, error) {
 	}
 	seg := target.seg
 	out := Removed{Memory: 1}
-	k.ring, k.head = nil, 0
-	k.ring = kept
+	k.ring, k.head = kept, 0
+	k.recountBytes()
 	k.mu.Unlock()
 	if seg < 0 {
 		return out, nil // unreachable: recovery keeps unreadable names at -1
@@ -873,7 +970,7 @@ func (s *Store) Clear(kindName string) error {
 		return fmt.Errorf("unknown log kind")
 	}
 	k.mu.Lock()
-	k.ring, k.head = nil, 0
+	k.ring, k.head, k.ringBytes = nil, 0, 0
 	k.mu.Unlock()
 	done := make(chan struct{})
 	s.ch <- job{k: k, clear: true, done: done}

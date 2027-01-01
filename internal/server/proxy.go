@@ -211,10 +211,52 @@ func cacheRate(in, cached *int64, anthropic bool) *float64 {
 // LogKeys are the logstore filter keys (logstore.Filters), as it would read
 // them back from the JSON.
 func (r *requestLog) LogKeys() map[string]string {
-	keys := map[string]string{"requestId": r.RequestID, "accountId": r.AccountID, "status": strconv.Itoa(r.Status),
-		"result": r.Result, "model": r.Model, "errorCategory": r.ErrorCategory, "bindingResult": r.BindingResult,
-		"provider": r.Provider, "clientKeyId": r.ClientKeyID, "stream": strconv.FormatBool(r.Stream), "protocol": r.Protocol,
-		"affinityKeyType": r.AffinityKeyType, "affinityConfidence": r.AffinityConfidence, "clientFamily": r.ClientFamily, "cacheAffinityResult": r.CacheAffinityResult}
+	keys := make(map[string]string, 10)
+	if r.RequestID != "" {
+		keys["requestId"] = r.RequestID
+	}
+	if r.AccountID != "" {
+		keys["accountId"] = r.AccountID
+	}
+	keys["status"] = httpStatusString(r.Status)
+	if r.Result != "" {
+		keys["result"] = r.Result
+	}
+	if r.Model != "" {
+		keys["model"] = r.Model
+	}
+	if r.ErrorCategory != "" {
+		keys["errorCategory"] = r.ErrorCategory
+	}
+	if r.BindingResult != "" {
+		keys["bindingResult"] = r.BindingResult
+	}
+	if r.Provider != "" {
+		keys["provider"] = r.Provider
+	}
+	if r.ClientKeyID != "" {
+		keys["clientKeyId"] = r.ClientKeyID
+	}
+	if r.Stream {
+		keys["stream"] = "true"
+	} else {
+		keys["stream"] = "false"
+	}
+	if r.Protocol != "" {
+		keys["protocol"] = r.Protocol
+	}
+	if r.AffinityKeyType != "" {
+		keys["affinityKeyType"] = r.AffinityKeyType
+	}
+	if r.AffinityConfidence != "" {
+		keys["affinityConfidence"] = r.AffinityConfidence
+	}
+	if r.ClientFamily != "" {
+		keys["clientFamily"] = r.ClientFamily
+	}
+	if r.CacheAffinityResult != "" {
+		keys["cacheAffinityResult"] = r.CacheAffinityResult
+	}
 	// Only present when true, so the filter does not gain a column that is
 	// "false" for almost every request.
 	if r.CrossAccount {
@@ -224,7 +266,7 @@ func (r *requestLog) LogKeys() map[string]string {
 }
 
 func (e errorLog) LogKeys() map[string]string {
-	return map[string]string{"requestId": e.RequestID, "accountId": e.AccountID, "status": strconv.Itoa(e.Status),
+	return map[string]string{"requestId": e.RequestID, "accountId": e.AccountID, "status": httpStatusString(e.Status),
 		"category": e.Category, "ruleId": e.RuleID, "model": e.Model, "clientKeyId": e.ClientKeyID, "provider": e.Provider, "origin": e.Origin}
 }
 
@@ -285,15 +327,6 @@ type attemptResult struct {
 	upstreamStream  bool
 	usage           usage
 	ms              int64
-	// turn is what this attempt asked and answered, for the Perch pool's
-	// cli-turn record. It is filled by the Perch path only and never logged
-	// as text: the reporter redacts it to digests before writing.
-	turn perchTurn
-	// turnToken / turnAccount identify the per-account credential the
-	// cli-turn record is posted with (Perch pool only).
-	turnToken   string
-	turnAccount config.Account
-	turnStarted bool
 }
 
 func newRequestID() string {
@@ -365,24 +398,7 @@ func modalPath(p string) bool {
 	return false
 }
 
-// perchPath: what the Perch relay can translate. Chat Completions and
-// Responses are translated; /v1/models is answered by this service from the
-// catalogue it synced (Perch itself has no OpenAI-compatible listing).
-func perchPath(p string) bool {
-	for _, base := range []string{"/v1/chat/completions", "/v1/responses", "/v1/models"} {
-		if p == base || strings.HasPrefix(p, base+"/") {
-			return true
-		}
-	}
-	return false
-}
-
 // poolPathOK says whether an account's pool serves the path.
-//
-// The Perch pool serves OpenAI Chat Completions and Responses: its model-call
-// proxy takes Perch's own envelope and answers with Perch's event stream, and
-// attemptPerch translates in both directions. Completions/embeddings have no
-// Perch equivalent, so they are refused locally rather than sent upstream.
 func poolPathOK(provider, path string) bool {
 	switch provider {
 	case config.ProviderOpenCodeZen, config.ProviderOpenCodeGo:
@@ -403,7 +419,7 @@ func poolPathOK(provider, path string) bool {
 			return true
 		}
 		return path == "/v1/chat/completions" || path == "/v1/responses" || path == "/v1/messages" || path == "/v1/embeddings"
-	case config.ProviderDeploy, config.ProviderX50:
+	case config.ProviderDeploy:
 		return path == "/v1/chat/completions" // GET /models is handled before this POST-only gate.
 	case config.ProviderModelStudio:
 		// Measured 2026-11-11: the Token Plan hosts serve Chat Completions
@@ -417,8 +433,6 @@ func poolPathOK(provider, path string) bool {
 		// Pass all /v1/* paths through to TokenHub (chat, responses, messages,
 		// embeddings, images, audio, models, etc.) without local path gating.
 		return true
-	case config.ProviderPerch:
-		return perchPath(path)
 	case config.ProviderRiver:
 		return riverPath(path)
 	case config.ProviderOllama:
@@ -579,10 +593,6 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	rec := &requestLog{TS: start.UTC(), RequestID: rid, Path: r.URL.Path, InboundProtocol: proto, Protocol: protocolOf(r.URL.Path), Selector: cfg.Routing.Strategy,
 		SessionSource: "none", AffinityKeyType: "none", AffinityConfidence: "none", BindingResult: "not-applicable", Attempts: []attemptLog{}}
 	var res *attemptResult
-	// turnReported makes the cli-turn record fire at most once per request: a
-	// request that switched accounts left several attempts, and only the
-	// attempt whose outcome was delivered describes the turn the caller saw.
-	var turnReported bool
 	finish := func(status int, result string) {
 		if messagesWriter != nil {
 			messagesWriter.end()
@@ -612,15 +622,6 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			rec.MistralTiming.PrepareUs = mistralElapsed(mistralPrepareStart, ended)
 		}
 		applyAverageTiming(rec, ended)
-		// The Perch pool reports its turn to the same places the CLI does.
-		// It runs after the log line is written so the record can cite the
-		// request id, and it is synchronous by design: the reporter's budget
-		// is short (12 s streaming, 3×45 s final) and with egress off it only
-		// writes a log line.
-		if !turnReported && rec.Provider == config.ProviderPerch && res != nil {
-			turnReported = true
-			s.reportPerchTurn(cfg, res.turnAccount, rec, res, start)
-		}
 		// The Mistral Messages adapter records Chat usage (prompt tokens
 		// include cached ones), so it is priced like every other Mistral call.
 		anthropic := proto == "anthropic" && messagesWriter == nil
@@ -656,13 +657,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			s.mistralCacheRange.record(lg, prompt, ended)
 		}
-		if (rec.Provider == config.ProviderOpenCodeGo || rec.Provider == config.ProviderTencentCloudMaaS || rec.Provider == config.ProviderTokenHarbor || config.NativeGateway(rec.Provider)) && result == "failed" && len(rec.Attempts) == 0 && (rec.Provider != config.ProviderX50 || cfg.X50.ErrorsEnabled()) && (rec.Provider != config.ProviderTencentCloudMaaS || cfg.TencentCloudMaaS.ErrorsEnabled()) {
+		if (rec.Provider == config.ProviderOpenCodeGo || rec.Provider == config.ProviderTencentCloudMaaS || rec.Provider == config.ProviderTokenHarbor || config.NativeGateway(rec.Provider)) && result == "failed" && len(rec.Attempts) == 0 && (rec.Provider != config.ProviderTencentCloudMaaS || cfg.TencentCloudMaaS.ErrorsEnabled()) {
 			s.logs.Append("errors", rec.TS, errorLog{TS: rec.TS, RequestID: rid, Provider: rec.Provider, ClientKeyID: rec.ClientKeyID, ClientKeyName: rec.ClientKeyName, AccountID: rec.AccountID, AccountName: rec.AccountName, Model: rec.Model, Status: status, Category: rec.ErrorCategory, Terminal: "local_block", Origin: "local", Egress: rec.Proxy, Reason: rec.Provider + " gateway blocked " + rec.ErrorCategory, MatchedBy: "gateway", HealthAction: "none", RetryDecision: "stop"})
 		}
 		if rec.cacheAudit != nil {
 			rec.cacheAudit.done.Store(true)
 		}
-		if (rec.Provider != config.ProviderX50 || cfg.X50.RequestsEnabled()) && (rec.Provider != config.ProviderTencentCloudMaaS || cfg.TencentCloudMaaS.RequestsEnabled()) {
+		if rec.Provider != config.ProviderTencentCloudMaaS || cfg.TencentCloudMaaS.RequestsEnabled() {
 			s.logs.Append("requests", rec.TS, rec)
 		}
 		if cw != nil && detailEnabled && ((rec.Provider != config.ProviderTokenHarbor && !config.NativeGateway(rec.Provider)) || result != "failed" || len(rec.failureDetails) == 0) {
@@ -729,8 +730,6 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if rec.Provider == config.ProviderTokenHarbor || rec.Provider == config.ProviderTencentCloudMaaS || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
 		if rec.Provider == config.ProviderFactory {
 			detailEnabled = cfg.Factory.DetailLog
-		} else if rec.Provider == config.ProviderX50 {
-			detailEnabled = cfg.X50.DetailLog
 		} else if rec.Provider == config.ProviderDeploy {
 			detailEnabled = cfg.Deploy.DetailLog
 		} else if rec.Provider == config.ProviderTencentCloudMaaS {
@@ -998,7 +997,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		s.quota.NoteModel(rec.Model)
 	} // OpenCode must not feed OpenDesign preflight coverage
 	identityScope := ck.Group
-	if config.StrictResponses(rec.Provider) || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) || rec.Provider == config.ProviderALTAPI {
+	if config.StrictResponses(rec.Provider) || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
 		identityScope += "\x00" + ck.ID
 	}
 	var ident Identity
@@ -1052,8 +1051,6 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	} else if config.IsMistralFamily(rec.Provider) {
 		ident = s.mistralIdentity(cfg, identityScope, r.Header, obj)
 		rec.ClientFamily = goClientFamily(r.Header, obj)
-	} else if rec.Provider == config.ProviderALTAPI {
-		ident = s.sessionFirstIdentity(cfg, identityScope, r.Header, obj, []string{"X-Prompt-Cache-Key", "Prompt-Cache-Key"}, claudeUserSession)
 	} else {
 		ident = s.identity(cfg, identityScope, r.Header, obj)
 	}
@@ -1565,16 +1562,11 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 			if ws := wrappedStatus(matchText); ws != 0 {
 				res.status, res.wrapped, res.category = ws, true, "request"
 				el.Status, el.MatchedBy, el.HealthAction, el.Category = ws, "wrapped-request-error", "none", "request"
-				if acct.Provider != config.ProviderX50 || cfg.X50.ErrorsEnabled() {
-					s.logs.Append("errors", el.TS, el)
-				}
+				s.logs.Append("errors", el.TS, el)
 				return ev
 			}
 		}
 		errRules, retRules := cfg.RulesFor(acct.Provider)
-		if acct.Provider == config.ProviderPerch {
-			errRules = rules.PerchErrorRules(errRules)
-		}
 		ruleMatch, ruleText := matchText, redacted
 		if config.IsMistralFamily(acct.Provider) {
 			ruleMatch, ruleText = mistralRuleText(matchText), mistralRuleText(redacted)
@@ -1695,20 +1687,11 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 				ev.switchAccount = true
 			case rules.ActionHardQuarantine:
 				s.pool.Quarantine(acct.ID, st, rule.ID, rule.ID)
-				if acct.Provider == config.ProviderPerch && rule.ID == "perch-banned" {
-					if err := s.saveMetadata(true); err != nil {
-						s.logf("failed to persist banned quarantine for %s: %v", acct.ID, err)
-					}
-				}
 				res.accountScoped = true
 				ev.switchAccount = true
 			}
 			if rule.RefreshQuota {
-				if acct.Provider == config.ProviderX50 {
-					s.quota.RefreshSession(acct.ID)
-				} else {
-					s.quota.Refresh(acct.ID)
-				}
+				s.quota.Refresh(acct.ID)
 			}
 		}
 		if st == 401 {
@@ -1726,7 +1709,7 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 		// can serve the request, so that one refusal must not stop the switch.
 		modelEntitlement := acct.Provider == config.ProviderFactory && rule != nil &&
 			rule.Scope == rules.ScopeModel && rule.Action == rules.ActionCooldown
-		if retry != nil && ((config.NativeGateway(acct.Provider) && !modelEntitlement) || acct.Provider == config.ProviderALTAPI || !(rule != nil && (rule.Action == rules.ActionCooldown || rule.Action == rules.ActionHardQuarantine))) {
+		if retry != nil && ((config.NativeGateway(acct.Provider) && !modelEntitlement) || !(rule != nil && (rule.Action == rules.ActionCooldown || rule.Action == rules.ActionHardQuarantine))) {
 			ev.switchAccount = false
 		} else if retry != nil {
 			el.RetryDecision = "overridden-by-error-rule"
@@ -1759,9 +1742,7 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 		ev.switchAccount = false
 	}
 	el.Switched = ev.switchAccount
-	if acct.Provider != config.ProviderX50 || cfg.X50.ErrorsEnabled() {
-		s.logs.Append("errors", el.TS, el)
-	}
+	s.logs.Append("errors", el.TS, el)
 	return ev
 }
 
@@ -1972,14 +1953,6 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	timer := time.AfterFunc(limit, func() { timedOut.Store(true); cancel() })
 	defer timer.Stop()
 
-	// Perch has no OpenAI-compatible endpoint: its one model-call proxy takes
-	// Perch's own envelope and answers with Perch's own event stream. It is
-	// served here, inside the same lease/retry/logging path every other pool
-	// uses, so selection, cooldowns and the error rules all apply unchanged.
-	if acct.Provider == config.ProviderPerch {
-		return s.attemptPerch(w, r, cfg, lease, body, proto, rec, actx, res, &timedOut)
-	}
-
 	var ocFrom, ocTo opencode.Protocol
 	if acct.Provider == config.ProviderTencentCloudMaaS {
 		res.upstreamSession = ident.UpstreamSession
@@ -2167,7 +2140,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 			// caller's other value is not what Factory saw from droid.
 			req.Header.Set("Anthropic-Version", "2023-06-01")
 		}
-	case config.ProviderOllama, config.ProviderModal, config.ProviderTokenHarbor, config.ProviderMistral, config.ProviderMistralVIP, config.ProviderDeploy, config.ProviderX50:
+	case config.ProviderOllama, config.ProviderModal, config.ProviderTokenHarbor, config.ProviderMistral, config.ProviderMistralVIP, config.ProviderDeploy:
 		// Token Harbor accepts Bearer on all native protocols.
 		// Ollama's /v1/messages explicitly refuses x-api-key on its own, and
 		// Modal authenticates a proxy token in Authorization only: neither
@@ -2240,8 +2213,6 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 		client = s.factoryHTTPClient(cfg, acct.ProxyURL)
 	} else if config.IsMistralFamily(acct.Provider) {
 		client = s.mistralHTTPClientFor(cfg, acct.Provider, acct.ProxyURL)
-	} else if acct.Provider == config.ProviderX50 {
-		client = s.x50HTTPClient(cfg, acct.ProxyURL)
 	} else if acct.Provider == config.ProviderDeploy {
 		client = s.deployHTTPClient(cfg, acct.ProxyURL)
 	} else if acct.Provider == config.ProviderTencentCloudMaaS {
@@ -3247,9 +3218,6 @@ func (s *Server) filterModels(cfg *config.Config, group string, entry modelsEntr
 			// (a Modal Shared Endpoint hostname) is published under the base
 			// model, so accounts running the same model share one name
 			snap := s.quota.View(a.ID)
-			if provider == config.ProviderX50 && (snap == nil || snap.CatalogSource != quota.ResponseBindingSource(cfg, a) || snap.CatalogError != "" || !snap.FreshCatalog(now, time.Duration(cfg.X50.EffectiveQuota().StaleSec)*time.Second)) {
-				continue
-			}
 			if provider == config.ProviderDeploy && (snap == nil || snap.CatalogSource != quota.ResponseBindingSource(cfg, a) || !snap.DeployDiagnosis(now, time.Duration(cfg.Deploy.EffectiveQuota().StaleSec)*time.Second).CatalogFresh) {
 				continue
 			}
@@ -3258,9 +3226,6 @@ func (s *Server) filterModels(cfg *config.Config, group string, entry modelsEntr
 			}
 			if ms := snap.PublicModels(now); ms != nil {
 				entry.expiresAt = minModelsExpiry(entry.expiresAt, snap.CatalogAt.Add(24*time.Hour))
-				if provider == config.ProviderX50 {
-					entry.expiresAt = minModelsExpiry(entry.expiresAt, snap.CatalogAt.Add(time.Duration(cfg.X50.EffectiveQuota().StaleSec)*time.Second))
-				}
 				if provider == config.ProviderDeploy {
 					entry.expiresAt = minModelsExpiry(entry.expiresAt, snap.CatalogAt.Add(time.Duration(cfg.Deploy.EffectiveQuota().StaleSec)*time.Second))
 				}
@@ -3338,34 +3303,13 @@ func (s *Server) fetchModels(ctx context.Context, cfg *config.Config, group stri
 		if a.Group != group || !a.Enabled {
 			continue
 		}
-		// Perch has no OpenAI-compatible /models: RuntimeBase is the app host,
-		// where /models is a 307 to the web app. Its models come from the
-		// catalogue the quota poller already read (/api/perchai/models), so
-		// publish those instead of asking the host.
-		if a.Provider == config.ProviderPerch {
-			if ms := s.quota.View(a.ID).PublicModels(time.Now()); ms != nil {
-				read++
-				for _, id := range ms {
-					if id == "" || seen[id] {
-						continue
-					}
-					seen[id] = true
-					data = append(data, map[string]any{"id": id, "object": "model", "owned_by": "perch"})
-				}
-			} else {
-				failed = true
-			}
-			continue
-		}
 		c, cancel := context.WithTimeout(ctx, 30*time.Second)
 		req, _ := http.NewRequestWithContext(c, http.MethodGet, cfg.RuntimeBase(a)+"/models", nil)
 		egressid.Apply(req.Header, egressid.For(a.ID))
 		req.Header.Set("Authorization", "Bearer "+a.RuntimeKey)
 		req.Header.Set("Accept", "application/json")
 		client := s.httpClient(a.ProxyURL)
-		if a.Provider == config.ProviderX50 {
-			client = s.x50HTTPClient(cfg, a.ProxyURL)
-		} else if a.Provider == config.ProviderDeploy {
+		if a.Provider == config.ProviderDeploy {
 			client = s.deployHTTPClient(cfg, a.ProxyURL)
 		} else if a.Provider == config.ProviderTencentCloudMaaS {
 			client = s.tcmaasHTTPClient(cfg, a.ProxyURL)

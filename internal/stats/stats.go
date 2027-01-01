@@ -318,6 +318,44 @@ func (s *Stats) SummaryFor(provider string) Summary {
 	return out
 }
 
+// WindowSummary aggregates a provider's per-minute buckets over a rolling
+// window ending at now (inclusive of now's minute: m-windowMinutes < b.Minute <= m).
+type WindowSummary struct {
+	Bucket        Bucket `json:"bucket"`
+	ActiveMinutes int    `json:"activeMinutes"`
+	WindowMinutes int    `json:"windowMinutes"`
+}
+
+// WindowForAt returns the aggregated counters for provider ("" = all) over the
+// last windowMinutes ending at now.
+func (s *Stats) WindowForAt(provider string, windowMinutes int, now time.Time) WindowSummary {
+	if windowMinutes <= 0 {
+		return WindowSummary{}
+	}
+	if windowMinutes > 1440 {
+		windowMinutes = 1440
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sc := s.all
+	if provider != "" {
+		if sc = s.prov[provider]; sc == nil {
+			return WindowSummary{WindowMinutes: windowMinutes}
+		}
+	}
+	m := now.Unix() / 60
+	cut := m - int64(windowMinutes)
+	out := WindowSummary{WindowMinutes: windowMinutes}
+	for _, b := range sc.global.slots {
+		if b.Minute <= cut || b.Minute > m || b.Requests == 0 {
+			continue
+		}
+		out.Bucket.add(*b)
+		out.ActiveMinutes++
+	}
+	return out
+}
+
 type Export struct {
 	Global   []Bucket            `json:"global"`
 	Accounts map[string][]Bucket `json:"accounts"`

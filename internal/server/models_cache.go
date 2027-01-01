@@ -104,8 +104,8 @@ func (s *Server) resetModels() {
 func (s *Server) invalidateAccountModels(id string) {
 	cfg := s.cfg.Get()
 	a, ok := cfg.Account(id)
-	if !ok || a.Provider == config.ProviderALTAPI {
-		return // ALTAPI listings are refreshed only by their service-owned worker.
+	if !ok {
+		return
 	}
 	isOpenCode := config.IsOpenCode(a.Provider)
 	var sig openCodeModelsSig
@@ -132,7 +132,7 @@ func (s *Server) invalidateAccountModels(id string) {
 		// These providers build even the raw union from quota snapshots, not
 		// a separate upstream /models read. OpenCode fallback is dependent on
 		// both groups, but never on unrelated providers.
-		local := key.provider == config.ProviderTokenHarbor || key.provider == config.ProviderPerch || config.IsOpenCode(key.provider)
+		local := key.provider == config.ProviderTokenHarbor || config.IsOpenCode(key.provider)
 		return dependent && (key.published || local)
 	}
 	for key := range s.models.entries {
@@ -148,9 +148,6 @@ func (s *Server) invalidateAccountModels(id string) {
 }
 
 func (s *Server) publishedModels(ctx context.Context, cfg *config.Config, group string) []byte {
-	if cfg.GroupPool(group) == config.ProviderALTAPI {
-		return s.readALTAPIModels(cfg, group)
-	}
 	key := modelsKey{provider: cfg.GroupPool(group), group: group, published: true}
 	return s.cachedModels(ctx, cfg, key, func(ctx context.Context) modelsEntry {
 		entry := s.upstreamModels(ctx, cfg, group)
@@ -228,7 +225,7 @@ func minModelsExpiry(a, b time.Time) time.Time {
 // on a miss only, including the opposite tier when OpenCode fallback is on.
 func (s *Server) localModelsExpiry(cfg *config.Config, group string, until time.Time) time.Time {
 	provider := cfg.GroupPool(group)
-	if provider != config.ProviderTokenHarbor && provider != config.ProviderPerch && !config.IsOpenCode(provider) {
+	if provider != config.ProviderTokenHarbor && !config.IsOpenCode(provider) {
 		return until
 	}
 	now := time.Now()
@@ -257,10 +254,6 @@ func (s *Server) localModelsExpiry(cfg *config.Config, group string, until time.
 				if expiry := at.Add(24 * time.Hour); now.Before(expiry) {
 					until = minModelsExpiry(until, expiry)
 				}
-			}
-		case provider == config.ProviderPerch:
-			if q.PublicModels(now) != nil {
-				until = minModelsExpiry(until, q.CatalogAt.Add(24*time.Hour))
 			}
 		}
 	}

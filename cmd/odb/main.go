@@ -45,7 +45,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("startup: %v", err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	hup := make(chan os.Signal, 1)
@@ -60,8 +60,34 @@ func main() {
 		}
 	}()
 
+	handoffSig := make(chan os.Signal, 2)
+	signal.Notify(handoffSig, syscall.SIGUSR1, syscall.SIGUSR2)
+	go func() {
+		for sig := range handoffSig {
+			switch sig {
+			case syscall.SIGUSR1:
+				if err := srv.BeginHandoff(); err != nil {
+					log.Printf("handoff begin: %v", err)
+				} else {
+					log.Printf("handoff: state flushed and frozen for blue/green switchover")
+				}
+			case syscall.SIGUSR2:
+				srv.CancelHandoff()
+				log.Printf("handoff: canceled; resumed metadata writes and quota polling")
+			}
+		}
+	}()
+
+	shutdownSec := 30
+	if raw := env("ODB_SHUTDOWN_TIMEOUT_SEC", ""); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 5 && n <= 300 {
+			shutdownSec = n
+		}
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { srv.Run(ctx); close(done) }()
+	go func() { srv.Run(runCtx); close(done) }()
 
 	hs := &http.Server{
 		Addr:              *addr,
@@ -71,13 +97,18 @@ func main() {
 		MaxHeaderBytes:    64 << 10,
 	}
 	go func() {
-		<-ctx.Done()
-		shut, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		<-sigCtx.Done()
+		// Drain active HTTP requests cleanly before canceling srv.Run so in-flight
+		// LLM streams finish rather than being aborted at T=0 on SIGTERM.
+		shut, cancel := context.WithTimeout(context.Background(), time.Duration(shutdownSec)*time.Second)
 		defer cancel()
 		_ = hs.Shutdown(shut)
+		runCancel()
 	}()
 	log.Printf("odb listening on %s, data dir %s", *addr, *dataDir)
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		runCancel()
+		<-done
 		log.Fatalf("listen: %v", err)
 	}
 	<-done

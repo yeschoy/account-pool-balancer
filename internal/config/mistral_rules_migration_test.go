@@ -84,8 +84,8 @@ func TestMistralApiBudgetRuleDoesNotLeakToOtherPools(t *testing.T) {
 	if err := c.Normalize(); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{ProviderOpenDesign, ProviderRiver, ProviderOllama, ProviderModal, ProviderPerch,
-		ProviderTokenHarbor, ProviderOpenCodeZen, ProviderOpenCodeGo, ProviderX50, ProviderFactory, ProviderDeploy, ProviderALTAPI, ProviderModelStudio} {
+	for _, p := range []string{ProviderOpenDesign, ProviderRiver, ProviderOllama, ProviderModal,
+		ProviderTokenHarbor, ProviderOpenCodeZen, ProviderOpenCodeGo, ProviderFactory, ProviderDeploy, ProviderModelStudio} {
 		errors, retries := c.RulesFor(p)
 		for _, r := range errors {
 			if r.ID == "mistral-api-budget-exhausted" || r.Reset != nil && r.Reset.BudgetReset {

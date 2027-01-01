@@ -252,15 +252,6 @@ func (c *Config) ForProvider(provider string) *Config {
 		out := *c
 		out.Routing, out.Quota, out.Pricing = c.TencentCloudMaaS.EffectiveRouting(), c.TencentCloudMaaS.EffectiveQuota(), c.TencentCloudMaaS.EffectivePricing()
 		return &out
-	case ProviderX50:
-		out := *c
-		out.Routing, out.Quota, out.Pricing = c.X50.EffectiveRouting(), c.X50.EffectiveQuota(), c.X50.EffectivePricing()
-		return &out
-	case ProviderALTAPI:
-		out := *c
-		out.Routing, out.Quota = c.ALTAPI.EffectiveRouting(), c.ALTAPI.EffectiveQuota()
-		out.Pricing = c.ALTAPI.EffectivePricing()
-		return &out
 	case ProviderFactory:
 		out := *c
 		out.Routing, out.Quota, out.Pricing = c.Factory.EffectiveRouting(), c.Factory.EffectiveQuota(), c.Factory.EffectivePricing()

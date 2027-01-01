@@ -1,5 +1,5 @@
 // Deploy (deploy.com) 号池管理 + 注册机前端。
-// 由 app.js 在 Deploy 号池下加载；与 perch.js / tokenharbor.js 同构。
+// 由 app.js 在 Deploy 号池下加载；与 tokenharbor.js 同构。
 
 // Pool identity and owned pages are declared once in app.js.
 let drPollTimer = null;

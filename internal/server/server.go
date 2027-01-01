@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -20,20 +19,16 @@ import (
 	"sync/atomic"
 	"time"
 
-	"account-pool-balancer/internal/altapisignupstore"
 	"account-pool-balancer/internal/config"
 	"account-pool-balancer/internal/deploysignupstore"
 	"account-pool-balancer/internal/factoryauth"
 	"account-pool-balancer/internal/fsutil"
-	"account-pool-balancer/internal/linersignupstore"
 	"account-pool-balancer/internal/logstore"
 	"account-pool-balancer/internal/mistralsignupstore"
 	"account-pool-balancer/internal/pool"
 	"account-pool-balancer/internal/quota"
 	"account-pool-balancer/internal/stats"
-	"account-pool-balancer/internal/telnyxsignupstore"
 	"account-pool-balancer/internal/thsignupstore"
-	"account-pool-balancer/internal/x50signupstore"
 )
 
 type metadata struct {
@@ -97,14 +92,6 @@ type Server struct {
 		openCodeSig map[string]openCodeModelsSig
 	}
 
-	altapiModels struct {
-		sync.Mutex
-		groups   map[string]*altapiModelsGroup
-		revision int64
-		wake     chan struct{}
-		scanMu   sync.Mutex // only the background writer rebuilds catalogues
-	}
-
 	admin   *adminAuth
 	devices *deviceFlows
 	// Factory device-login flows and per-account refresh locks.
@@ -120,11 +107,6 @@ type Server struct {
 	staging *staging
 	// imports logs every import call: caller IP, time, account counts.
 	imports *importLog
-	// perch is the Perch pool's session keeper and scheduler (nil until
-	// initPerch ran).
-	perch              *perchRuntime
-	perchRegistrations registrationManager
-	perchAuto          *perchAutoManager
 	// Mistral 注册机：加密存储 + 单并发管理器，均懒初始化
 	mistralMu       sync.Mutex
 	mistralStoreRef *mistralsignupstore.Store
@@ -132,38 +114,6 @@ type Server struct {
 	// Deploy 注册机：复用 mistralMu 保护懒初始化，存储与并发独立
 	deployStoreRef *deploysignupstore.Store
 	deployMgrRef   *deployManager
-	// altapi 注册机：复用 mistralMu 保护懒初始化
-	altapiStoreRef *altapisignupstore.Store
-	altAuto        *altAutoManager
-	altAutoMu      sync.Mutex
-	altAutoRoot    context.Context
-	altAutoCancel  context.CancelFunc
-	altapiMgrRef   *altapiManager
-	// 50x AI 注册机：独立存储与并发预算，懒初始化。
-	// 后台注册必须活过发起它的 HTTP 请求，所以共享一个服务级根 context。
-	x50Mu       sync.Mutex
-	x50StoreRef *x50signupstore.Store
-	x50MgrRef   *x50Manager
-	x50RootMu   sync.Mutex
-	x50Root     context.Context
-	x50Cancel   context.CancelFunc
-	// Telnyx 注册机：独立存储与并发预算，懒初始化。
-	// 后台注册必须活过发起它的 HTTP 请求，所以共享一个服务级根 context。
-	telnyxMu        sync.Mutex
-	telnyxOnce      sync.Once
-	telnyxInitErr   error
-	telnyxStoreRef  *telnyxsignupstore.Store
-	telnyxMgrRef    *telnyxManager
-	telnyxCtx       context.Context
-	telnyxCtxCancel context.CancelFunc
-	// Liner 注册机：独立存储与并发预算，懒初始化。
-	linerMu        sync.Mutex
-	linerOnce      sync.Once
-	linerInitErr   error
-	linerStoreRef  *linersignupstore.Store
-	linerMgrRef    *linerManager
-	linerCtx       context.Context
-	linerCtxCancel context.CancelFunc
 	// Token Harbor: the registration machine's store and its concurrency
 	// budget (both created on first use).
 	thStoreMu sync.Mutex
@@ -187,20 +137,15 @@ type Server struct {
 	// gives up instead of queueing behind a store that is closing.
 	thStopping chan struct{}
 	thStopOnce sync.Once
-	// The surface-gate preamble is derived once and cached: it comes from a
-	// Perch client installed on this machine, or from settings.
-	perchPrefixMu     sync.Mutex
-	perchPrefix       string
-	perchPrefixSource string
-	perchPrefixKnown  bool
 	// metaDirty: quota, config or the routing secret changed (saved on the next
 	// tick). statsDirty: only the rolling counters changed (saved every
 	// sampleSaveEvery at most).
-	metaMu      sync.Mutex
-	metaDirty   atomic.Bool
-	statsDirty  atomic.Bool
-	metaSavedAt time.Time // protected by metaMu
-	started     time.Time
+	metaMu        sync.Mutex
+	metaDirty     atomic.Bool
+	statsDirty    atomic.Bool
+	handoffFrozen atomic.Bool
+	metaSavedAt   time.Time // protected by metaMu
+	started       time.Time
 }
 
 const (
@@ -250,7 +195,6 @@ func New(dataDir string, opt Options) (*Server, error) {
 	s.quota.FactoryHTTPFor = s.factoryHTTPClient
 	s.quota.FactoryToken = s.factoryAccountToken
 	s.quota.DeployHTTPFor = s.deployHTTPClient
-	s.quota.X50HTTPFor = s.x50HTTPClient
 	s.quota.OpenCodeHTTPFor = s.openCodeHTTPClient
 	s.quota.GoEgressCheck = func(ctx context.Context, cfg *config.Config, a config.Account) error {
 		return s.ensureGoEgress(ctx, cfg, a, false)
@@ -314,7 +258,7 @@ func New(dataDir string, opt Options) (*Server, error) {
 	s.logs, err = logstore.Open(filepath.Join(dataDir, "logs"), func() logstore.Limits {
 		l := s.cfg.Get().Logs
 		return logstore.Limits{RetentionDays: l.RetentionDays, MaxTotalBytes: int64(l.MaxTotalMB) << 20,
-			MaxRecords: map[string]int{"requests": l.MaxRequests, "errors": l.MaxErrors, "details": l.MaxDetails, "perch": 20000, "tokenharbor": 20000}}
+			MaxRecords: map[string]int{"requests": l.MaxRequests, "errors": l.MaxErrors, "details": l.MaxDetails, "tokenharbor": 20000}}
 	})
 	if err != nil {
 		return nil, err
@@ -357,16 +301,7 @@ func New(dataDir string, opt Options) (*Server, error) {
 			return nil, err
 		}
 	}
-	s.reconcileALTAPIModels(store.Get())
 	store.OnChange = s.onConfigChange
-	if err := s.initPerch(); err != nil {
-		return nil, fmt.Errorf("perch: %w", err)
-	}
-	if err := s.initPerchAuto(); err != nil {
-		return nil, fmt.Errorf("perch autosignup: %w", err)
-	}
-	// 自动补号：可选功能，初始化失败不阻断启动（默认关闭状态空转）。
-	s.initAltAuto()
 	return s, s.saveMetadata(true)
 }
 
@@ -376,13 +311,11 @@ func (s *Server) onConfigChange(old, next *config.Config) {
 		s.reconcilePoolWork(next)
 		s.quota.PoolChanged(old, next)
 	}
-	s.reconcileALTAPIModels(next)
 	s.pool.ConfigureBindings(next)
 	s.pruneMistralTransports(old, next)
 	s.pruneNativeChatTransports(old, next)
 	s.pruneOpenCodeTransports(old, next)
-	s.rebindPerch(next)
-	if old.Upstream.OllamaBase != next.Upstream.OllamaBase || !reflect.DeepEqual(old.OpenCode, next.OpenCode) || old.TokenHarbor.BaseURL != next.TokenHarbor.BaseURL || old.Factory.BaseURL != next.Factory.BaseURL || old.Factory.EffectiveInferenceBase() != next.Factory.EffectiveInferenceBase() || !reflect.DeepEqual(old.Factory.Models, next.Factory.Models) || old.Deploy.BaseURL != next.Deploy.BaseURL || old.X50.BaseURL != next.X50.BaseURL || old.Mistral.BaseURL != next.Mistral.BaseURL || old.MistralVIP.BaseURL != next.MistralVIP.BaseURL || old.ModelStudio.Region != next.ModelStudio.Region || !reflect.DeepEqual(old.ModelStudio.PlanOverrides, next.ModelStudio.PlanOverrides) || !reflect.DeepEqual(old.Accounts, next.Accounts) {
+	if old.Upstream.OllamaBase != next.Upstream.OllamaBase || !reflect.DeepEqual(old.OpenCode, next.OpenCode) || old.TokenHarbor.BaseURL != next.TokenHarbor.BaseURL || old.Factory.BaseURL != next.Factory.BaseURL || old.Factory.EffectiveInferenceBase() != next.Factory.EffectiveInferenceBase() || !reflect.DeepEqual(old.Factory.Models, next.Factory.Models) || old.Deploy.BaseURL != next.Deploy.BaseURL || old.Mistral.BaseURL != next.Mistral.BaseURL || old.MistralVIP.BaseURL != next.MistralVIP.BaseURL || old.ModelStudio.Region != next.ModelStudio.Region || !reflect.DeepEqual(old.ModelStudio.PlanOverrides, next.ModelStudio.PlanOverrides) || !reflect.DeepEqual(old.Accounts, next.Accounts) {
 		s.resetModels()
 	}
 	if old.Routing.DirectMaxConns != next.Routing.DirectMaxConns || old.Routing.ProxyMaxConns != next.Routing.ProxyMaxConns {
@@ -443,11 +376,6 @@ func (s *Server) onConfigChange(old, next *config.Config) {
 				s.quota.RefreshSession(a.ID)
 			}
 		}
-		if a.Provider == config.ProviderX50 && next.X50.EffectiveQuota().Enabled {
-			if o, ok := old.Account(a.ID); !ok || quota.ResponseBindingSource(old, o) != quota.ResponseBindingSource(next, a) || old.X50.ModelSyncSec != next.X50.ModelSyncSec || old.X50.EffectiveQuota() != next.X50.EffectiveQuota() {
-				s.quota.RefreshSession(a.ID)
-			}
-		}
 		if a.Provider == config.ProviderFactory && next.Factory.EffectiveQuota().Enabled {
 			if o, ok := old.Account(a.ID); !ok || quota.ResponseBindingSource(old, o) != quota.ResponseBindingSource(next, a) || old.Factory.EffectiveQuota() != next.Factory.EffectiveQuota() {
 				s.quota.RefreshSession(a.ID)
@@ -497,9 +425,10 @@ func (s *Server) onConfigChange(old, next *config.Config) {
 // (cooldowns, quarantines, quota, config) is written right away; the rolling
 // counters every request touches (stats, health samples) wait for
 // sampleSaveEvery, so steady traffic doesn't rewrite the file on every tick.
-func (s *Server) saveMetadata(force bool) error {
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
+func (s *Server) saveMetadataLocked(force bool) error {
+	if s.handoffFrozen.Load() {
+		return nil
+	}
 	states, samples := s.pool.Dirty()
 	samples = samples || s.statsDirty.Load() || s.mistralLayouts.dirty()
 	if !force && !states && !s.metaDirty.Load() && !(samples && time.Since(s.metaSavedAt) >= sampleSaveEvery) {
@@ -517,7 +446,16 @@ func (s *Server) saveMetadata(force bool) error {
 	return nil
 }
 
-func (s *Server) saveCounters(force bool) error {
+func (s *Server) saveMetadata(force bool) error {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	return s.saveMetadataLocked(force)
+}
+
+func (s *Server) saveCountersLocked(force bool) error {
+	if s.handoffFrozen.Load() {
+		return nil
+	}
 	c, changed := s.pool.ExportCounters(force)
 	if !changed {
 		return nil
@@ -525,15 +463,50 @@ func (s *Server) saveCounters(force bool) error {
 	return fsutil.WriteJSONCompactAtomic(filepath.Join(s.dataDir, "selection-counters.json"), c)
 }
 
+func (s *Server) saveCounters(force bool) error {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	return s.saveCountersLocked(force)
+}
+
+// BeginHandoff prepares this instance for blue/green cutover while keeping live
+// HTTP traffic running: it pauses background quota polling and log retention
+// pruning, flushes metadata/counters once so the incoming slot loads fresh
+// state, and freezes further writes so exiting after cutover cannot clobber the
+// new active slot's state.
+func (s *Server) BeginHandoff() error {
+	s.quota.SetPaused(true)
+	s.logs.SetHandoff(true)
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if s.handoffFrozen.Load() {
+		return nil
+	}
+	var firstErr error
+	if err := s.saveCountersLocked(true); err != nil {
+		firstErr = err
+	}
+	if err := s.saveMetadataLocked(true); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	s.handoffFrozen.Store(true)
+	return firstErr
+}
+
+// CancelHandoff reverses BeginHandoff if the incoming slot failed startup
+// before traffic was switched, resuming normal persistence and quota polling.
+func (s *Server) CancelHandoff() {
+	s.metaMu.Lock()
+	s.handoffFrozen.Store(false)
+	s.metaMu.Unlock()
+	s.logs.SetHandoff(false)
+	s.quota.SetPaused(false)
+}
+
 // Run starts the background loops until ctx ends, then flushes state.
 func (s *Server) Run(ctx context.Context) {
-	modelsDone := make(chan struct{})
-	go func() { defer close(modelsDone); s.runALTAPIModels(ctx) }()
 	quotaDone := make(chan struct{})
 	go func() { defer close(quotaDone); s.quota.Run(ctx) }()
-	s.RunPerch(ctx)
-	autoDone := make(chan struct{})
-	go func() { defer close(autoDone); s.runPerchAuto(ctx) }()
 	counters := time.NewTicker(countersSaveEvery)
 	meta := time.NewTicker(metaCheckEvery)
 	defer counters.Stop()
@@ -541,22 +514,15 @@ func (s *Server) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			s.stopAltAuto()
 			s.drainRequests() // cancel inference, release leases, then persist and close logs
 			<-quotaDone
-			<-modelsDone
-			<-autoDone
 			if err := s.saveCounters(true); err != nil {
 				log.Printf("save counters: %v", err)
 			}
 			if err := s.saveMetadata(true); err != nil {
 				log.Printf("save metadata: %v", err)
 			}
-			s.stopPerch()
 			s.stopTokenHarbor()
-			s.stopX50()
-			s.stopTelnyx()   // cancels in-flight registrations and flushes the store
-			s.stopLiner()    // cancels in-flight Liner registrations and flushes the store
 			s.closeDetails() // queued detail builds append to logs
 			s.logs.Close()
 			return
@@ -630,9 +596,6 @@ func (s *Server) Handler() http.Handler {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 	mux.HandleFunc("POST /open/v1/accounts/import", s.handleOpenImport)
-	// Perch's open import takes the account EXPORT (a Supabase session)
-	// rather than an API key, so it has its own endpoint.
-	mux.HandleFunc("POST /open/v1/perch/import", s.apiPerchOpenImport)
 	s.registerAdmin(mux)
 	return s.trackRequests(securityHeaders(mux))
 }
@@ -654,17 +617,6 @@ func (s *Server) trackRequests(next http.Handler) http.Handler {
 		defer cancel()
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
-}
-
-// baseCtx returns the service-scoped context used by background workers. It is
-// cancelled at shutdown, never when the HTTP handler that queued work returns.
-func (s *Server) x50BaseCtx() context.Context {
-	s.x50RootMu.Lock()
-	defer s.x50RootMu.Unlock()
-	if s.x50Root == nil {
-		s.x50Root, s.x50Cancel = context.WithCancel(context.Background())
-	}
-	return s.x50Root
 }
 
 // stopTokenHarbor cancels and waits for background registrations, so nothing

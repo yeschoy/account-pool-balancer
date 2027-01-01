@@ -505,9 +505,6 @@ func (p *Pool) unavailableWithSnapLocked(cfg *config.Config, a config.Account, m
 	}
 	stale := time.Duration(cfg.Quota.StaleSec) * time.Second
 	snap := p.quota(a.ID)
-	if a.Provider == config.ProviderALTAPI && snap.ALTAPILowBalance(cfg, a, now) {
-		return "low-balance", nil, ""
-	}
 	var src string
 	if config.IsMistralFamily(a.Provider) || config.NativeChatOnly(a.Provider) {
 		if snap != nil {
@@ -516,17 +513,6 @@ func (p *Pool) unavailableWithSnapLocked(cfg *config.Config, a config.Account, m
 				snap = nil // a changed key/base/proxy cannot reuse old permissions
 			}
 		}
-	}
-	if a.Provider == config.ProviderX50 {
-		r, q := cfg.X50.EffectiveRouting(), cfg.X50.EffectiveQuota()
-		stale := time.Duration(q.StaleSec) * time.Second
-		if !r.IgnoreCatalog && model != "" && snap != nil && snap.CatalogError == "" && snap.FreshCatalog(now, stale) && !snap.Catalog[model] {
-			return "not-entitled", nil, ""
-		}
-		if snap.FreshX50(now, stale) && (snap.X50.Tier == "paid" || snap.X50.Tier == "prepaid") && *snap.X50.BalanceUSD <= 0 {
-			return "quota-exhausted", nil, ""
-		}
-		return "", snap, src // no OpenDesign funding classification
 	}
 	if a.Provider == config.ProviderFactory {
 		if model != "" {
@@ -1546,9 +1532,6 @@ func (p *Pool) Quarantine(id string, status int, reason, ruleID string) {
 	if st == nil {
 		st = &AccountState{}
 		p.states[id] = st
-	}
-	if st.HardQuarantined && st.RuleID == "perch-banned" && ruleID != "perch-banned" {
-		return
 	}
 	st.HardQuarantined = true
 	st.StatusCode, st.Reason, st.RuleID, st.UpdatedAt = status, reason, ruleID, p.now()

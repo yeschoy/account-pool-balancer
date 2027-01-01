@@ -252,7 +252,7 @@ func TestGoResponseSessionSurvivesContinuationAndCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { restored.stopPerch(); restored.logs.Close() })
+	t.Cleanup(func() { restored.logs.Close() })
 	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"responses","previous_response_id":"reply-1","input":"next"}`))
 	req.Header.Set("Authorization", "Bearer downstream-opencode-go")
 	w := httptest.NewRecorder()

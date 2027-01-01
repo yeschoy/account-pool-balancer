@@ -20,7 +20,7 @@ func TestScanFactoryUsage(t *testing.T) {
 {"ts":"2026-11-20T10:01:00Z","provider":"factory","model":"gemini-4-hydrogen","inputTokens":2000000,"outputTokens":200000}
 {"ts":"2026-11-20T10:02:00Z","provider":"factory","model":"unknown-model","inputTokens":10,"outputTokens":5}
 {"ts":"2026-11-20T10:03:00Z","provider":"factory","model":"gemini-4-carbon"}
-{"ts":"2026-11-20T10:04:00Z","provider":"perch","model":"claude-sonnet-5-5","inputTokens":999,"outputTokens":999}
+{"ts":"2026-11-20T10:04:00Z","provider":"river","model":"claude-sonnet-5-5","inputTokens":999,"outputTokens":999}
 `
 	if err := os.WriteFile(filepath.Join(logs, "requests-20261120-100000-1.jsonl"), []byte(rows), 0o600); err != nil {
 		t.Fatal(err)
@@ -61,7 +61,7 @@ func TestScanFactoryUsagePerAccount(t *testing.T) {
 {"ts":"2026-11-20T10:01:00Z","provider":"factory","accountId":"f2","accountName":"Acct2","model":"gemini-4-hydrogen","status":200,"inputTokens":2000000,"outputTokens":200000}
 {"ts":"2026-11-20T10:02:00Z","provider":"factory","accountId":"f2","accountName":"Acct2","model":"unknown-model","status":500,"inputTokens":10,"outputTokens":5}
 {"ts":"2026-11-20T10:03:00Z","provider":"factory","accountId":"deleted-acct","accountName":"Legacy","model":"gemini-4-carbon","status":200,"inputTokens":500000,"outputTokens":50000}
-{"ts":"2026-11-20T10:04:00Z","provider":"perch","accountId":"p1","accountName":"Perch1","model":"claude-sonnet-5-5","status":200,"inputTokens":999,"outputTokens":999}
+{"ts":"2026-11-20T10:04:00Z","provider":"river","accountId":"p1","accountName":"River1","model":"claude-sonnet-5-5","status":200,"inputTokens":999,"outputTokens":999}
 `
 	if err := os.WriteFile(filepath.Join(logs, "requests-20261120-100000-1.jsonl"), []byte(rows), 0o600); err != nil {
 		t.Fatal(err)
@@ -71,7 +71,7 @@ func TestScanFactoryUsagePerAccount(t *testing.T) {
 		{ID: "f1", Provider: config.ProviderFactory, Name: "Factory-1", Email: "f1@example.com", Enabled: true},
 		{ID: "f2", Provider: config.ProviderFactory, Name: "Factory-2", Enabled: false},
 		{ID: "f3", Provider: config.ProviderFactory, Name: "Factory-Idle", Enabled: true},
-		{ID: "p1", Provider: config.ProviderPerch, Name: "Perch-1", Enabled: true},
+		{ID: "p1", Provider: config.ProviderRiver, Name: "River-1", Enabled: true},
 	}
 	s := &Server{dataDir: dir}
 	got := s.scanFactoryUsage(cfg)

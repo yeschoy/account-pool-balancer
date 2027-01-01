@@ -352,9 +352,6 @@ func (s *Server) importOne(ik config.ImportKey, it importItem, now time.Time) im
 	case runtimeKey == "":
 		return fail("runtimeKey is required")
 	case !config.ValidRuntimeKeyFor(provider, runtimeKey) || len(runtimeKey) > 512:
-		if provider == config.ProviderPerch {
-			return fail("perch accounts take no API key: POST the account export to /open/v1/perch/import instead")
-		}
 		if provider == config.ProviderFactory {
 			return fail("Factory runtimeKey must be a complete fk- API key without whitespace")
 		}
@@ -638,7 +635,7 @@ func (s *Server) apiCreateImportKey(w http.ResponseWriter, r *http.Request) {
 		provider = providerParam(r)
 	}
 	if provider != "" && !config.KnownProvider(provider) {
-		apiError(w, http.StatusBadRequest, errors.New("provider must be opendesign, river, ollama, modal or perch"))
+		apiError(w, http.StatusBadRequest, errors.New("unknown provider"))
 		return
 	}
 	key := importKeyPrefix + randHex(24)
@@ -664,7 +661,7 @@ func (s *Server) apiUpdateImportKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Provider != nil && !config.KnownProvider(strings.TrimSpace(*in.Provider)) {
-		apiError(w, http.StatusBadRequest, errors.New("provider must be opendesign, river, ollama, modal or perch"))
+		apiError(w, http.StatusBadRequest, errors.New("unknown provider"))
 		return
 	}
 	_, err := s.cfg.Update(-1, func(c *config.Config) error {

@@ -10,7 +10,7 @@ let settingsCache = null;
 let currentPage = 'overview';
 let refreshTimer = null;
 // the pool tab on top: every list, overview and log shows one pool only
-const POOLS = ['opendesign', 'river', 'ollama', 'modal', 'mistral', 'mistral-vip', 'tokenharbor', 'modelstudio', 'tencentcloudmaas', 'deploy', 'factory', 'perch', 'opencode-zen', 'opencode-go', 'x50', 'telnyx', 'altapi', 'liner'];
+const POOLS = ['opendesign', 'river', 'ollama', 'modal', 'mistral', 'mistral-vip', 'tokenharbor', 'modelstudio', 'tencentcloudmaas', 'deploy', 'factory', 'opencode-zen', 'opencode-go'];
 let pool = POOLS.includes(localStorage.getItem('odb-pool')) ? localStorage.getItem('odb-pool') : 'opendesign';
 let poolStates = {};
 // me is the logged-in console identity from /api/session; a viewer is a
@@ -18,9 +18,9 @@ let poolStates = {};
 let me = { role: 'admin' };
 const isViewer = () => me.role === 'viewer';
 const poolEnabled = (provider) => isViewer() ? poolStates[provider] === true : poolStates[provider] !== false;
-const POOL_LABEL = { opendesign: 'OpenDesign', river: 'River', ollama: 'Ollama', modal: 'Modal', mistral: 'Mistral', 'mistral-vip': 'Mistral VIP', tokenharbor: 'Token Harbor', modelstudio: '百炼 Model Studio', tencentcloudmaas: '腾讯云 TokenHub', deploy: 'Deploy', factory: 'Factory AI', perch: 'Perch', 'opencode-zen': 'OpenCode Zen', 'opencode-go': 'OpenCode Go', x50: '50X AI', telnyx: 'Telnyx', altapi: 'ALTapi' };
+const POOL_LABEL = { opendesign: 'OpenDesign', river: 'River', ollama: 'Ollama', modal: 'Modal', mistral: 'Mistral', 'mistral-vip': 'Mistral VIP', tokenharbor: 'Token Harbor', modelstudio: '百炼 Model Studio', tencentcloudmaas: '腾讯云 TokenHub', deploy: 'Deploy', factory: 'Factory AI', 'opencode-zen': 'OpenCode Zen', 'opencode-go': 'OpenCode Go' };
 // the default group of each pool, and what its keys look like
-const POOL_GROUP = { opendesign: 'default', river: 'river', ollama: 'ollama', modal: 'modal', mistral: 'mistral', 'mistral-vip': 'mistral-vip', tokenharbor: 'tokenharbor', modelstudio: 'modelstudio', tencentcloudmaas: 'tencentcloudmaas', deploy: 'deploy', factory: 'factory', perch: 'perch', 'opencode-zen': 'opencode-zen', 'opencode-go': 'opencode-go', x50: 'x50', telnyx: 'telnyx', altapi: 'altapi' };
+const POOL_GROUP = { opendesign: 'default', river: 'river', ollama: 'ollama', modal: 'modal', mistral: 'mistral', 'mistral-vip': 'mistral-vip', tokenharbor: 'tokenharbor', modelstudio: 'modelstudio', tencentcloudmaas: 'tencentcloudmaas', deploy: 'deploy', factory: 'factory', 'opencode-zen': 'opencode-zen', 'opencode-go': 'opencode-go' };
 const defaultGroup = () => POOL_GROUP[pool] || 'default';
 const isOllama = () => pool === 'ollama';
 const isOpenDesign = () => pool === 'opendesign';
@@ -37,17 +37,10 @@ const isModelStudio = () => pool === 'modelstudio';
 const isTencentCloudMaaS = () => pool === 'tencentcloudmaas';
 const isDeploy = () => pool === 'deploy';
 const isFactory = () => pool === 'factory';
-// 50X AI 目前只提供注册机；没有可调用的推理号池入口。
-const isX50 = () => pool === 'x50';
-const isTelnyx = () => pool === 'telnyx';
-const isLiner = () => pool === 'liner';
-// ALTapi.ai（TokenPower / new-api 定制分支）：注册机 + 号池管理（altapi.js）
-const isALTapi = () => pool === 'altapi';
-// ALTapi 有自己的推理号池（runtimeKey 可管理、账号可启停），一并纳入。
-const managedKeyPool = () => isOpenCode() || isTokenHarbor() || isMistral() || isModelStudio() || isTencentCloudMaaS() || isDeploy() || isFactory() || isX50() || isALTapi();
+const managedKeyPool = () => isOpenCode() || isTokenHarbor() || isMistral() || isModelStudio() || isTencentCloudMaaS() || isDeploy() || isFactory();
 const keyNeedsProvider = () => isOllama() || managedKeyPool();
 const RT_HINT = { opendesign: 'sk-amr-…', river: 'rv_…', ollama: 'ollama.com/settings/keys 签发的 key 原样粘贴',
-  factory: 'fk-…（Factory API Key，原样粘贴）', x50: 'sk-50x-…（50X API Key）', deploy: 'Deploy Secret Key（原样粘贴，不是 access_key）', mistral: 'Mistral API Key（原样粘贴，支持 mstrl_…）', 'mistral-vip': 'Mistral API Key（VIP 池专用，原样粘贴）', tokenharbor: 'thk_live_…（Token Harbor API Key）', modelstudio: 'sk-sp-…（Token Plan）或 sk-…（按量付费），完整粘贴', tencentcloudmaas: 'sk-…（腾讯云 TokenHub API Key，原样粘贴）', modal: 'wk-<id>.ws-<secret>（Proxy Token 的完整形态，两段都要）', 'opencode-zen': 'OpenCode Zen API Key（原样粘贴）', 'opencode-go': 'OpenCode Go API Key（原样粘贴）' };
+  factory: 'fk-…（Factory API Key，原样粘贴）', deploy: 'Deploy Secret Key（原样粘贴，不是 access_key）', mistral: 'Mistral API Key（原样粘贴，支持 mstrl_…）', 'mistral-vip': 'Mistral API Key（VIP 池专用，原样粘贴）', tokenharbor: 'thk_live_…（Token Harbor API Key）', modelstudio: 'sk-sp-…（Token Plan）或 sk-…（按量付费），完整粘贴', tencentcloudmaas: 'sk-…（腾讯云 TokenHub API Key，原样粘贴）', modal: 'wk-<id>.ws-<secret>（Proxy Token 的完整形态，两段都要）', 'opencode-zen': 'OpenCode Zen API Key（原样粘贴）', 'opencode-go': 'OpenCode Go API Key（原样粘贴）' };
 const withPool = (path) => path + (path.includes('?') ? '&' : '?') + 'provider=' + pool;
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -225,8 +218,6 @@ async function boot() {
   showAuth();
 }
 function showAuth() {
-  if (typeof stopX50Polling === 'function') stopX50Polling();
-  if (typeof x50Selected !== 'undefined') x50Selected.clear();
   accountsCache = [];
   $('#acc-table tbody').replaceChildren();
   $('#modal').close();
@@ -293,12 +284,7 @@ window.addEventListener('hashchange', () => {
 });
 
 // ---- navigation ----
-// The Perch pool runs on sessions, not API keys, and has no routing rules of
-// its own; its pages live in perch.js. It still needs both console keys —
-// a downstream key for new-api and an import key for the signup bot — so
-// `pkeys` is Perch's own page for them rather than the proxy pools' `keys`.
 const PROXY_PAGES = ['overview', 'accounts', 'keys', 'routing', 'requests', 'errors', 'details'];
-const PERCH_PAGES = ['perch', 'paccounts', 'prequests', 'pregister', 'pautosignup', 'pkeys', 'psettings'];
 // Token Harbor is a plain key pool with a registration machine of its own;
 // its pages live in tokenharbor.js.
 const TH_PAGES = ['thoverview', 'thregister', 'thsettings'];
@@ -306,36 +292,16 @@ const TH_PAGES = ['thoverview', 'thregister', 'thsettings'];
 const MR_PAGES = ['mregister'];
 // Deploy 号池：注册机与号池管理（deploy.js）
 const DR_PAGES = ['dreg', 'dsettings'];
-// 50X AI 号池：注册机与注册设置（x50.js）
-const X50_PAGES = ['x50reg', 'x50settings'];
-// Telnyx 号池：注册机与注册设置（telnyx.js）
-const TELNYX_PAGES = ['telnyxreg', 'telnyxsettings'];
-// Liner 只有注册机（没有推理号池）
-const LINER_PAGES = ['linerreg', 'linersettings'];
-// ALTapi 号池：通用管理页（概览/账号/密钥/路由/日志）+ 注册机与注册设置。
-// 和 Deploy 同构——ALTapi 有自己的推理号池，所以通用管理页全部适用。
-const ALTAPI_PAGES = [...PROXY_PAGES, 'altreg', 'altsettings'];
-// 只属于注册机、不与通用页重名的那两个（切换池子后若无有效页时用 altreg 兜底）
-const ALTAPI_ONLY_PAGES = ['altreg', 'altsettings'];
-// perch.js loads after this file, so its loaders are looked up at call time
 const pages = { pools: loadPools, users: () => loadUsers(), noaccess: async () => {}, overview: loadOverview, accounts: loadAccounts, keys: loadKeys, routing: loadSettings, requests: () => loadLogs('requests', true), errors: () => loadLogs('errors', true), details: () => loadLogs('details', true),
-  perch: () => loadPerchOverview(), paccounts: () => loadPerchAccounts(), prequests: () => loadPerchRequests(true), pregister: () => loadPerchRegistrations(), pautosignup: () => loadPerchAutosignup(), pkeys: () => loadPerchKeys(), psettings: () => loadPerchSettings(),
   thoverview: () => loadTHOverview(), thregister: () => loadTHRegistrations(), thsettings: () => loadTHSettings(),
   mregister: () => loadMistralRegistrations(),
   dreg: () => loadDeployRegistrations(), dsettings: () => loadDeploySettings(),
-  x50reg: () => loadX50Registrations(), x50settings: () => loadX50Settings(),
-  telnyxreg: () => loadTelnyxRegistrations(), telnyxsettings: () => loadTelnyxSettings(),
-  linerreg: () => loadLinerRegistrations(), linersettings: () => loadLinerSettings(),
-  altoverview: () => loadALTStatus(), altreg: () => loadALTRegistrations(), altsettings: () => loadALTSettings(),
-  // ALTapi 池走通用「概览」时渲染自己的号池统计（在 loadOverview 里分派）
-  };
+};
 // viewerPages are the pages a sub-account may open on the current pool.
 function viewerPages() {
   const granted = me.pages || [];
   const pools = granted.includes('pools') ? ['pools'] : [];
   if (!poolEnabled(pool)) return pools;
-  // Perch has its own overview/account pages, which read admin-only endpoints.
-  if (pool === 'perch') return [...(granted.includes('requests') ? ['prequests'] : []), ...pools];
   return ['overview', 'accounts', 'requests', 'errors', 'pools'].filter((p) => granted.includes(p));
 }
 // goViewer is go() for a sub-account: only granted log pages, and none of the
@@ -356,31 +322,13 @@ function goViewer(page) {
 function go(page) {
   if (isViewer()) { goViewer(page); return; }
   if (!pages[page]) page = 'overview';
-  if (MR_PAGES.includes(page) && !isMistralRegPool()) page = pool === 'perch' ? 'perch' : 'overview';
-  if (DR_PAGES.includes(page) && !isDeploy()) page = pool === 'perch' ? 'perch' : 'overview';
+  if (MR_PAGES.includes(page) && !isMistralRegPool()) page = 'overview';
+  if (DR_PAGES.includes(page) && !isDeploy()) page = 'overview';
   if (DR_PAGES.includes(page) && window.POOL_DEPLOY) window.POOL_DEPLOY.init();
-  if (X50_PAGES.includes(page) && !isX50()) page = pool === 'perch' ? 'perch' : 'overview';
-  if (TELNYX_PAGES.includes(page) && !isTelnyx()) page = pool === 'perch' ? 'perch' : 'overview';
-  if (LINER_PAGES.includes(page) && !isLiner()) page = pool === 'perch' ? 'perch' : 'overview';
-  // 只有 altapi 专属页需要跨池拦截；通用页（accounts/keys/…）所有池都能用。
-  if (ALTAPI_ONLY_PAGES.includes(page) && !isALTapi()) page = pool === 'perch' ? 'perch' : 'overview';
-  if (isALTapi() && !ALTAPI_PAGES.includes(page) && page !== 'pools') page = 'altreg';
-  if (ALTAPI_ONLY_PAGES.includes(page) && window.POOL_ALTAPI) window.POOL_ALTAPI.init();
-  if (isX50() && window.POOL_X50) window.POOL_X50.init();
-  if (isTelnyx() && !TELNYX_PAGES.includes(page) && page !== 'pools') page = 'telnyxreg';
-  if (isLiner() && !LINER_PAGES.includes(page) && page !== 'pools') page = 'linerreg';
   if (!poolEnabled(pool)) page = 'pools';
-  if (TELNYX_PAGES.includes(page) && window.POOL_TELNYX) window.POOL_TELNYX.init();
-  if (LINER_PAGES.includes(page) && window.POOL_LINER) window.POOL_LINER.init();
-  if (currentPage === 'pregister' && page !== currentPage) stopPerchRegistrationPolling();
   if (currentPage === 'thregister' && page !== currentPage && typeof stopTHPolling === 'function') stopTHPolling();
   if (currentPage === 'mregister' && page !== currentPage) stopMistralPolling();
   if (currentPage === 'dreg' && page !== currentPage) stopDeployPolling();
-  if (currentPage === 'x50reg' && page !== currentPage && typeof stopX50Polling === 'function') stopX50Polling();
-  if (currentPage === 'telnyxreg' && page !== currentPage && typeof stopTelnyxPolling === 'function') stopTelnyxPolling();
-  if (currentPage === 'linerreg' && page !== currentPage && typeof stopLinerPolling === 'function') stopLinerPolling();
-  if (currentPage === 'altreg' && page !== currentPage && typeof stopALTPolling === 'function') stopALTPolling();
-  if (currentPage === 'altsettings' && page !== currentPage && typeof stopALTAutoPolling === 'function') stopALTAutoPolling();
   currentPage = page;
   history.replaceState(null, '', '#' + page);
   $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === page));
@@ -388,37 +336,25 @@ function go(page) {
   clearInterval(refreshTimer);
   pages[page]().catch((e) => toast(e.message));
   if (page === 'dreg') startDeployPolling();
-  if (page === 'x50reg') startX50Polling();
-  if (page === 'telnyxreg') startTelnyxPolling();
-  if (page === 'linerreg') startLinerPolling();
-  if (page === 'altreg') startALTPolling();
-  if (page === 'altsettings') startALTAutoPolling();
   if (page === 'overview' || page === 'accounts' || page === 'thoverview') {
     refreshTimer = setInterval(() => { if (!document.hidden && !$('#modal').open) pages[currentPage]().catch(() => {}); }, 15000);
   }
 }
 function renderPoolTabs() {
   $$('#pool-tabs .pool-tab').forEach((b) => { b.classList.toggle('active', b.dataset.pool === pool); b.classList.toggle('hidden', !poolEnabled(b.dataset.pool)); });
-  const isPerch = pool === 'perch';
   const isTH = pool === 'tokenharbor';
   // the sidebar shows one pool's pages at a time. The `hidden` attribute is
   // what the markup uses, and .side nav a overrides it, so the class is what
   // actually toggles visibility.
   $$('#nav a[data-page]').forEach((a) => {
     const page = a.dataset.page;
-    // own = 只属于某个池的专属页（需要按池隐藏）；通用管理页永远可见，
-    // 所以这里用 ALTAPI_ONLY_PAGES 而不是 ALTAPI_PAGES。
-    const own = PERCH_PAGES.includes(page) || TH_PAGES.includes(page) || MR_PAGES.includes(page) || DR_PAGES.includes(page) || X50_PAGES.includes(page) || TELNYX_PAGES.includes(page) || LINER_PAGES.includes(page) || ALTAPI_ONLY_PAGES.includes(page);
-    const mine = (isPerch && PERCH_PAGES.includes(page)) || (isTH && TH_PAGES.includes(page)) || (isMistralRegPool() && MR_PAGES.includes(page)) || (isDeploy() && DR_PAGES.includes(page)) || (isX50() && X50_PAGES.includes(page)) || (isTelnyx() && TELNYX_PAGES.includes(page)) || (isLiner() && LINER_PAGES.includes(page)) || (isALTapi() && ALTAPI_PAGES.includes(page));
+    const own = TH_PAGES.includes(page) || MR_PAGES.includes(page) || DR_PAGES.includes(page);
+    const mine = (isTH && TH_PAGES.includes(page)) || (isMistralRegPool() && MR_PAGES.includes(page)) || (isDeploy() && DR_PAGES.includes(page));
     a.classList.toggle('hidden', own ? !mine : false);
     a.removeAttribute('hidden');
   });
   $$('#nav [data-pool-nav="tokenharbor"]').forEach((el) => {
     el.classList.toggle('hidden', !isTH);
-    el.removeAttribute('hidden');
-  });
-  $$('#nav [data-pool-nav="perch"]').forEach((el) => {
-    el.classList.toggle('hidden', !isPerch);
     el.removeAttribute('hidden');
   });
   $$('#nav [data-pool-nav="mistral"]').forEach((el) => {
@@ -427,22 +363,6 @@ function renderPoolTabs() {
   });
   $$('#nav [data-pool-nav="deploy"]').forEach((el) => {
     el.classList.toggle('hidden', !isDeploy());
-    el.removeAttribute('hidden');
-  });
-  $$('#nav [data-pool-nav="x50"]').forEach((el) => {
-    el.classList.toggle('hidden', !isX50());
-    el.removeAttribute('hidden');
-  });
-  $$('#nav [data-pool-nav="telnyx"]').forEach((el) => {
-    el.classList.toggle('hidden', !isTelnyx());
-    el.removeAttribute('hidden');
-  });
-  $$('#nav [data-pool-nav="liner"]').forEach((el) => {
-    el.classList.toggle('hidden', !isLiner());
-    el.removeAttribute('hidden');
-  });
-  $$('#nav [data-pool-nav="altapi"]').forEach((el) => {
-    el.classList.toggle('hidden', !isALTapi());
     el.removeAttribute('hidden');
   });
   const viewer = isViewer();
@@ -456,20 +376,16 @@ function renderPoolTabs() {
   $('#who').textContent = viewer ? '子账号 ' + me.username : '';
   document.title = POOL_LABEL[pool] + ' 账号池';
   document.body.dataset.pool = pool;
-  $('#x50-pool-proxy').classList.toggle('hidden', !isX50());
   $('#btn-add-device').classList.toggle('hidden', pool !== 'opendesign');
   $('#btn-factory-login').classList.toggle('hidden', !isFactory());
   $('#oc-batch').classList.toggle('hidden', !managedKeyPool());
   $('#oc-batch [data-oc-batch="proxy"]').classList.toggle('hidden', !isOpenCode());
   $('#oc-batch [data-oc-batch="keys"]').classList.toggle('hidden', !isTokenHarbor());
-  // 退回注册机只对 ALTapi 有意义（它的账号是注册机产的，能反查源候选）
-  $('#oc-batch [data-oc-batch="alt-return"]').classList.toggle('hidden', !isALTapi());
   // the last two columns of the account table mean different things per pool
-  const heads = { windows: { opendesign: 'Design Plan 窗口', river: '额度', ollama: '额度（/api/balance）', modal: '可用 Endpoint', mistral: '套餐额度（Studio / Vibe）', 'mistral-vip': '套餐额度（Studio / Vibe）', tokenharbor: '周限 / 月限余额', modelstudio: '套餐与额度', tencentcloudmaas: '目录与额度（未知）', factory: 'Factory 身份 / 额度', x50: '余额 / 目录', deploy: '额度与模型发现', 'opencode-zen': '额度（未知）', 'opencode-go': 'Go 订阅窗口' },
-    wallet: { opendesign: '钱包 / 套餐模型额度', river: '24h 用量', ollama: '已购额度 / 24h 用量', modal: '24h 用量', mistral: '24h 用量', 'mistral-vip': '24h 用量', tokenharbor: '24h 用量', modelstudio: '24h 用量', tencentcloudmaas: '24h 用量', factory: '使用额度 / 24h 用量', x50: '24h 用量', deploy: '24h 用量', 'opencode-zen': '24h 用量', 'opencode-go': '24h 用量' } };
+  const heads = { windows: { opendesign: 'Design Plan 窗口', river: '额度', ollama: '额度（/api/balance）', modal: '可用 Endpoint', mistral: '套餐额度（Studio / Vibe）', 'mistral-vip': '套餐额度（Studio / Vibe）', tokenharbor: '周限 / 月限余额', modelstudio: '套餐与额度', tencentcloudmaas: '目录与额度（未知）', factory: 'Factory 身份 / 额度', deploy: '额度与模型发现', 'opencode-zen': '额度（未知）', 'opencode-go': 'Go 订阅窗口' },
+    wallet: { opendesign: '钱包 / 套餐模型额度', river: '24h 用量', ollama: '已购额度 / 24h 用量', modal: '24h 用量', mistral: '24h 用量', 'mistral-vip': '24h 用量', tokenharbor: '24h 用量', modelstudio: '24h 用量', tencentcloudmaas: '24h 用量', factory: '使用额度 / 24h 用量', deploy: '24h 用量', 'opencode-zen': '24h 用量', 'opencode-go': '24h 用量' } };
   $$('#acc-table th[data-head]').forEach((th) => { th.textContent = heads[th.dataset.head][pool] || ''; });
   $('#acc-empty').textContent = {
-    x50: '添加 sk-50x-… 或从50X注册机批量入池；管理会话Token用于真实余额刷新，注册/推理代理独立。',
     factory: '添加或批量导入 fk-… Key；原生 Chat / Responses / Messages 按模型路由，目录仅为配置参考，不证明授权；策略拒绝不换号绕过。',
     deploy: '添加或批量导入 Deploy Secret Key（不是 access_key）；独立分组，仅原生 Chat Completions，目录成功不代表 Key 已激活或推理授权。',
     mistral: '还没有 Mistral 账号。点「批量导入」粘贴 API Key，每行一个；或「手动添加」。',
@@ -484,7 +400,7 @@ function renderPoolTabs() {
     'opencode-go': '添加 Go API Key；额度是订阅共享百分比，不对多个 Key 求和。请先在设置启用 OpenCode。',
   }[pool] || '还没有账号。点「设备授权添加」，在已登录该账号的浏览器里批准即可。';
   if (viewer) {
-    for (const id of ['#btn-reset-cache-rate', '#x50-pool-proxy', '#btn-import', '#btn-add-manual', '#btn-factory-login', '#btn-add-device', '#oc-batch', '#stg-panel']) $(id).classList.toggle('hidden', true);
+    for (const id of ['#btn-reset-cache-rate', '#btn-import', '#btn-add-manual', '#btn-factory-login', '#btn-add-device', '#oc-batch', '#stg-panel']) $(id).classList.toggle('hidden', true);
     $('#acc-empty').textContent = '当前号池还没有账号。';
   }
   $('#pools-table th:last-child').classList.toggle('hidden', viewer);
@@ -501,18 +417,8 @@ $('#pool-tabs').addEventListener('click', (ev) => {
   renderPoolTabs();
   if (isViewer()) { go(currentPage); return; }
   if (pool === 'deploy' && window.POOL_DEPLOY) window.POOL_DEPLOY.init();
-  if (pool === 'x50' && window.POOL_X50) window.POOL_X50.init();
-  if (pool === 'telnyx' && window.POOL_TELNYX) window.POOL_TELNYX.init();
-  if (pool === 'liner' && window.POOL_LINER) window.POOL_LINER.init();
-  if (pool === 'altapi' && window.POOL_ALTAPI) {
-    window.POOL_ALTAPI.init();
-    // 预取号池状态，让「概览」页首屏就有余额卡片
-    window.POOL_ALTAPI.altPrefetchStatus();
-  }
   // switching pools lands on that pool's first page
-  // Telnyx 目前只有注册机（没有推理号池），所以落地页只有那两个；
-  // 50X 已经是完整推理池，保留通用管理页。
-  const valid = pool === 'perch' ? PERCH_PAGES : pool === 'tokenharbor' ? [...PROXY_PAGES, ...TH_PAGES] : pool === 'mistral' ? [...PROXY_PAGES, ...MR_PAGES] : pool === 'deploy' ? [...PROXY_PAGES, ...DR_PAGES] : pool === 'x50' ? [...PROXY_PAGES, ...X50_PAGES] : pool === 'telnyx' ? TELNYX_PAGES : pool === 'liner' ? LINER_PAGES : pool === 'altapi' ? ALTAPI_PAGES : PROXY_PAGES;
+  const valid = pool === 'tokenharbor' ? [...PROXY_PAGES, ...TH_PAGES] : pool === 'mistral' ? [...PROXY_PAGES, ...MR_PAGES] : pool === 'deploy' ? [...PROXY_PAGES, ...DR_PAGES] : PROXY_PAGES;
   go(valid.includes(currentPage) ? currentPage : valid[0]);
 });
 $('#nav').addEventListener('click', (ev) => { const a = ev.target.closest('a[data-page]'); if (a) go(a.dataset.page); });
@@ -603,6 +509,131 @@ function goQuotaWindows(g) {
   }).join('')}<div class="acc-sub">更新 ${esc(fmtTime(a.usageAt,true))}；若多个 Key 共享同一订阅，汇总会重复计。</div></div>`).join('');
   return (summary ? summary + '<div class="win-sep"></div>' : '') + detail;
 }
+const GO_PREDICT_STATUS = {
+  sufficient: ['余量充足', 'ok'],
+  tight: ['余量偏紧', 'warn'],
+  shortage: ['建议尽快补号', 'bad'],
+  idle: ['暂无用量', ''],
+  unknown: ['额度未知', 'warn'],
+};
+function goRunway(hours) {
+  if (hours === null || hours === undefined || !Number.isFinite(Number(hours))) return '—';
+  const h = Number(hours);
+  if (h >= 48) return `${(h / 24).toFixed(1)} 天（${h.toFixed(0)}h）`;
+  return `${h.toFixed(1)} 小时`;
+}
+function goForecastCards(o) {
+  const g = o.go; if (!g || (!g.recent5h && !g.prediction)) return [];
+  const r5 = g.recent5h || {};
+  const p = g.prediction || {};
+  const done5 = (r5.requests || 0) - (r5.cancelled || 0);
+  const ok5 = done5 > 0 ? pct((r5.success || 0) / done5) : '—';
+  const tok5 = r5.inputKnownRequests || r5.outputKnownRequests ? num((r5.promptTokens || 0) + (r5.outputTokens || 0)) : '未知';
+  const demandText = p.demand5hUsd > 0 ? goUsd(p.demand5hUsd) : (r5.requests ? `${num(r5.requests)} 次` : '$0.00');
+  const sourceLabel = p.demandSource === 'rolling-quota' ? '上游 5h 额度已用' : p.demandSource === 'stats-cost' ? '价格表估算' : '近 5h 暂无计费消耗';
+  const usageSub = [
+    sourceLabel,
+    `请求 ${num(r5.requests || 0)} 次（成功率 ${ok5}）`,
+    `Token ${tok5}`,
+    r5.costUsd > 0 ? `价格表 ${goUsd(r5.costUsd)}` : '',
+    `近 1h ${num(r5.last1hRequests || 0)} 次`,
+  ].filter(Boolean).join(' · ');
+
+  let addValue = '暂无需补号';
+  if (p.status === 'unknown') addValue = '未知';
+  else if (p.status === 'idle') addValue = '暂无用量';
+  else if (p.recommendedAdd > 0) addValue = `建议补 ${num(p.recommendedAdd)} 个`;
+  else if (p.peak5hRecommendedAdd > 0) addValue = `峰值需补 ${num(p.peak5hRecommendedAdd)} 个`;
+
+  const targetPct = Math.round((p.targetUtilization || 0.8) * 100);
+  let predSub = '';
+  if (p.status === 'unknown') {
+    predSub = `暂无新鲜额度数据（未知 ${num(p.unknownAccounts || 0)} 个）` + (p.rollingRecommendedTotal ? ` · 按近 5h 用量 @${targetPct}% 约需总计 ${num(p.rollingRecommendedTotal)} 号` : '');
+  } else if (p.status === 'idle') {
+    predSub = `近 5h 尚无计费消耗 · 当前有效 ${num(p.effectiveAccounts || 0)} / ${num(p.currentFreshAccounts || 0)} 号 · 真实可花余量 ${goUsd(p.effectiveRemainingUsd || 0)}`;
+  } else {
+    predSub = [
+      `按 5h @${targetPct}% 水位需 ${num(p.rollingRecommendedTotal || 0)} 号（极限 ${num(p.rollingRawTotal || 0)} 号）`,
+      `当前有效 ${num(p.effectiveAccounts || 0)} 号`,
+      p.projected5hFrom1hUsd > 0 ? `按近 1h 折算 5h ${goUsd(p.projected5hFrom1hUsd)}（需补 ${num(p.peak5hRecommendedAdd || 0)} 号）` : '',
+      p.rollingRunwayHours !== undefined && p.rollingRunwayHours !== null ? `有效余量约撑 ${goRunway(p.rollingRunwayHours)}` : '',
+    ].filter(Boolean).join(' · ');
+  }
+  return [
+    ['近 5h 用量', demandText, usageSub],
+    ['补号预测（5h）', addValue, predSub],
+  ];
+}
+function goForecastPanelHtml(g) {
+  const r5 = g?.recent5h || {};
+  const p = g?.prediction || {};
+  const done5 = (r5.requests || 0) - (r5.cancelled || 0);
+  const ok5 = done5 > 0 ? pct((r5.success || 0) / done5) : '—';
+  const cache5 = r5.cacheKnownRequests && r5.cachePromptTokens > 0 ? pct((r5.cacheCachedTokens || 0) / r5.cachePromptTokens) : '—';
+  const targetPct = Math.round((p.targetUtilization || 0.8) * 100);
+  const safeUnit = p.safeRollingUnitUsd || 16;
+  const knownCap = p.status !== 'unknown';
+  const addLabel = !knownCap ? '未知（请先刷新额度）' : p.recommendedAdd > 0 ? `建议补 ${num(p.recommendedAdd)} 个` : '暂无需补号';
+  const peakLabel = !knownCap ? '未知' : p.projected5hFrom1hUsd > 0 ? (p.peak5hRecommendedAdd > 0 ? `建议补 ${num(p.peak5hRecommendedAdd)} 个` : '暂无需补号') : '—';
+  const weekLabel = !knownCap ? '未知' : p.weeklyDemandUsd > 0 ? (p.weeklyRecommendedAdd > 0 ? `需补 ${num(p.weeklyRecommendedAdd)} 个（共 ${num(p.weeklyRecommendedTotal)} 号）` : `当前足够（共需 ${num(p.weeklyRecommendedTotal)} 号）`) : '—';
+  return `
+    <div class="go-forecast-box">
+      <div class="go-forecast-title">近 5h 流量与消耗</div>
+      <div class="go-forecast-kv"><span>上游 5h 额度已用</span><b>${esc(goUsd(r5.rollingQuotaUsedUsd || 0))}</b></div>
+      <div class="go-forecast-kv"><span>近 5h 价格表估算</span><b>${r5.costUsd > 0 ? esc(goUsd(r5.costUsd)) : '—'}</b></div>
+      <div class="go-forecast-kv"><span>请求（成功 / 失败 / 取消）</span><span>${num(r5.requests || 0)}（${num(r5.success || 0)} / ${num(r5.failed || 0)} / ${num(r5.cancelled || 0)} · ${ok5}）</span></div>
+      <div class="go-forecast-kv"><span>提示 / 输出 / 缓存读取</span><span>${r5.inputKnownRequests ? num(r5.promptTokens || 0) : '未知'} / ${r5.outputKnownRequests ? num(r5.outputTokens || 0) : '未知'} / ${num(r5.cachedTokens || 0)}（${cache5}）</span></div>
+      <div class="go-forecast-kv"><span>活跃分钟 / 近 1h 请求</span><span>${num(r5.activeMinutes || 0)} / ${num(r5.windowMinutes || 300)} 分钟 · 近 1h ${num(r5.last1hRequests || 0)} 次</span></div>
+    </div>
+    <div class="go-forecast-box">
+      <div class="go-forecast-title">当前有效容量</div>
+      <div class="go-forecast-kv"><span>新鲜可调度账号</span><b>${num(p.currentFreshAccounts || 0)} 个</b></div>
+      <div class="go-forecast-kv"><span>有效 5h 可用账号</span><b>${num(p.effectiveAccounts || 0)} 个</b></div>
+      <div class="go-forecast-kv"><span>耗尽分布（5h / 周 / 月）</span><span>${num(p.rollingExhausted || 0)} / ${num(p.weeklyExhausted || 0)} / ${num(p.monthlyExhausted || 0)}</span></div>
+      <div class="go-forecast-kv"><span>真实可花余量 Σmin(三窗)</span><b>${esc(goUsd(p.effectiveRemainingUsd || 0))}</b></div>
+      <div class="go-forecast-kv"><span>额度未知账号</span><span>${num(p.unknownAccounts || 0)} 个</span></div>
+    </div>
+    <div class="go-forecast-box">
+      <div class="go-forecast-title">补号预测（目标 ≤${targetPct}% 水位，单号 $${num(safeUnit)}/5h）</div>
+      <div class="go-forecast-kv"><span>按近 5h 用量（${esc(goUsd(p.demand5hUsd || 0))}）</span><b class="${p.recommendedAdd > 0 ? 'go-forecast-alert' : ''}">${esc(addLabel)}</b></div>
+      <div class="go-forecast-kv"><span>5h 所需总号（安全 / 极限）</span><span>${num(p.rollingRecommendedTotal || 0)} 号 / ${num(p.rollingRawTotal || 0)} 号（极限需补 ${knownCap ? num(p.rollingAddRaw || 0) : '未知'}）</span></div>
+      <div class="go-forecast-kv"><span>按近 1h 折算 5h（${p.projected5hFrom1hUsd > 0 ? esc(goUsd(p.projected5hFrom1hUsd)) : '—'}）</span><b>${esc(peakLabel)}</b></div>
+      <div class="go-forecast-kv"><span>若 7×24h 持续（周限 $50/号）</span><span>${esc(weekLabel)}</span></div>
+      <div class="go-forecast-kv"><span>近 5h 均速</span><span>${p.hourlyBurnUsd > 0 ? esc(goUsd(p.hourlyBurnUsd)) + '/小时' : '—'}</span></div>
+    </div>
+    <div class="go-forecast-box">
+      <div class="go-forecast-title">当前余量预计续航</div>
+      <div class="go-forecast-kv"><span>有效 5h 余量可撑</span><b>${esc(goRunway(p.rollingRunwayHours))}</b></div>
+      <div class="go-forecast-kv"><span>当前总周限余量可撑</span><b>${esc(goRunway(p.weeklyRunwayHours))}</b></div>
+      <div class="go-forecast-kv"><span>当前总月限余量可撑</span><b>${esc(goRunway(p.monthlyRunwayHours))}</b></div>
+      <div class="go-forecast-kv"><span>24h 参考（请求 / 估算）</span><span>${num(r5.last24hRequests || 0)} 次 · ${r5.last24hCostUsd > 0 ? esc(goUsd(r5.last24hCostUsd)) : '—'}</span></div>
+    </div>`;
+}
+function renderGoForecast(o) {
+  const panel = $('#ov-go-forecast-panel');
+  if (!panel) return;
+  const show = pool === 'opencode-go' && o?.go;
+  panel.classList.toggle('hidden', !show);
+  if (!show) return;
+  const p = o.go.prediction || {};
+  const [label, cls] = GO_PREDICT_STATUS[p.status] || [p.status || '未知', ''];
+  const badge = $('#ov-go-forecast-badge');
+  if (badge) {
+    badge.className = 'badge' + (cls ? ' ' + cls : '');
+    badge.textContent = label;
+  }
+  const sub = $('#ov-go-forecast-sub');
+  if (sub) {
+    const src = p.demandSource === 'rolling-quota' ? '口径：上游 /usage 5h 滚动额度（单号 $20）' : p.demandSource === 'stats-cost' ? '口径：近 5h 本地价格表估算（非上游账单）' : '近 5h 暂无计费消耗';
+    sub.textContent = src;
+  }
+  const body = $('#ov-go-forecast-body');
+  if (body) body.innerHTML = goForecastPanelHtml(o.go);
+  const note = $('#ov-go-forecast-note');
+  if (note) {
+    note.textContent = '说明：补号按单号 5h $20 预留 20% 缓冲（目标水位 ≤80%，即 $16/号）计算；周限或月限已耗尽的账号从当前有效账号中剔除，真实可花余量按单号 min(5h, 周, 月) 求和。若多个 Key 共享同一订阅，汇总会重复计；本地价格表估算不等于 Go 实际账单。';
+  }
+}
 async function resetCacheRate() {
   const provider = pool;
   const button = $('#btn-reset-cache-rate');
@@ -623,12 +654,12 @@ async function loadOverview() {
   const o = await api('GET', withPool('/api/overview'));
   const st = o.stats.total;
   $('#ov-egress-title').textContent = pool === 'opencode-go' ? '各固定出口路由 24 小时成功率（不是实测 IP）' : '各出口 IP 24 小时成功率';
-  $('#ov-quota-title').textContent = isFactory() ? 'Factory 额度与能力边界' : isX50() ? '50X 余额与能力边界（逐账号查看）' : isDeploy() ? 'Deploy 余额与能力边界' : isTencentCloudMaaS() ? '腾讯云 TokenHub 余额与 Prompt Cache 边界' : pool === 'opencode-go' ? 'Go 订阅额度汇总与逐账号窗口（$20 / $50 / $100）' : isMistral() ? 'Mistral 套餐总额度（按工作区去重）' : '套餐窗口（按工作区去重）';
+  $('#ov-quota-title').textContent = isFactory() ? 'Factory 额度与能力边界' : isDeploy() ? 'Deploy 余额与能力边界' : isTencentCloudMaaS() ? '腾讯云 TokenHub 余额与 Prompt Cache 边界' : pool === 'opencode-go' ? 'Go 订阅额度汇总与逐账号窗口（$20 / $50 / $100）' : isMistral() ? 'Mistral 套餐总额度（按工作区去重）' : '套餐窗口（按工作区去重）';
   const okRate = st.r ? (st.s / Math.max(1, st.r - st.c)) : null;
   const ok = o.status.ok || 0;
   const cards = [
     ['账号', `${ok} / ${o.accounts}`, `可调度 / 总数${o.authFailed ? ` · ${o.authFailed} 个控制密钥失效` : ''}`],
-    ...(pool === 'opencode-go' ? goBudgetCards(o) : []),
+    ...(pool === 'opencode-go' ? [...goBudgetCards(o), ...goForecastCards(o)] : []),
     ...(pool !== 'opendesign' ? [] : o.windows).map((w) => [`${fmtDur(w.durationSeconds)}窗口剩余`, num(w.remaining), `共 ${num(w.limit)} · ${w.workspaces} 个工作区 · 已用 ${w.limit ? (w.used / w.limit * 100).toFixed(1) : 0}%`]),
     ...(pool !== 'opendesign' ? [] : [['钱包合计', '$' + o.walletUsd.toFixed(2), `${o.walletAccounts} 个工作区`]]),
     ...(pool === 'ollama' && o.ollamaAccounts ? [['Ollama 额度合计', '$' + o.ollamaCredits.toFixed(2), `${o.ollamaAccounts} 个账号（含赠送额度 + 已购额度，同一团队的 key 会重复计）`]] : []),
@@ -643,15 +674,11 @@ async function loadOverview() {
     ...(isFactory() ? [['Factory 身份', `${num(o.factory?.identityFresh || 0)} / ${num(o.accounts)}`, '新鲜身份 / 总账号；身份有效不代表模型推理授权'], ['Factory 额度', `${num(o.factory?.quotaFresh || 0)} 个新鲜`, 'Standard / Core 百分比逐账号展示；多Key共享，不累加'], ['累计官方价估算', usdCost(o.factoryUsage), factoryUsageSub(o.factoryUsage)]] : []),
     ...(isDeploy() ? [['Deploy 余额', '未知', o.deploy?.quotaReason || '仅绑定推理 Key，未绑定组织控制台会话；不按 Key 累加余额'], ['Deploy 模型目录', `${num(o.deploy?.catalogFresh || 0)} / ${num(o.accounts)}`, '新鲜目录账号 / 总数；目录不是 Key 激活或推理授权证明']] : []),
     ...(isTencentCloudMaaS() ? [['TokenHub 余额', '未知', o.tencentCloudMaaS?.quotaReason || '推理 API Key 无公开余额接口，余额记为未知（绝非 0）'], ['TokenHub 模型目录', `${num(o.tencentCloudMaaS?.catalogFresh || 0)} / ${num(o.accounts)}`, '新鲜目录账号 / 总数（/v1/models 免费校验 Key）'], ['Prompt Cache 注入', `${o.tencentCloudMaaS?.injectPromptCacheKey ? 'Key 开' : 'Key 关'} · ${o.tencentCloudMaaS?.injectSessionHeader ? 'Session 开' : 'Session 关'}`, `缓存亲和键 ${num(o.tencentCloudMaaS?.bindings?.cache || 0)} · 会话 ${num(o.tencentCloudMaaS?.bindings?.sessions || 0)} · Responses ${num(o.tencentCloudMaaS?.bindings?.responses || 0)} · 410重建 ${num(o.tencentCloudMaaS?.sessionRebuilds || 0)}`]] : []),
-    ...(isALTapi() ? altOverviewCards() : []),
     [pool === 'opencode-go' ? '24h 已报告 Token' : '24h Token', pool === 'opencode-go' ? (!st.ikr && !st.okr ? '—' : num(st.p + st.o)) : num(st.i + st.o), pool === 'opencode-go' ? `提示（含缓存）${st.ikr ? num(st.p) : '未知'} · 输出 ${st.okr ? num(st.o) : '未知'} · 累计缓存读取 ${num(st.k || 0)}（缺失的上游用量不计）` : `输入 ${num(st.i)} · 输出 ${num(st.o)} · 缓存 ${num(st.k)}`],
     ['会话绑定', num(o.bindings), `${o.bindingLimit ? (o.bindingIndependent ? (isMistral() ? 'Mistral独立 ' : pool === 'opencode-go' ? 'Go独立 ' : isTencentCloudMaaS() ? 'TokenHub独立 ' : '独立 ') + num(o.bindings) : '共享 ' + num(o.sharedBindings ?? o.globalBindings)) + ' / ' + num(o.bindingLimit) + ' · LRU淘汰 · ' : ''}策略 ${o.strategy}`],
     ...(isMistral() && o.mistralBufferLimitBytes ? [['本地字节预算', (o.mistralBufferedBytes / 1048576).toFixed(1) + ' / ' + (o.mistralBufferLimitBytes / 1048576).toFixed(0) + ' MiB', `日志排队 ${(Number(o.logQueuedBytes || 0) / 1048576).toFixed(1)} MiB · ${num(o.logQueueLength || 0)} 条 · 累计丢弃 ${num(o.logsDropped || 0)}；不等于进程RSS`]] : []),
   ];
   $('#ov-cards').innerHTML = cards.map(([l, v, s]) => `<div class="card"><div class="label">${esc(l)}</div><div class="value">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join('');
-  // ALTapi 的卡片需要异步取快照：先渲染占位，拿到数据后由 syncALTOverviewCards
-  // 就地替换。loadOverview 是同步拼 cards 的，不能在这里 await。
-  if (!isViewer()) { if (isALTapi() && window.POOL_ALTAPI) window.POOL_ALTAPI.altPrefetchStatus(); }
   const models = Object.entries(o.stats.models || {}).sort((a, b) => b[1].r - a[1].r);
   const lifeModels = o.cacheLifetime?.models || {};
   // Models idle for 24h still show their cumulative cache rate.
@@ -680,12 +707,13 @@ async function loadOverview() {
     return `<div class="col" title="${esc(label)} 请求 ${b.r}，失败 ${b.f}，取消 ${b.c}"><div class="seg ok" data-h="${b.s / peak * 100}"></div><div class="seg bad" data-h="${b.f / peak * 100}"></div><div class="seg cancel" data-h="${b.c / peak * 100}"></div></div>`;
   }).join('');
   applyWidths($('#ov-chart'));
-  $('#ov-windows').innerHTML = isMistral() ? mistralBudgetWindows(o, st) : isFactory() ? '<p class="muted">Factory模型目录来自配置参考，不证明账号授权。账号页可查看Standard/Core的5小时、周、月共享百分比；读取权限不足、失败、过期显示未知并保留历史。不会自动开启Extra usage或将多Key额度相加。</p><p class="muted small">开启有限协议转换后，Chat / Responses / Messages 可调用 Gemini 模型；跨协议 SSE 先缓冲后输出。content_policy_rejected 立即停止，真实模型授权需单独测试。</p>' : isX50() ? '<p class="muted">请在账号页刷新真实billing余额；缺失/失败/过期显示未知并保留历史。多Key共享账号余额/免费配额/限流，不累加为总可用量。免费层每日allowance未接入，不能以钱包0判耗尽。当前新注册无赠金保证。</p><p class="muted small">仅原生Chat/SSE与目录；目录不证明推理授权，其他协议本地拒绝。不自动充值/购买。</p>' : isDeploy() ? `<p class="muted">${esc(o.deploy?.quotaReason || '余额未知，未接入控制台会话。')}</p><p class="muted small">仅支持原生 Chat Completions（流式/非流式）；不转换 Responses / Messages。官方 405 可能表示组织暂停，429 默认停止轮换并遵守 Retry-After。请求费用是本池独立价格表估算，不是上游账单。</p>` : isTencentCloudMaaS() ? `<p class="muted">${esc(o.tencentCloudMaaS?.quotaReason || '推理 API Key 无公开余额接口，余额记为未知（绝非 0）。')}</p><p class="muted small">原生支持 Chat Completions / Responses / Anthropic Messages 与 <code>/v1/models</code>。默认按最小并发 + 会话/缓存亲和路由，自动提取 Claude Code / Codex 会话头或生成稳定 <code>conv-…</code> 键写入 <code>prompt_cache_key</code> 与 <code>X-Session-ID</code>，最大化 KV 缓存命中率。</p>` : pool === 'opencode-go' ? goQuotaWindows(o.go) : o.windows.length ? o.windows.map((w) => {
+  $('#ov-windows').innerHTML = isMistral() ? mistralBudgetWindows(o, st) : isFactory() ? '<p class="muted">Factory模型目录来自配置参考，不证明账号授权。账号页可查看Standard/Core的5小时、周、月共享百分比；读取权限不足、失败、过期显示未知并保留历史。不会自动开启Extra usage或将多Key额度相加。</p><p class="muted small">开启有限协议转换后，Chat / Responses / Messages 可调用 Gemini 模型；跨协议 SSE 先缓冲后输出。content_policy_rejected 立即停止，真实模型授权需单独测试。</p>' : isDeploy() ? `<p class="muted">${esc(o.deploy?.quotaReason || '余额未知，未接入控制台会话。')}</p><p class="muted small">仅支持原生 Chat Completions（流式/非流式）；不转换 Responses / Messages。官方 405 可能表示组织暂停，429 默认停止轮换并遵守 Retry-After。请求费用是本池独立价格表估算，不是上游账单。</p>` : isTencentCloudMaaS() ? `<p class="muted">${esc(o.tencentCloudMaaS?.quotaReason || '推理 API Key 无公开余额接口，余额记为未知（绝非 0）。')}</p><p class="muted small">原生支持 Chat Completions / Responses / Anthropic Messages 与 <code>/v1/models</code>。默认按最小并发 + 会话/缓存亲和路由，自动提取 Claude Code / Codex 会话头或生成稳定 <code>conv-…</code> 键写入 <code>prompt_cache_key</code> 与 <code>X-Session-ID</code>，最大化 KV 缓存命中率。</p>` : pool === 'opencode-go' ? goQuotaWindows(o.go) : o.windows.length ? o.windows.map((w) => {
     const used = w.limit ? w.used / w.limit * 100 : 0;
     return `<div class="win"><div class="row"><b>${esc(fmtDur(w.durationSeconds))}</b><span class="muted">剩余 ${num(w.remaining)} / ${num(w.limit)} credits</span></div><div class="bar ${used >= 98 ? 'bad' : used >= 90 ? 'warn' : ''}"><i data-w="${used}"></i></div></div>`;
   }).join('') : `<p class="muted">${isMistral() ? '已接入 Studio / Vibe 套餐额度与组织订阅；额度按用量百分比估算，不是钱包余额。读取失败或过期时标为未知并保留历史值。' : pool === 'tokenharbor' ? 'Token Harbor 余额未知；只同步模型目录。默认按会话/缓存标识固定 Key，缓存是否命中仍由上游决定。429 遵守 Retry-After；免费账号/IP 限额可能共享，不能把每把 Key 当成独立账号额度。' : pool === 'river' ? 'River 没有额度接口，额度用完靠上游 402 / 429 错误推断冷却。' : pool === 'ollama' ? '暂无余额数据：Ollama 的 key 直接读 /api/balance，30 秒内不会重复读（该接口每个用户每分钟限 10 次）。' : pool === 'modal' ? 'Modal 没有额度接口：Shared Endpoint 按 token 从工作区余额计费，只能在 Modal 控制台看；本服务只在遇到 402 时冷却账号。' : '暂无额度数据（需要账号配置 vela_ctrl_ 控制密钥）。'}</p>`;
   applyWidths($('#ov-windows'));
   $('#ov-status').innerHTML = Object.entries(o.status).map(([k, v]) => `<span class="badge ${statusClass(k)}">${esc(statusLabel(k))} ${v}</span>`).join('') || '<span class="muted">无账号</span>';
+  renderGoForecast(o);
   renderFactoryAccountUsage(o);
   renderCacheRange(o);
   $('#ov-updated').textContent = '更新于 ' + fmtTime(o.stats.generated);
@@ -1018,7 +1046,6 @@ function tencentCloudMaaSQuotaHTML(a) {
 
 function windowsHTML(a) {
   if (a.provider === 'factory') return factoryQuotaHTML(a);
-  if (a.provider === 'x50') return x50QuotaHTML(a);
   if (a.provider === 'deploy') return deployQuotaHTML(a);
   if (a.provider === 'opendesign') return openDesignQuotaHTML(a);
   if (a.provider === 'modelstudio') return modelStudioQuotaHTML(a);
@@ -1123,7 +1150,7 @@ function accountRow(a) {
   const usage24 = `<div class="acc-sub">24h ${num(ou.r || 0)} 次 · ${num((ou.i || 0) + (ou.o || 0))} tokens</div>`;
   const wallet = a.provider === 'factory'
     ? factoryUsageCellHTML(a)
-    : (modal || openCode || a.provider === 'tokenharbor' || isMistralProvider(a.provider) || a.provider === 'deploy' || a.provider === 'x50')
+    : (modal || openCode || a.provider === 'tokenharbor' || isMistralProvider(a.provider) || a.provider === 'deploy')
       ? (ou.r ? num(ou.r) + usage24 : '—')
       : ollama
         ? (q && q.ollama && q.ollama.purchasedUsd !== undefined && q.ollama.purchasedUsd !== ''
@@ -1203,31 +1230,6 @@ $('#oc-batch').addEventListener('click', async (ev) => {
     button.disabled = true;
     try { await showStoredAPIKeys(selected.map((a) => ({ name: a.name || a.id, path: `/api/accounts/${encodeURIComponent(a.id)}/keys` }))); }
     finally { button.disabled = false; }
-    return;
-  }
-  if (action === 'alt-return') {
-    if (!isALTapi()) return;
-    const body = `<p>把选中的 ${selected.length} 个账号退回 ALTapi 注册机？</p>
-      <ul class="muted small">
-        <li>账号<strong>不会被删除</strong>，但会被<strong>停用</strong>，避免同一 Key 同时被号池调度和注册机重跑。</li>
-        <li>源候选的状态会回到「失败」并清空入池标记，可以在注册机页重跑。</li>
-        <li>手工添加（无源候选）的账号会新建一条候选，缺接码地址需补齐。</li>
-      </ul>`;
-    if (await modal({ title: '退回注册机', body, buttons: [{ label: '取消', value: 'cancel' }, { label: '退回', value: 'ok', primary: true }] }) !== 'ok') return;
-    button.disabled = true;
-    try {
-      const r = await api('POST', '/api/altapi/return-to-registrar', { ids: selected.map((a) => a.id) });
-      $('#oc-batch-result').textContent = `退回 ${r.returned || 0} 个（新建候选 ${r.created || 0} 个）`
-        + (r.failed && r.failed.length ? `；失败：${r.failed.join('；')}` : '');
-      toast(`已退回 ${r.returned || 0} 个到 ALTapi 注册机`);
-      ocSelected.clear();
-      await loadAccounts();
-      if (r.returned) go('altreg');
-    } catch (e) {
-      toast(e.message);
-    } finally {
-      button.disabled = false;
-    }
     return;
   }
   if (action === 'delete' && await modal({ title: '批量删除', body: `<p>删除选中的 ${selected.length} 个账号及其凭证？不能撤销；状态续传将失效。</p>`, buttons: [{ label: '取消', value: 'cancel' }, { label: '删除', value: 'delete', danger: true }] }) !== 'delete') return;
@@ -1376,15 +1378,14 @@ function accountForm(a) {
     ${a?.factoryOAuth
       ? `<label>登录方式</label><div class="muted small">Factory WorkOS 设备授权；访问令牌自动续期，Refresh Token 不展示。重新授权请用账号操作菜单。</div>`
       : `<label>运行密钥</label><input id="f-rt" value="${v('runtimeKey')}" placeholder="${a ? '留空不变' : RT_HINT[pool] || RT_HINT.opendesign}" autocomplete="off">`}
-    ${!isOpenDesign() ? `<span></span><span class="hint">${isFactory() ? 'Factory API Key原样保存，账号/分组/下游与导入Key隔离。只读身份与额度权限分别展示；支持有限协议转换、工具schema适配、Gemini原生generate/countTokens、Embeddings与Responses WebSocket；auto/auto-fast由网关选择同协议已配置路由；OAuth设备登录账号自动续期，不显示Refresh Token；不改写身份/提示词，策略拒绝停止。无自动注册、付款或Extra usage开关。' : isX50() ? '50X仅支持原生Chat/SSE，目录不证明授权。管理会话Token用于billing，推理使用Bearer Key；代理与注册机分离，不自动付费。' : isDeploy() ? 'Deploy 使用原生 Chat Completions；Secret 原样保存，不是 access_key。目录成功不代表 Key 已 active 或有推理授权，余额需独立控制台会话，当前未知。不会自动注册、创建 Key、绑卡或充值。' : isTencentCloudMaaS() ? '腾讯云 TokenHub API Key 原样保存，按分组与独立 LRU 预算隔离。支持原生 Chat / Responses / Anthropic Messages；自动从 Claude Code / Codex 会话头或对话前缀注入 prompt_cache_key 与 X-Session-ID 以最大化缓存命中率。推理 Key 无公开余额接口，余额显示为未知而非 0。' : isMistral() ? 'Mistral 独立号池，使用现有调度器；识别 Codex / Claude / pi 会话头，不代表已完成各客户端验收。支持原生 Chat / 无状态 Responses，以及转换为 Chat 的 Anthropic Messages，保留思考与工具，自动补会话缓存 key。DeepSeek V4.1 Flash 1017、GLM 5.3 / Flash、GLM 5.4 支持 low / high / max，未传默认 high。可刷新 Studio / Vibe 套餐额度与组织订阅，不是钱包余额；无控制密钥，管理员可直接查看和复制 Key。' : isTokenHarbor() ? '原生 Chat / Responses / Messages，保留缓存标记，会话默认不溢出。管理员可直接查看和复制 Key；需通过原注册记录关联会话才能自动检测套餐，单独导入 Key 无法确认套餐时暂停。未知模型不放行，不借钱包，免费功能不自动开启。' : isOpenCode() ? 'OpenCode 套餐必须明确选择；仅 Go 具有已知的 usage 查询契约，Zen 余额显示未知。管理员可直接查看和复制密钥。' : isModal()
+    ${!isOpenDesign() ? `<span></span><span class="hint">${isFactory() ? 'Factory API Key原样保存，账号/分组/下游与导入Key隔离。只读身份与额度权限分别展示；支持有限协议转换、工具schema适配、Gemini原生generate/countTokens、Embeddings与Responses WebSocket；auto/auto-fast由网关选择同协议已配置路由；OAuth设备登录账号自动续期，不显示Refresh Token；不改写身份/提示词，策略拒绝停止。无自动注册、付款或Extra usage开关。' : isDeploy() ? 'Deploy 使用原生 Chat Completions；Secret 原样保存，不是 access_key。目录成功不代表 Key 已 active 或有推理授权，余额需独立控制台会话，当前未知。不会自动注册、创建 Key、绑卡或充值。' : isTencentCloudMaaS() ? '腾讯云 TokenHub API Key 原样保存，按分组与独立 LRU 预算隔离。支持原生 Chat / Responses / Anthropic Messages；自动从 Claude Code / Codex 会话头或对话前缀注入 prompt_cache_key 与 X-Session-ID 以最大化缓存命中率。推理 Key 无公开余额接口，余额显示为未知而非 0。' : isMistral() ? 'Mistral 独立号池，使用现有调度器；识别 Codex / Claude / pi 会话头，不代表已完成各客户端验收。支持原生 Chat / 无状态 Responses，以及转换为 Chat 的 Anthropic Messages，保留思考与工具，自动补会话缓存 key。DeepSeek V4.1 Flash 1017、GLM 5.3 / Flash、GLM 5.4 支持 low / high / max，未传默认 high。可刷新 Studio / Vibe 套餐额度与组织订阅，不是钱包余额；无控制密钥，管理员可直接查看和复制 Key。' : isTokenHarbor() ? '原生 Chat / Responses / Messages，保留缓存标记，会话默认不溢出。管理员可直接查看和复制 Key；需通过原注册记录关联会话才能自动检测套餐，单独导入 Key 无法确认套餐时暂停。未知模型不放行，不借钱包，免费功能不自动开启。' : isOpenCode() ? 'OpenCode 套餐必须明确选择；仅 Go 具有已知的 usage 查询契约，Zen 余额显示未知。管理员可直接查看和复制密钥。' : isModal()
       ? 'Modal 只有 Proxy Token 一把钥匙：它既能推理，也能列出该 token 可见的 Endpoint；Modal 没有额度接口，没有控制密钥。'
       : isOllama() 
         ? 'Ollama 的 key 直接读 /api/balance，没有单独的控制密钥；自建服务填任意值（如 <code>ollama</code>）即可。'
         : 'River 直接使用 API Key（rv_…）推理，没有额度接口，没有控制密钥。'}</span>`
       : `<label>控制密钥</label><input id="f-ctrl" value="${v('controlKey')}" placeholder="vela_ctrl_…（留空不变）" autocomplete="off">
     ${a && a.hasControlKey ? '<span></span><label class="check"><input type="checkbox" id="f-clear-ctrl">移除控制密钥</label>' : ''}`}
-    ${isX50() ? `<label>管理会话Token</label><input id="f-ctrl" value="${v('controlKey')}" autocomplete="off" placeholder="可选，裸Token；仅用于/api/billing"><span></span><span class="hint">缺失/失效余额显示未知，不从赠金常量推算。注册机入池自动关联；不复制密码/接码凭据。</span>${a?.hasControlKey ? '<span></span><label class="check"><input type="checkbox" id="f-clear-ctrl">移除管理Token</label>' : ''}` : ''}
-    ${a && !a.factoryOAuth ? `<span></span><span class="keycopy"><button type="button" class="btn small" data-copy="runtimeKey">复制运行密钥</button>${a.hasControlKey && (isOpenDesign() || isX50()) ? '<button type="button" class="btn small" data-copy="controlKey">复制控制密钥</button>' : ''}${a.hasProxy ? '<button type="button" class="btn small" data-copy="proxyUrl">复制代理</button>' : ''}</span>` : ''}
+    ${a && !a.factoryOAuth ? `<span></span><span class="keycopy"><button type="button" class="btn small" data-copy="runtimeKey">复制运行密钥</button>${a.hasControlKey && isOpenDesign() ? '<button type="button" class="btn small" data-copy="controlKey">复制控制密钥</button>' : ''}${a.hasProxy ? '<button type="button" class="btn small" data-copy="proxyUrl">复制代理</button>' : ''}</span>` : ''}
     ${!a ? `<span></span><span class="hint">新账号进 ${POOL_LABEL[pool]} 号池${keyNeedsProvider() ? '（provider=' + pool + '）' : ''}</span>` : ''}
     <label>最大并发</label><input id="f-conc" type="number" min="0" value="${v('maxConcurrent', pool === 'opencode-go' ? 1 : 0)}">
     <span class="hint">0 表示不限</span>
@@ -1441,7 +1442,7 @@ $('#btn-add-manual').addEventListener('click', async () => {
   loadAccounts().catch(() => {});
 });
 $('#btn-import').addEventListener('click', async () => {
-  const help = isFactory() ? '<p class="muted small">每行 <code>fk-Key[,名称[,代理URL]]</code>；Factory独立分组，重复Key跳过。只接受Factory API Key，不导入Cookie/OAuth会话。</p>' : isX50() ? '<p class="muted small">每行 <code>sk-50x-Key[,名称[,代理URL]]</code>；固定50X，重复Key跳过。管理Token可在账号编辑补充，或从注册机批量入池自动关联。</p>' : isDeploy()
+  const help = isFactory() ? '<p class="muted small">每行 <code>fk-Key[,名称[,代理URL]]</code>；Factory独立分组，重复Key跳过。只接受Factory API Key，不导入Cookie/OAuth会话。</p>' : isDeploy()
     ? '<p class="muted small">每行 <code>Secret Key[,名称[,代理URL]]</code>；不是 access_key，不加前缀。固定 provider=deploy，重复 Key 跳过；分组、客户端及导入密钥与其他池隔离。</p>'
     : isMistral()
     ? '<p class="muted small">每行 <code>API Key[,名称[,代理URL]]</code>，原样粘贴 Mistral 密钥；独立分组，无控制密钥。相同 Key 去重。</p>'
@@ -1455,7 +1456,7 @@ $('#btn-import').addEventListener('click', async () => {
       ? `<p class="muted small">每行一个账号：<code>运行密钥[,名称[,代理URL]]</code>。Ollama 的 key 没有固定前缀，导入时整行按本池默认的 <code>provider=ollama</code> 处理；也可以在行首写 <code>provider:ollama</code> 明确指定。逗号、空格或制表符分隔，<code>#</code> 开头为注释。</p>`
       : `<p class="muted small">每行一个账号：<code>运行密钥[,控制密钥[,名称[,代理URL]]]</code>（<code>rv_</code> 开头的自动识别为 River 账号、<code>wk-</code> 开头的是 Modal 账号，都没有控制密钥），逗号、空格或制表符分隔，<code>#</code> 开头为注释。行首可写 <code>provider:ollama</code> / <code>provider:modal</code> 指定号池。</p>`;
   const ph = { opendesign: 'sk-amr-xxx,vela_ctrl_xxx,账号A\nrv_xxx,River-1\nwk-xxx.ws-yyy,Modal-1', river: 'rv_xxx,River-1',
-    factory: 'fk-example_test_key,Factory-1', x50: 'sk-50x-example,50X-1', deploy: 'DEPLOY_SECRET_EXAMPLE,Deploy-1', mistral: 'mstrl_example_key,Mistral-1', tokenharbor: 'thk_live_example,TokenHarbor-1', modelstudio: 'sk-sp-example_key,百炼-1', tencentcloudmaas: 'sk-example_tokenhub_key,腾讯云-1', ollama: 'xxxxxxxxxxxxxxxxxxxxxxxx,ollama-1', modal: 'wk-xxxxxxxx.ws-yyyyyyyy,Modal-1', 'opencode-zen': 'ZEN_API_KEY,zen-1', 'opencode-go': 'GO_API_KEY,go-1' }[pool];
+    factory: 'fk-example_test_key,Factory-1', deploy: 'DEPLOY_SECRET_EXAMPLE,Deploy-1', mistral: 'mstrl_example_key,Mistral-1', tokenharbor: 'thk_live_example,TokenHarbor-1', modelstudio: 'sk-sp-example_key,百炼-1', tencentcloudmaas: 'sk-example_tokenhub_key,腾讯云-1', ollama: 'xxxxxxxxxxxxxxxxxxxxxxxx,ollama-1', modal: 'wk-xxxxxxxx.ws-yyyyyyyy,Modal-1', 'opencode-zen': 'ZEN_API_KEY,zen-1', 'opencode-go': 'GO_API_KEY,go-1' }[pool];
   await modal({ title: '批量导入', wide: true,
     body: `${help}
       <textarea id="imp-text" class="code" rows="10" placeholder="${esc(ph)}"></textarea>
@@ -1476,8 +1477,8 @@ async function testAccount(a) {
     $('#test-out').textContent = JSON.stringify(r, null, 2);
   };
   await modal({ title: '测试 ' + a.name, wide: true,
-    body: `<p class="muted small">「免费检查」只读取${a.provider === 'factory' ? 'whoami身份与billing额度（若有权限；目录为配置参考，不证明推理授权）' : (a.provider === 'opencode-zen' || a.provider === 'opencode-go') ? '账号模型列表、协议能力和 Go 额度（若支持）' : a.provider === 'deploy' ? '模型目录（不校验 Key 激活状态，不代表推理授权；余额未知）' : a.provider === 'tencentcloudmaas' ? '免费 /v1/models 校验 API Key 并读取模型目录（余额未知）' : isMistralProvider(a.provider) ? '模型列表（套餐额度请点刷新额度）' : a.provider === 'tokenharbor' ? '模型列表（余额未知）' : a.provider === 'ollama' ? '模型列表和 /api/balance 余额' : a.provider === 'modal' ? '该 token 能访问的 Endpoint 列表' : '模型列表和工作区'}，不消耗额度。「真实请求」会发一条 max_tokens=${a.provider === 'factory' ? '32–64（按原生协议）' : (a.provider === 'deploy' || a.provider === 'x50') ? '256（包含 reasoning；上限，不是必然用量）' : '1'} 的推理，消耗少量 ${a.provider === 'modal' ? 'token（按量计费）' : 'credits'}。</p>
-      <div class="row"><input id="test-model" placeholder="真实请求模型，默认 ${esc(a.provider === 'ollama' ? 'gpt-oss:20b' : a.provider === 'river' ? 'deepseek-ai/DeepSeek-V4.1-Flash' : a.provider === 'x50' ? 'deepseek-ai/DeepSeek-V4.1-Flash-1017' : a.provider === 'deploy' ? 'deepseek-ai/deepseek-v4.1-flash-1017' : isMistralProvider(a.provider) ? 'deepseek-v4-1-flash-1017' : a.provider === 'tencentcloudmaas' ? '该账号目录首个模型（空时默认 hy4-flash）' : (a.provider === 'modal' || a.provider === 'tokenharbor' || a.provider === 'opencode-zen' || a.provider === 'opencode-go') ? '该账号模型列表中的首个模型（按原生协议）' : 'deepseek-v4.1-flash-1017')}" size="34"></div>
+    body: `<p class="muted small">「免费检查」只读取${a.provider === 'factory' ? 'whoami身份与billing额度（若有权限；目录为配置参考，不证明推理授权）' : (a.provider === 'opencode-zen' || a.provider === 'opencode-go') ? '账号模型列表、协议能力和 Go 额度（若支持）' : a.provider === 'deploy' ? '模型目录（不校验 Key 激活状态，不代表推理授权；余额未知）' : a.provider === 'tencentcloudmaas' ? '免费 /v1/models 校验 API Key 并读取模型目录（余额未知）' : isMistralProvider(a.provider) ? '模型列表（套餐额度请点刷新额度）' : a.provider === 'tokenharbor' ? '模型列表（余额未知）' : a.provider === 'ollama' ? '模型列表和 /api/balance 余额' : a.provider === 'modal' ? '该 token 能访问的 Endpoint 列表' : '模型列表和工作区'}，不消耗额度。「真实请求」会发一条 max_tokens=${a.provider === 'factory' ? '32–64（按原生协议）' : a.provider === 'deploy' ? '256（包含 reasoning；上限，不是必然用量）' : '1'} 的推理，消耗少量 ${a.provider === 'modal' ? 'token（按量计费）' : 'credits'}。</p>
+      <div class="row"><input id="test-model" placeholder="真实请求模型，默认 ${esc(a.provider === 'ollama' ? 'gpt-oss:20b' : a.provider === 'river' ? 'deepseek-ai/DeepSeek-V4.1-Flash' : a.provider === 'deploy' ? 'deepseek-ai/deepseek-v4.1-flash-1017' : isMistralProvider(a.provider) ? 'deepseek-v4-1-flash-1017' : a.provider === 'tencentcloudmaas' ? '该账号目录首个模型（空时默认 hy4-flash）' : (a.provider === 'modal' || a.provider === 'tokenharbor' || a.provider === 'opencode-zen' || a.provider === 'opencode-go') ? '该账号模型列表中的首个模型（按原生协议）' : 'deepseek-v4.1-flash-1017')}" size="34"></div>
       ${a.provider === 'deploy' ? `<div class="row muted small">每个账号目录可能只放行部分模型：先点「免费检查」读到模型列表，再点「用目录里的模型」填入。<button type="button" class="btn small ghost" id="test-model-fill">用目录里的模型</button></div>` : ''}
       <pre id="test-out" class="mt">点击下方按钮开始</pre>`,
     onOpen: () => {
@@ -1637,9 +1638,9 @@ $('#btn-new-key').addEventListener('click', async () => {
 async function loadImportKeys() {
   const d = await api('GET', withPool('/api/import-keys'));
   $('#import-url').textContent = location.origin + '/open/v1/accounts/import';
-  const example = isFactory() ? { provider: 'factory', runtimeKey: 'fk-example_test_key', name: '账号名', group: 'factory' } : isX50() ? { provider: 'x50', runtimeKey: 'sk-50x-example', name: '账号名', group: 'x50' } : isDeploy() ? { provider: 'deploy', runtimeKey: 'DEPLOY_SECRET_EXAMPLE', name: '账号名', group: 'deploy' } : isTencentCloudMaaS() ? { provider: 'tencentcloudmaas', runtimeKey: 'sk-example_tokenhub_key', name: '账号名', group: 'tencentcloudmaas' } : { runtimeKey: 'sk-amr-…', controlKey: 'vela_ctrl_…', name: '账号名', group: '可选', note: '可选' };
+  const example = isFactory() ? { provider: 'factory', runtimeKey: 'fk-example_test_key', name: '账号名', group: 'factory' } : isDeploy() ? { provider: 'deploy', runtimeKey: 'DEPLOY_SECRET_EXAMPLE', name: '账号名', group: 'deploy' } : isTencentCloudMaaS() ? { provider: 'tencentcloudmaas', runtimeKey: 'sk-example_tokenhub_key', name: '账号名', group: 'tencentcloudmaas' } : { runtimeKey: 'sk-amr-…', controlKey: 'vela_ctrl_…', name: '账号名', group: '可选', note: '可选' };
   $('#import-example').textContent = JSON.stringify(example);
-  $('#channel-protocol-guide').textContent = isFactory() ? 'Factory 按模型配置选原生 Chat / Responses / Messages / Gemini；开启有限协议转换后，三种非 Gemini 入口也可调用 Gemini 模型。跨协议 SSE 缓冲；签名工具续轮等能力请使用原生接口。目录仅供参考，授权需实测。' : isX50() ? '50X渠道类型选OpenAI，仅Chat Completions / SSE与模型目录；其他协议无证据，本地拒绝。' : isDeploy() ? 'Deploy 渠道类型选 OpenAI，仅 Chat Completions；Responses / Anthropic Messages 本地拒绝，不做转换。' : isTencentCloudMaaS() ? '腾讯云 TokenHub 支持原生 OpenAI（Chat Completions / Responses）与 Anthropic Claude（/v1/messages）。Claude Code / Codex 接入时网关自动读取会话请求头并无损注入 prompt_cache_key 与 X-Session-ID；不带会话头的普通客户端自动按对话前缀生成稳定缓存键。' : isMistral() ? 'Mistral 渠道类型选 OpenAI（Chat / Responses），Claude Code 可选 Anthropic Claude：/v1/messages 由网关转换为 Mistral Chat，思考与工具调用往返保留；服务端工具、文档块与 count_tokens 不支持。' : '渠道类型选 OpenAI；号池支持 /v1/messages 时可选 Anthropic Claude（请先核对本池协议范围）。';
+  $('#channel-protocol-guide').textContent = isFactory() ? 'Factory 按模型配置选原生 Chat / Responses / Messages / Gemini；开启有限协议转换后，三种非 Gemini 入口也可调用 Gemini 模型。跨协议 SSE 缓冲；签名工具续轮等能力请使用原生接口。目录仅供参考，授权需实测。' : isDeploy() ? 'Deploy 渠道类型选 OpenAI，仅 Chat Completions；Responses / Anthropic Messages 本地拒绝，不做转换。' : isTencentCloudMaaS() ? '腾讯云 TokenHub 支持原生 OpenAI（Chat Completions / Responses）与 Anthropic Claude（/v1/messages）。Claude Code / Codex 接入时网关自动读取会话请求头并无损注入 prompt_cache_key 与 X-Session-ID；不带会话头的普通客户端自动按对话前缀生成稳定缓存键。' : isMistral() ? 'Mistral 渠道类型选 OpenAI（Chat / Responses），Claude Code 可选 Anthropic Claude：/v1/messages 由网关转换为 Mistral Chat，思考与工具调用往返保留；服务端工具、文档块与 count_tokens 不支持。' : '渠道类型选 OpenAI；号池支持 /v1/messages 时可选 Anthropic Claude（请先核对本池协议范围）。';
   $('#import-curl').textContent = `curl -X POST ${location.origin}/open/v1/accounts/import \\\n  -H 'Authorization: Bearer sk-odbimp-…' -H 'Content-Type: application/json' \\\n  -d '{"runtimeKey":"sk-amr-…","controlKey":"vela_ctrl_…","name":"账号A"}'`;
   if (isDeploy() || isTencentCloudMaaS()) $('#import-curl').textContent = `curl -X POST ${location.origin}/open/v1/accounts/import -H 'Authorization: Bearer sk-odbimp-…' -H 'Content-Type: application/json' -d '${JSON.stringify(example)}'`;
   $('#ik-table tbody').innerHTML = d.keys.map((k) => `<tr data-id="${esc(k.id)}">
@@ -1757,7 +1758,7 @@ const MISTRAL_CONNECTION_FIELDS = [
   ['directMaxConns', '直连每Host连接上限', 'int', '1–100000，本池独立Transport实际生效；HTTP2连接数不等于流并发'],
   ['proxyMaxConns', '固定代理每Host连接上限', 'int', '1–10000，仍走账号固定代理；变更只关闭旧空闲连接，不中断在途'],
 ];
-const routingFields = () => isFactory() ? ROUTING_FIELDS.filter(([k]) => !['walletFallback','lowShare','spentShare','ignoreCatalog'].includes(k)).map((f) => f[0] === 'sticky' ? ['sticky','会话粘性','bool','尽量固定同一Key；有状态Responses必须命中原绑定，未知结果与已输出流不重放'] : f).concat(MISTRAL_CONNECTION_FIELDS) : pool === 'altapi' ? ROUTING_FIELDS.filter(([k]) => k !== 'modelsCacheSec') : isTencentCloudMaaS() ? ROUTING_FIELDS.filter(([k]) => !['walletFallback','lowShare','spentShare'].includes(k)).map((f) => f[0] === 'sticky' ? ['sticky', '会话粘性', 'bool', '开启后结合 prompt_cache_key 与 X-Session-ID 尽量把同一对话路由到同一账号，最大化 TokenHub KV 缓存命中'] : f).concat(MISTRAL_CONNECTION_FIELDS) : (isDeploy() || isX50()) ? ROUTING_FIELDS.filter(([k]) => !['walletFallback','lowShare','spentShare'].includes(k)).map((f) => f[0] === 'ignoreCatalog' ? ['ignoreCatalog', '忽略目录模型过滤', 'bool', '目录只是模型发现，不证明本 Key 推理授权；关闭时按新鲜目录排除未列出的模型'] : f[0] === 'sticky' ? ['sticky', '会话粘性', 'bool', '尽量复用同一账号，不保证上游缓存命中'] : f).concat(MISTRAL_CONNECTION_FIELDS) : pool === 'opencode-go' ? ROUTING_FIELDS.filter(([k]) => !['onBindingBusy','walletFallback','ignoreCatalog'].includes(k)) : isTokenHarbor() ? ROUTING_FIELDS.filter(([k]) => !['walletFallback','ignoreCatalog'].includes(k)) : isMistral() ? ROUTING_FIELDS.filter(([k]) => k !== 'walletFallback').concat(MISTRAL_CONNECTION_FIELDS) : ROUTING_FIELDS;
+const routingFields = () => isFactory() ? ROUTING_FIELDS.filter(([k]) => !['walletFallback','lowShare','spentShare','ignoreCatalog'].includes(k)).map((f) => f[0] === 'sticky' ? ['sticky','会话粘性','bool','尽量固定同一Key；有状态Responses必须命中原绑定，未知结果与已输出流不重放'] : f).concat(MISTRAL_CONNECTION_FIELDS) : isTencentCloudMaaS() ? ROUTING_FIELDS.filter(([k]) => !['walletFallback','lowShare','spentShare'].includes(k)).map((f) => f[0] === 'sticky' ? ['sticky', '会话粘性', 'bool', '开启后结合 prompt_cache_key 与 X-Session-ID 尽量把同一对话路由到同一账号，最大化 TokenHub KV 缓存命中'] : f).concat(MISTRAL_CONNECTION_FIELDS) : isDeploy() ? ROUTING_FIELDS.filter(([k]) => !['walletFallback','lowShare','spentShare'].includes(k)).map((f) => f[0] === 'ignoreCatalog' ? ['ignoreCatalog', '忽略目录模型过滤', 'bool', '目录只是模型发现，不证明本 Key 推理授权；关闭时按新鲜目录排除未列出的模型'] : f[0] === 'sticky' ? ['sticky', '会话粘性', 'bool', '尽量复用同一账号，不保证上游缓存命中'] : f).concat(MISTRAL_CONNECTION_FIELDS) : pool === 'opencode-go' ? ROUTING_FIELDS.filter(([k]) => !['onBindingBusy','walletFallback','ignoreCatalog'].includes(k)) : isTokenHarbor() ? ROUTING_FIELDS.filter(([k]) => !['walletFallback','ignoreCatalog'].includes(k)) : isMistral() ? ROUTING_FIELDS.filter(([k]) => k !== 'walletFallback').concat(MISTRAL_CONNECTION_FIELDS) : ROUTING_FIELDS;
 const QUOTA_FIELDS = [
   ['enabled', '启用额度轮询', 'bool'],
   ['intervalSec', '轮询间隔（秒）', 'int', '建议 30–60 秒'],
@@ -1768,7 +1769,7 @@ const LOG_FIELDS = [
   ['retentionDays', '日志保留天数（默认7天）', 'int'], ['maxRequests', '请求日志条数', 'int'], ['maxErrors', '错误日志条数', 'int'], ['maxTotalMB', '总容量（MB）', 'int'],
   ['detail', '详细日志', 'bool', '记录请求头/体、响应头/体（凭据已脱敏），排查完请关闭'], ['maxDetails', '详细日志条数', 'int'], ['detailBodyKB', '单个体上限（KB）', 'int', '超出时保留头尾各一半、省略中间；内存中的详细日志总量上限 256MB，超出自动淘汰最旧的'],
 ];
-const logFields = () => (isTokenHarbor() || isMistral() || isDeploy() || isTencentCloudMaaS() || isX50() || isFactory()) ? LOG_FIELDS.filter(([k]) => k !== 'detail') : LOG_FIELDS;
+const logFields = () => (isTokenHarbor() || isMistral() || isDeploy() || isTencentCloudMaaS() || isFactory()) ? LOG_FIELDS.filter(([k]) => k !== 'detail') : LOG_FIELDS;
 function renderForm(el, fields, obj, prefix) {
   el.innerHTML = fields.map(([k, label, type, extra, hint]) => {
     const id = `${prefix}-${k}`;
@@ -1875,7 +1876,7 @@ async function editRule(kind, arr, idx) {
     <label>错误码（精确匹配）</label><textarea id="r-code" rows="2" placeholder="每行一个，如 3800">${esc((w.bodyCodes || []).join('\n'))}</textarea><span class="hint">匹配正文顶层 code / errorCode，和其他条件同时满足；不读取任意正文路径</span>
     <label>响应头</label><textarea id="r-hdr" rows="2" placeholder="每行一个：Header: 子串（子串可省略）">${esc(hdrs)}</textarea>
     ${isErr ? `<div class="sect">处理方式</div>
-    <label>作用范围</label><select id="r-scope">${opts((isDeploy() || isTencentCloudMaaS() || isX50() || isFactory()) ? { account: SCOPES.account, model: SCOPES.model } : SCOPES, r.scope)}</select>
+    <label>作用范围</label><select id="r-scope">${opts((isDeploy() || isTencentCloudMaaS() || isFactory()) ? { account: SCOPES.account, model: SCOPES.model } : SCOPES, r.scope)}</select>
     <label>动作</label><select id="r-action">${opts(ACTIONS, r.action)}</select>
     <div id="r-reset" class="form" style="grid-column:1/-1;grid-template-columns:120px 1fr">
       <label>默认冷却</label><input id="r-fb" value="${esc(rs.fallback || '')}" placeholder="如 30s、10m、24h"><span class="hint">读不到恢复时间时使用</span>
@@ -1957,16 +1958,7 @@ async function loadSettings() {
   if (sourcePool !== pool || (typeof csrf !== 'undefined' && !csrf)) return;
   settingsCache = loaded;
   const s = settingsCache.settings;
-  if (isDeploy() || isTencentCloudMaaS() || isX50() || isFactory()) settingsCache.strategies = settingsCache.strategies.filter((x) => !['smart','pace','least-used'].includes(x) || x === s.routing.strategy);
-  $('#altapi-balance-settings').classList.toggle('hidden', !isALTapi());
-  $('#altapi-low-balance-disable').checked = s.altapi?.lowBalanceDisable === true;
-  $('#altapi-min-balance').value = s.altapi?.minBalanceUsd ?? 0.5;
-  $('#x50-pool-settings').classList.toggle('hidden', !isX50());
-  $('#x50-pool-base').value = s.x50?.baseUrl || 'https://api.ai.50x.energy/v1';
-  $('#x50-pool-sync').value = s.x50?.modelSyncSec ?? 600;
-  $('#x50-pool-detail').checked = s.x50?.detailLog === true;
-  $('#x50-pool-requests').checked = s.x50?.requestLog !== false;
-  $('#x50-pool-errors').checked = s.x50?.errorLog !== false;
+  if (isDeploy() || isTencentCloudMaaS() || isFactory()) settingsCache.strategies = settingsCache.strategies.filter((x) => !['smart','pace','least-used'].includes(x) || x === s.routing.strategy);
   $('#factory-settings').classList.toggle('hidden', !isFactory());
   $('#factory-base').value = s.factory?.baseUrl || 'https://api.factory.ai';
   $('#factory-inference').value = s.factory?.inferenceUrl || '';
@@ -2008,7 +2000,7 @@ async function loadSettings() {
   $('#tcmaas-error-log').checked = tc.errorLog !== false;
   $('#tcmaas-quota-note').textContent = tc.quotaReason || '推理 API Key 无公开余额接口，余额记为未知（绝非 0）。';
   $('#quota-settings-title').textContent = (isDeploy() || isTencentCloudMaaS()) ? '模型目录周期检查' : '额度轮询';
-  $('#rules-retry-note').textContent = isFactory() ? '独立规则；content_policy_rejected强制停止且不扣健康分，不能用自定义规则绕过。默认权限/计费/429停止轮换；已输出流或发送结果未知不得重放。' : (isDeploy() || isX50()) ? '命中后停止换号，即使错误规则已冷却本号；停用/删除停止规则可允许符合安全条件的换号。未知发送结果或已输出流不能重放。每池独立保存。' : '命中后停止换号；账号冷却/隔离规则优先，已发送或流式输出的安全门不允许重放。错误/重试规则每池独立，上方标签切换';
+  $('#rules-retry-note').textContent = isFactory() ? '独立规则；content_policy_rejected强制停止且不扣健康分，不能用自定义规则绕过。默认权限/计费/429停止轮换；已输出流或发送结果未知不得重放。' : isDeploy() ? '命中后停止换号，即使错误规则已冷却本号；停用/删除停止规则可允许符合安全条件的换号。未知发送结果或已输出流不能重放。每池独立保存。' : '命中后停止换号；账号冷却/隔离规则优先，已发送或流式输出的安全门不允许重放。错误/重试规则每池独立，上方标签切换';
   $('#mistral-settings').classList.toggle('hidden', !isMistral());
   $('#modelstudio-settings').classList.toggle('hidden', !isModelStudio());
   const ms = s.modelStudio || {};
@@ -2059,8 +2051,8 @@ async function loadSettings() {
   if (pool === 'opencode-go') $('#form-routing').insertAdjacentHTML('beforeend', '<span></span><span class="hint">Go 已绑定会话满载时有界等待后返回 429，不临时借号；最大并发/RPM 在账号编辑中配置。缓存亲和为尽量复用，不保证上游缓存命中。</span>');
   renderForm($('#form-quota'), QUOTA_FIELDS, s.quota, 'qt');
   renderForm($('#form-logs'), logFields(), s.logs, 'lg');
-  $$('#form-logs input, #form-logs select').forEach((el) => { el.disabled = isDeploy() || isTencentCloudMaaS() || isX50() || isFactory(); });
-  $('#shared-log-note').classList.toggle('hidden', !isDeploy() && !isTencentCloudMaaS() && !isX50() && !isFactory());
+  $$('#form-logs input, #form-logs select').forEach((el) => { el.disabled = isDeploy() || isTencentCloudMaaS() || isFactory(); });
+  $('#shared-log-note').classList.toggle('hidden', !isDeploy() && !isTencentCloudMaaS() && !isFactory());
   if (pool === 'opencode-go') {
     const hints = $$('#form-quota .hint');
     if (hints[0]) hints[0].textContent = '本池独立轮询 /usage，不影响全局或其他号池；默认 300 秒（5 分钟）';
@@ -2115,8 +2107,6 @@ $('#btn-save-settings').addEventListener('click', async () => {
       includeThoughts: $('#factory-include-thoughts').checked, models,
       proxyPool: lines($('#factory-proxy-pool').value), userAgents: lines($('#factory-ua-pool').value), userAgent: $('#factory-user-agent').value.trim(), managementUserAgent: $('#factory-management-user-agent').value.trim() };
   }
-  if (isALTapi()) body.altapi = { lowBalanceDisable: $('#altapi-low-balance-disable').checked, minBalanceUsd: Number($('#altapi-min-balance').value) };
-  if (isX50()) body.x50 = { baseUrl: $('#x50-pool-base').value.trim(), modelSyncSec: Number($('#x50-pool-sync').value), detailLog: $('#x50-pool-detail').checked, requestLog: $('#x50-pool-requests').checked, errorLog: $('#x50-pool-errors').checked };
   if (isDeploy()) {
     const cachePreference = $('#deploy-cache-preference').value.trim() === '' ? NaN : Number($('#deploy-cache-preference').value);
     if (!Number.isInteger(cachePreference) || cachePreference < 0 || cachePreference > 100000) { toast('缓存优先度须为 0–100000 的整数（0 表示不补）'); return; }

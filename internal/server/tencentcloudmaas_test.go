@@ -70,7 +70,7 @@ func newTCEnv(t testing.TB) *tcEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { e.s.stopPerch(); e.s.closeDetails(); e.s.logs.Close() })
+	t.Cleanup(func() { e.s.closeDetails(); e.s.logs.Close() })
 
 	_, err = e.s.cfg.Update(-1, func(c *config.Config) error {
 		c.Quota.Enabled = false

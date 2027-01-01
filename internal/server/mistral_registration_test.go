@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
@@ -10,12 +12,51 @@ import (
 	"account-pool-balancer/internal/mistralsignupstore"
 )
 
+type mistralRegEnv struct {
+	t      *testing.T
+	s      *Server
+	h      http.Handler
+	cookie *http.Cookie
+	csrf   string
+}
+
+func newMistralRegEnv(t *testing.T) *mistralRegEnv {
+	t.Helper()
+	s, err := New(t.TempDir(), Options{AdminPassword: "test-admin-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.logs.Close() })
+	w := httptest.NewRecorder()
+	sess := s.admin.create(w, httptest.NewRequest(http.MethodPost, "/api/login", nil))
+	return &mistralRegEnv{t: t, s: s, h: s.Handler(), cookie: w.Result().Cookies()[0], csrf: sess.csrf}
+}
+
+func (e *mistralRegEnv) do(method, path string, body any) *httptest.ResponseRecorder {
+	e.t.Helper()
+	var raw []byte
+	if body != nil {
+		var err error
+		raw, err = json.Marshal(body)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(e.cookie)
+	req.Header.Set("X-CSRF-Token", e.csrf)
+	w := httptest.NewRecorder()
+	e.h.ServeHTTP(w, req)
+	return w
+}
+
 type mistralCandidateList struct {
 	Candidates []mistralsignupstore.Candidate `json:"candidates"`
 	Active     []string                       `json:"active"`
 }
 
-func mistralCandidates(t *testing.T, e *x50Env) mistralCandidateList {
+func mistralCandidates(t *testing.T, e *mistralRegEnv) mistralCandidateList {
 	t.Helper()
 	w := e.do(http.MethodGet, "/api/mistral/candidates", nil)
 	if w.Code != http.StatusOK {
@@ -34,7 +75,7 @@ func mistralCandidates(t *testing.T, e *x50Env) mistralCandidateList {
 // waiting behind the serial gate it is active, and cancelling it must leave
 // it cancelled rather than stuck in "queued".
 func TestMistralQueuedCandidateIsStartableAndCancellable(t *testing.T) {
-	e := newX50Env(t)
+	e := newMistralRegEnv(t)
 	w := e.do(http.MethodPost, "/api/mistral/candidates/bulk", map[string]any{
 		"accounts": "a1@icloud.com----https://icloud.mida.vip/messages/a1%40icloud.com?token=t1",
 	})

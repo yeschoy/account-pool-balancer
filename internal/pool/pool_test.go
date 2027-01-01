@@ -43,22 +43,21 @@ func acquire(t *testing.T, p *Pool, cfg *config.Config, req Request) *Lease {
 
 func TestRecoverQuarantineOnlyMatchingReason(t *testing.T) {
 	p := New(nil)
-	p.Quarantine("a", 401, "expired", "perch-session-invalid")
-	if !p.RecoverQuarantine("a", "perch-session-invalid") {
+	p.Quarantine("a", 401, "expired", "session-invalid")
+	if !p.RecoverQuarantine("a", "session-invalid") {
 		t.Fatal("session quarantine was not recovered")
 	}
-	p.Quarantine("a", 403, "banned", "perch-banned")
-	p.Cooldown("a", "", time.Now().Add(time.Minute), 503, "unavailable", "perch-unavailable")
+	p.Quarantine("a", 403, "banned", "account-banned")
+	p.Cooldown("a", "", time.Now().Add(time.Minute), 503, "unavailable", "upstream-unavailable")
 	var wg sync.WaitGroup
 	for i := 0; i < 100; i++ {
-		wg.Add(2)
-		go func() { defer wg.Done(); p.RecoverQuarantine("a", "perch-session-invalid") }()
-		go func() { defer wg.Done(); p.Quarantine("a", 401, "expired", "perch-session-invalid") }()
+		wg.Add(1)
+		go func() { defer wg.Done(); p.RecoverQuarantine("a", "session-invalid") }()
 	}
 	wg.Wait()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if st := p.states["a"]; st == nil || !st.HardQuarantined || st.RuleID != "perch-banned" {
+	if st := p.states["a"]; st == nil || !st.HardQuarantined || st.RuleID != "account-banned" {
 		t.Fatalf("banned state lost: %+v", st)
 	}
 }

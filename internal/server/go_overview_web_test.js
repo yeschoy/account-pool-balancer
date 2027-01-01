@@ -94,4 +94,99 @@ assert.match(html, /go-11/);
 assert.doesNotMatch(html, /style=/i);
 assert.match(css, /\.win-sep\b/);
 
-console.log('go overview budget UI tests passed');
+// 5h usage & replenishment prediction cards + panel tests
+const forecastSample = {
+  ...sample,
+  go: {
+    ...sample.go,
+    recent5h: {
+      windowMinutes: 300,
+      activeMinutes: 142,
+      requests: 320,
+      success: 312,
+      failed: 6,
+      cancelled: 2,
+      promptTokens: 480000,
+      outputTokens: 64000,
+      cachedTokens: 320000,
+      inputKnownRequests: 312,
+      outputKnownRequests: 312,
+      cacheKnownRequests: 312,
+      cachePromptTokens: 480000,
+      cacheCachedTokens: 320000,
+      costUsd: 42.5,
+      last1hRequests: 90,
+      last1hCostUsd: 12.0,
+      last24hRequests: 1200,
+      last24hCostUsd: 140.0,
+      rollingQuotaUsedUsd: 50.0,
+      rollingQuotaRemainingUsd: 10.0,
+      effectiveRemainingUsd: 6.0,
+    },
+    prediction: {
+      status: 'shortage',
+      demandSource: 'rolling-quota',
+      targetUtilization: 0.8,
+      safeRollingUnitUsd: 16,
+      demand5hUsd: 50.0,
+      hourlyBurnUsd: 10.0,
+      projected5hFrom1hUsd: 70.59,
+      currentFreshAccounts: 3,
+      effectiveAccounts: 2,
+      unknownAccounts: 0,
+      rollingExhausted: 1,
+      weeklyExhausted: 1,
+      monthlyExhausted: 0,
+      effectiveRemainingUsd: 6.0,
+      rollingRawTotal: 3,
+      rollingRecommendedTotal: 4,
+      rollingAddRaw: 1,
+      recommendedAdd: 2,
+      peak5hRecommendedTotal: 5,
+      peak5hRecommendedAdd: 3,
+      weeklyDemandUsd: 1680.0,
+      weeklyRecommendedTotal: 42,
+      weeklyRecommendedAdd: 40,
+      rollingRunwayHours: 0.6,
+      weeklyRunwayHours: 11.5,
+      monthlyRunwayHours: 55.2,
+    },
+  },
+};
+
+const fCards = context.goForecastCards(forecastSample);
+assert.equal(fCards.length, 2);
+assert.equal(fCards[0][0], '近 5h 用量');
+assert.equal(fCards[0][1], '$50.00');
+assert.match(fCards[0][2], /上游 5h 额度已用.*请求 320 次.*近 1h 90 次/);
+assert.equal(fCards[1][0], '补号预测（5h）');
+assert.equal(fCards[1][1], '建议补 2 个');
+assert.match(fCards[1][2], /@80% 水位需 4 号（极限 3 号）.*当前有效 2 号.*0\.6 小时/);
+
+const fHtml = context.goForecastPanelHtml(forecastSample.go);
+assert.match(fHtml, /近 5h 流量与消耗/);
+assert.match(fHtml, /当前有效容量/);
+assert.match(fHtml, /建议补 2 个/);
+assert.match(fHtml, /2\.3 天（55h）/);
+assert.doesNotMatch(fHtml, /style=/i);
+assert.match(css, /\.go-forecast-grid\b/);
+
+// Unknown and idle states
+const unkForecast = context.goForecastCards({
+  go: {
+    recent5h: { requests: 10 },
+    prediction: { status: 'unknown', unknownAccounts: 4, rollingRecommendedTotal: 2, targetUtilization: 0.8 },
+  },
+});
+assert.equal(unkForecast[1][1], '未知');
+assert.match(unkForecast[1][2], /未知 4 个.*约需总计 2 号/);
+
+const idleForecast = context.goForecastCards({
+  go: {
+    recent5h: { requests: 0 },
+    prediction: { status: 'idle', effectiveAccounts: 5, currentFreshAccounts: 5, effectiveRemainingUsd: 100 },
+  },
+});
+assert.equal(idleForecast[1][1], '暂无用量');
+
+console.log('go overview budget + 5h forecast UI tests passed');

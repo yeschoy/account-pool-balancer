@@ -110,7 +110,7 @@ func TestMistralHMACPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { restored.stopPerch(); restored.logs.Close() })
+	t.Cleanup(func() { restored.logs.Close() })
 	after := restored.mistralIdentity(restored.cfg.Get().ForProvider(config.ProviderMistral), "mistral\x00client1", nil, obj)
 	if before.Fingerprint == "" || before != after || !bytes.Equal(e.s.secret, restored.secret) {
 		t.Fatal("saved routing secret or HMAC changed on local Server reconstruction")

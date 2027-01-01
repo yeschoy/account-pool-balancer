@@ -58,7 +58,7 @@ func TestOpenDesignRefreshDiagnosticAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { s.stopPerch(); s.logs.Close() }()
+	defer func() { s.logs.Close() }()
 	_, err = s.cfg.Update(-1, func(c *config.Config) error {
 		c.Quota.Enabled = false
 		c.Upstream.RuntimeBase, c.Upstream.ControlBase = up.URL+"/v1", up.URL
@@ -203,7 +203,7 @@ func TestOpenDesignRefreshSuccessAndNoControl(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { s.stopPerch(); s.logs.Close() }()
+	defer func() { s.logs.Close() }()
 	_, err = s.cfg.Update(-1, func(c *config.Config) error {
 		c.Quota.Enabled = false
 		c.Upstream.RuntimeBase, c.Upstream.ControlBase = up.URL+"/v1", up.URL

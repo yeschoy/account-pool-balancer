@@ -591,3 +591,12 @@ func factoryOrgCandidates(tok factoryauth.Token) []string {
 	}
 	return out
 }
+
+func firstNonEmpty(vs ...string) string {
+	for _, v := range vs {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}

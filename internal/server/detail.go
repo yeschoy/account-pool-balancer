@@ -59,25 +59,127 @@ type detailLog struct {
 	ResponseBodyTruncated bool                `json:"responseBodyTruncated"`
 }
 
+func httpStatusString(code int) string {
+	switch code {
+	case 0:
+		return "0"
+	case 200:
+		return "200"
+	case 201:
+		return "201"
+	case 204:
+		return "204"
+	case 400:
+		return "400"
+	case 401:
+		return "401"
+	case 403:
+		return "403"
+	case 404:
+		return "404"
+	case 408:
+		return "408"
+	case 422:
+		return "422"
+	case 429:
+		return "429"
+	case 499:
+		return "499"
+	case 500:
+		return "500"
+	case 502:
+		return "502"
+	case 503:
+		return "503"
+	case 504:
+		return "504"
+	default:
+		return strconv.Itoa(code)
+	}
+}
+
+func smallIntString(n int) string {
+	switch n {
+	case 0:
+		return "0"
+	case 1:
+		return "1"
+	case 2:
+		return "2"
+	case 3:
+		return "3"
+	case 4:
+		return "4"
+	case 5:
+		return "5"
+	default:
+		return strconv.Itoa(n)
+	}
+}
+
 func (d *detailLog) LogKeys() map[string]string {
-	return map[string]string{"attemptIndex": strconv.Itoa(d.AttemptIndex), "requestId": d.RequestID, "accountId": d.AccountID, "clientKeyId": d.ClientKeyID, "provider": d.Provider, "status": strconv.Itoa(d.Status),
+	return map[string]string{"attemptIndex": smallIntString(d.AttemptIndex), "requestId": d.RequestID, "accountId": d.AccountID, "clientKeyId": d.ClientKeyID, "provider": d.Provider, "status": httpStatusString(d.Status),
 		"model": d.Model, "protocol": d.Protocol}
 }
 
 var secretHeaders = map[string]bool{"authorization": true, "x-api-key": true, "api-key": true, "x-goog-api-key": true,
 	"cookie": true, "set-cookie": true, "proxy-authorization": true}
 
-func isSecretHeader(name string) bool {
-	lower := strings.ToLower(name)
+func isSecretHeaderLower(lower string) bool {
 	return secretHeaders[lower] || lower == "token" || strings.Contains(lower, "authorization") || strings.Contains(lower, "api-key") || strings.Contains(lower, "api_key") || strings.Contains(lower, "apikey") || strings.Contains(lower, "access-token") || strings.Contains(lower, "access_token") || strings.HasSuffix(lower, "-token") || strings.Contains(lower, "password") || strings.Contains(lower, "secret")
 }
 
-func maskHeaders(cfg *config.Config, h http.Header) map[string][]string {
+func isSecretHeader(name string) bool {
+	return isSecretHeaderLower(strings.ToLower(name))
+}
+
+type headerMaskMode uint8
+
+const (
+	headerMaskDefault headerMaskMode = iota
+	headerMaskGo
+	headerMaskTH
+)
+
+func isTHPrivateHeaderLower(lower string) bool {
+	if isGoPrivateHeaderLower(lower) || lower == "x-client-request-id" || lower == "x-cache-key" || lower == "x-affinity" {
+		return true
+	}
+	for _, x := range sessionHeaders {
+		if strings.EqualFold(lower, x.name) {
+			return true
+		}
+	}
+	return false
+}
+
+func maskHeadersFor(cfg *config.Config, h http.Header, mode headerMaskMode, extraSessionHeaders []string) map[string][]string {
 	out := make(map[string][]string, len(h))
 	for k, vs := range h {
+		lower := strings.ToLower(k)
+		private := false
+		switch mode {
+		case headerMaskGo:
+			private = isGoPrivateHeaderLower(lower)
+		case headerMaskTH:
+			private = isTHPrivateHeaderLower(lower)
+		}
+		if !private && len(extraSessionHeaders) > 0 {
+			for _, name := range extraSessionHeaders {
+				if strings.EqualFold(k, name) {
+					private = true
+					break
+				}
+			}
+		}
+		if private {
+			out[k] = []string{"[REDACTED]"}
+			continue
+		}
+		secret := isSecretHeaderLower(lower)
 		cp := make([]string, len(vs))
 		for i, v := range vs {
-			if isSecretHeader(k) {
+			if secret {
 				cp[i] = "[REDACTED]"
 			} else {
 				cp[i] = redactSecrets(cfg, v)
@@ -86,6 +188,10 @@ func maskHeaders(cfg *config.Config, h http.Header) map[string][]string {
 		out[k] = cp
 	}
 	return out
+}
+
+func maskHeaders(cfg *config.Config, h http.Header) map[string][]string {
+	return maskHeadersFor(cfg, h, headerMaskDefault, nil)
 }
 
 // clipMiddle keeps the first and last max/2 bytes of b: a long chat's end
@@ -116,13 +222,17 @@ func nativeDetailBodyLimit(cfg *config.Config, provider string) int {
 }
 
 // captureWriter keeps the status and the first and last max/2 bytes of what goes to the client.
+// tail is a circular ring buffer of capacity max/2 so streaming SSE writes stay O(len(b))
+// instead of memmoving max/2 bytes per chunk.
 type captureWriter struct {
 	http.ResponseWriter
-	max    int
-	status int
-	head   []byte
-	tail   []byte
-	n      int
+	max      int
+	status   int
+	head     []byte
+	tail     []byte
+	tailPos  int
+	tailFull bool
+	n        int
 }
 
 func (c *captureWriter) WriteHeader(code int) {
@@ -144,13 +254,36 @@ func (c *captureWriter) Write(b []byte) (int, error) {
 	}
 	if len(rest) > 0 && h > 0 {
 		if len(rest) >= h {
-			c.tail = append(c.tail[:0], rest[len(rest)-h:]...)
-		} else {
-			if keep := h - len(rest); len(c.tail) > keep {
-				copy(c.tail, c.tail[len(c.tail)-keep:])
-				c.tail = c.tail[:keep]
+			if cap(c.tail) < h || cap(c.tail) > h*2 {
+				c.tail = make([]byte, h)
+			} else {
+				c.tail = c.tail[:h]
 			}
+			copy(c.tail, rest[len(rest)-h:])
+			c.tailPos = 0
+			c.tailFull = true
+		} else if !c.tailFull && len(c.tail)+len(rest) <= h {
 			c.tail = append(c.tail, rest...)
+			c.tailPos = len(c.tail)
+			if c.tailPos == h {
+				c.tailPos = 0
+				c.tailFull = true
+			}
+		} else {
+			if len(c.tail) < h {
+				ring := make([]byte, h)
+				n0 := copy(ring, c.tail)
+				c.tail = ring
+				c.tailPos = n0
+			}
+			first := copy(c.tail[c.tailPos:], rest)
+			if first < len(rest) {
+				rem := copy(c.tail[0:], rest[first:])
+				c.tailPos = rem
+			} else {
+				c.tailPos = (c.tailPos + first) % h
+			}
+			c.tailFull = true
 		}
 	}
 	n, err := c.ResponseWriter.Write(b)
@@ -161,16 +294,32 @@ func (c *captureWriter) Write(b []byte) (int, error) {
 // body is what was captured, with the omitted middle marked.
 func (c *captureWriter) body() ([]byte, bool) {
 	h := c.max / 2
-	tail := c.tail
-	if len(tail) > h {
-		tail = tail[len(tail)-h:]
+	tailLen := len(c.tail)
+	if tailLen > h {
+		tailLen = h
 	}
-	if len(c.head)+len(tail) >= c.n {
-		return append(append([]byte(nil), c.head...), tail...), false
+	appendTail := func(dst []byte) []byte {
+		if tailLen == 0 {
+			return dst
+		}
+		if !c.tailFull {
+			return append(dst, c.tail[:tailLen]...)
+		}
+		// c.tail is full of length h with oldest byte at c.tailPos.
+		pos := c.tailPos % len(c.tail)
+		dst = append(dst, c.tail[pos:]...)
+		return append(dst, c.tail[:pos]...)
 	}
-	out := append([]byte(nil), c.head...)
-	out = append(out, fmt.Sprintf("\n…[省略 %d 字节]…\n", c.n-len(c.head)-len(tail))...)
-	return append(out, tail...), true
+	if len(c.head)+tailLen >= c.n {
+		out := make([]byte, 0, len(c.head)+tailLen)
+		out = append(out, c.head...)
+		return appendTail(out), false
+	}
+	marker := fmt.Sprintf("\n…[省略 %d 字节]…\n", c.n-len(c.head)-tailLen)
+	out := make([]byte, 0, len(c.head)+len(marker)+tailLen)
+	out = append(out, c.head...)
+	out = append(out, marker...)
+	return appendTail(out), true
 }
 
 // Unwrap lets http.NewResponseController reach the real writer to flush.

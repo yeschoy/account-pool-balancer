@@ -438,47 +438,15 @@ func TestModalTokenIncomplete(t *testing.T) {
 	}
 }
 
-// An existing config file that never mentioned turnTicket must mean "on", not
-// "off". A plain bool would have made every deployed instance silently stop
-// asking for tickets after an upgrade — the opposite of the stated default.
-func TestTurnTicketDefaultsOnWhenAbsent(t *testing.T) {
-	var p Perch // zero value: the field is absent, as in an old config.json
-	if !p.TurnTicketOn() {
-		t.Fatal("an absent turnTicket must mean the default (on)")
-	}
-
-	c := Default()
-	c.Perch.TurnTicket = nil
-	if err := c.Normalize(); err != nil {
-		t.Fatalf("Normalize: %v", err)
-	}
-	if !c.Perch.TurnTicketOn() {
-		t.Fatal("Normalize must fill an absent turnTicket with the default (on)")
-	}
-	if c.Perch.TicketProfile != "standard" {
-		t.Fatalf("ticketProfile = %q, want standard", c.Perch.TicketProfile)
-	}
-
-	// An explicit false survives normalization: an operator can turn it off.
-	off := Default()
-	off.Perch.TurnTicket = boolPtr(false)
-	if err := off.Normalize(); err != nil {
-		t.Fatalf("Normalize: %v", err)
-	}
-	if off.Perch.TurnTicketOn() {
-		t.Fatal("an explicit false must survive Normalize")
-	}
-}
-
 // Accounts behind one proxy are several identities behind one address, which is
 // the loudest correlation signal a pool can emit. The report must name them.
 func TestSharedProxyGroups(t *testing.T) {
 	c := Default()
 	c.Accounts = []Account{
-		{ID: "a1", Group: "perch", ProxyURL: "http://proxy.example:8080"},
-		{ID: "a2", Group: "perch", ProxyURL: "http://proxy.example:8080"},
-		{ID: "a3", Group: "perch", ProxyURL: "http://other.example:3128"},
-		{ID: "a4", Group: "perch"},
+		{ID: "a1", Group: "mistral", ProxyURL: "http://proxy.example:8080"},
+		{ID: "a2", Group: "mistral", ProxyURL: "http://proxy.example:8080"},
+		{ID: "a3", Group: "mistral", ProxyURL: "http://other.example:3128"},
+		{ID: "a4", Group: "mistral"},
 	}
 	shared := c.SharedProxyGroups()
 	if len(shared) != 1 {
@@ -498,8 +466,8 @@ func TestSharedProxyGroups(t *testing.T) {
 func TestSharedProxyGroupsEmptyWhenIsolated(t *testing.T) {
 	c := Default()
 	c.Accounts = []Account{
-		{ID: "a1", Group: "perch", ProxyURL: "http://one.example:8080"},
-		{ID: "a2", Group: "perch", ProxyURL: "http://two.example:8080"},
+		{ID: "a1", Group: "mistral", ProxyURL: "http://one.example:8080"},
+		{ID: "a2", Group: "mistral", ProxyURL: "http://two.example:8080"},
 	}
 	if got := c.SharedProxyGroups(); len(got) != 0 {
 		t.Fatalf("isolated hosts reported as shared: %v", got)

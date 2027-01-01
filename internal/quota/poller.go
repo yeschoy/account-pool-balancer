@@ -2,10 +2,12 @@ package quota
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"account-pool-balancer/internal/config"
@@ -67,20 +69,19 @@ type Snapshot struct {
 	Ollama    *OllamaBalance `json:"ollama,omitempty"`
 	BalanceAt time.Time      `json:"balanceAt,omitzero"`
 
-	// Perch is the usage meter the Perch pool reads: Perch's own numbers, in
-	// Perch's units. It is separate from Windows (which are OpenDesign's
-	// shape) so neither provider's figures are misread as the other's.
-	Perch      *PerchMeter `json:"perch,omitempty"`
-	PerchAt    time.Time   `json:"perchAt,omitzero"`
-	PerchError string      `json:"perchError,omitempty"`
-
 	OpenDesign  *OpenDesignState  `json:"openDesign,omitempty"`
 	OpenCode    *opencode.State   `json:"opencode,omitempty"`
 	TokenHarbor *TokenHarborState `json:"tokenHarbor,omitempty"`
 	Mistral     *MistralState     `json:"mistral,omitempty"`
-	ALTAPI      *ALTAPIState      `json:"altapi,omitempty"`
 	Factory     *FactoryState     `json:"factory,omitempty"`
-	X50         *X50State         `json:"x50,omitempty"`
+
+	// Deprecated retired-pool snapshot fields kept only so strict metadata.json
+	// decoding tolerates existing production checkpoints; dropped on clone/save.
+	DeprecatedPerch      json.RawMessage `json:"perch,omitempty"`
+	DeprecatedPerchAt    json.RawMessage `json:"perchAt,omitempty"`
+	DeprecatedPerchError json.RawMessage `json:"perchError,omitempty"`
+	DeprecatedALTAPI     json.RawMessage `json:"altapi,omitempty"`
+	DeprecatedX50        json.RawMessage `json:"x50,omitempty"`
 
 	AuthFailed  bool      `json:"authFailed"`
 	LastError   string    `json:"lastError,omitempty"`
@@ -95,85 +96,6 @@ type Coverage struct {
 	Covered *bool     `json:"covered"`
 	Funding string    `json:"funding"`
 	At      time.Time `json:"at"`
-}
-
-// PerchMeter is what Perch's usage meter reported, converted to Perch's PT
-// unit (a thousandth of a dollar, rounded up). Every figure is what Perch
-// said; a figure Perch did not report stays zero and is shown as unknown.
-type PerchMeter struct {
-	// Plan is the plan label Perch announced.
-	Plan string `json:"plan,omitempty"`
-	// PlanCode is the raw code ("pilot", "pro", "ultra", …); it decides the
-	// fallback caps below.
-	PlanCode string `json:"planCode,omitempty"`
-	// AllowancePT is the month's cap, and AllowanceSource says where it came
-	// from: an entitlement Perch stated, Perch's own plan-code fallback, or
-	// "none" (genuinely unknown).
-	AllowancePT     int64  `json:"allowancePt,omitempty"`
-	AllowanceSource string `json:"allowanceSource,omitempty"`
-	// TierSelectionRequired: Perch says this account has not picked a plan
-	// yet. It has no plan code and no entitlements, so there is no allowance
-	// and no model access until its owner chooses one on the website.
-	TierSelectionRequired bool `json:"tierSelectionRequired,omitempty"`
-	// ManualLimitPT caps manual (non-plan) model calls, same provenance.
-	ManualLimitPT     int64  `json:"manualLimitPt,omitempty"`
-	ManualLimitSource string `json:"manualLimitSource,omitempty"`
-	// CreditBalancePT is purchased credit, which sits outside the plan.
-	CreditBalancePT int64 `json:"creditBalancePt,omitempty"`
-	// RoostUnlimited: the plan's roost entitlement is unlimited.
-	RoostUnlimited bool `json:"roostUnlimited,omitempty"`
-	// Unlimited: an internal/staff account Perch does not meter.
-	Unlimited bool `json:"unlimited,omitempty"`
-	// WorkspaceID is the workspace the account's turns are attributed to, as
-	// /api/perch-terminal/cli-context stated it. Empty means Perch said none
-	// (or the route was not read); the model call then sends no attribution
-	// block, exactly as the published client does.
-	WorkspaceID string `json:"workspaceId,omitempty"`
-	// UsedPT is this month's plan spend (the month's total less the manual
-	// part, which the plan's allowance does not cover).
-	UsedPT        int64     `json:"usedPt"`
-	ManualPT      int64     `json:"manualPt"`
-	DailyPT       int64     `json:"dailyPt"`
-	WeeklyPT      int64     `json:"weeklyPt"`
-	DailyCalls    int64     `json:"dailyCalls"`
-	WeeklyCalls   int64     `json:"weeklyCalls"`
-	MonthlyCalls  int64     `json:"monthlyCalls"`
-	WeeklyTokens  int64     `json:"weeklyTokens"`
-	MonthlyTokens int64     `json:"monthlyTokens"`
-	PeriodStart   string    `json:"periodStart,omitempty"`
-	ResetsAt      time.Time `json:"resetsAt,omitzero"`
-	// Raw is Perch's answer, for the console's detail view.
-	Raw map[string]any `json:"raw,omitempty"`
-}
-
-// RemainingPT is the month's headroom when Perch stated a cap, else 0 with
-// known=false: the console shows "unknown" rather than inventing a number.
-func (m *PerchMeter) RemainingPT() (int64, bool) {
-	if m == nil || m.Unlimited || m.AllowancePT <= 0 {
-		return 0, false
-	}
-	rem := m.AllowancePT - m.UsedPT
-	if rem < 0 {
-		rem = 0
-	}
-	return rem, true
-}
-
-// Exhausted reports whether the meter says the month's allowance is spent.
-// Without a stated cap there is no such verdict to give.
-func (m *PerchMeter) Exhausted(now time.Time) bool {
-	if m == nil || m.Unlimited || m.AllowancePT <= 0 {
-		return false
-	}
-	if !m.ResetsAt.IsZero() && now.After(m.ResetsAt) {
-		return false // the period rolled over; the meter is stale
-	}
-	return m.UsedPT >= m.AllowancePT
-}
-
-// FreshPerch: the meter was read within stale and the last read did not fail.
-func (s *Snapshot) FreshPerch(now time.Time, stale time.Duration) bool {
-	return s != nil && s.Perch != nil && s.PerchError == "" && !s.PerchAt.IsZero() && now.Sub(s.PerchAt) < stale
 }
 
 const (
@@ -320,11 +242,9 @@ func (s *Snapshot) clone() *Snapshot {
 		return nil
 	}
 	c := *s
+	c.DeprecatedPerch, c.DeprecatedPerchAt, c.DeprecatedPerchError = nil, nil, nil
+	c.DeprecatedALTAPI, c.DeprecatedX50 = nil, nil
 	c.Factory = s.Factory.clone()
-	if s.ALTAPI != nil {
-		a := *s.ALTAPI
-		c.ALTAPI = &a
-	}
 	if s.OpenDesign != nil {
 		o := *s.OpenDesign
 		c.OpenDesign = &o
@@ -334,14 +254,6 @@ func (s *Snapshot) clone() *Snapshot {
 		}
 	}
 	c.OpenCode = s.OpenCode.Clone()
-	if s.X50 != nil {
-		x := *s.X50
-		if x.BalanceUSD != nil {
-			v := *x.BalanceUSD
-			x.BalanceUSD = &v
-		}
-		c.X50 = &x
-	}
 	c.TokenHarbor = s.TokenHarbor.clone()
 	c.Mistral = s.Mistral.clone()
 	c.Windows = append([]Window(nil), s.Windows...)
@@ -381,10 +293,6 @@ func (s *Snapshot) clone() *Snapshot {
 	if s.Ollama != nil {
 		ob := *s.Ollama
 		c.Ollama = &ob
-	}
-	if s.Perch != nil {
-		pm := *s.Perch
-		c.Perch = &pm
 	}
 	return &c
 }
@@ -621,24 +529,14 @@ type Poller struct {
 	// FactoryToken renews an OAuth device-login account before its reads.
 	FactoryToken     func(context.Context, *config.Config, config.Account) (config.Account, error)
 	DeployHTTPFor    func(*config.Config, string) *http.Client
-	X50HTTPFor       func(*config.Config, string) *http.Client
 	OpenCodeHTTPFor  func(*config.Config, string, string) *http.Client
 	OnUpdate         func(accountID string)
 	GoEgressCheck    func(context.Context, *config.Config, config.Account) error
 	TokenHarborFetch func(context.Context, *config.Config, config.Account) (*TokenHarborState, error)
-	// PerchFetch reads a Perch account's usage meter. It is a hook so this
-	// package needs no knowledge of Perch's session handling (which lives in
-	// internal/perchstore): given an account it returns the meter, or an
-	// error whose text the console shows.
-	PerchFetch func(ctx context.Context, a config.Account) (*PerchMeter, error)
-	// PerchModels reads a Perch account's hosted-model catalogue. Perch has no
-	// OpenAI-compatible /models, so this is the only way its accounts ever get
-	// a catalog; without it every Perch account reads as "no models", and a
-	// pool-wide /v1/models has nothing to publish.
-	PerchModels func(ctx context.Context, a config.Account) (*Catalog, error)
 
 	discovery   opencode.Discovery
 	workers     sync.WaitGroup
+	paused      atomic.Bool
 	mu          sync.RWMutex
 	snaps       map[string]*Snapshot
 	running     map[string]chan struct{}
@@ -841,6 +739,18 @@ func (p *Poller) refresh(id string, force bool) {
 	}
 }
 
+// SetPaused halts new background quota dispatches during blue/green handoff
+// without tearing down the poller loop (so handoff can be cleanly canceled).
+func (p *Poller) SetPaused(on bool) {
+	p.paused.Store(on)
+	if !on {
+		select {
+		case p.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (p *Poller) Run(ctx context.Context) {
 	defer p.workers.Wait() // shutdown must not close logs/state beneath active refreshes
 	defer func() {
@@ -860,6 +770,9 @@ func (p *Poller) Run(ctx context.Context) {
 		case <-t.C:
 		case <-p.wake:
 		}
+		if p.paused.Load() {
+			continue
+		}
 		p.dispatch(ctx)
 	}
 }
@@ -869,14 +782,6 @@ func (p *Poller) dispatch(ctx context.Context) {
 	now := time.Now()
 	p.mu.Lock()
 	inFlight := len(p.running)
-	x50InFlight := 0
-	for _, a := range cfg.Accounts {
-		if a.Provider == config.ProviderX50 && p.running[a.ID] != nil {
-			x50InFlight++
-		}
-	}
-	inFlight -= x50InFlight
-	x50Limit := cfg.X50.EffectiveQuota().Concurrency
 	deployInFlight := 0
 	for _, a := range cfg.Accounts {
 		if a.Provider == config.ProviderDeploy && p.running[a.ID] != nil {
@@ -950,12 +855,7 @@ func (p *Poller) dispatch(ctx context.Context) {
 		if !p.Cfg().PoolEnabled(a.Provider) {
 			continue
 		}
-		if a.Provider == config.ProviderX50 {
-			if x50InFlight >= x50Limit {
-				continue
-			}
-			x50InFlight++
-		} else if a.Provider == config.ProviderFactory {
+		if a.Provider == config.ProviderFactory {
 			if factoryInFlight >= factoryLimit {
 				continue
 			}
@@ -1094,23 +994,19 @@ func (p *Poller) RefreshNow(ctx context.Context, a config.Account) (err error) {
 	if a.Provider == config.ProviderTencentCloudMaaS {
 		return p.fetchTencentCloudMaaS(ctx, p.Cfg(), a, true)
 	}
-	if a.Provider == config.ProviderX50 {
-		return p.fetchX50(ctx, p.Cfg(), a, true)
-	}
 	if a.Provider == config.ProviderFactory {
 		return p.fetchFactory(ctx, p.Cfg(), a, true)
 	}
 	if a.Provider == config.ProviderDeploy {
 		return p.fetchDeploy(ctx, p.Cfg(), a, true)
 	}
-	if a.Provider != config.ProviderOllama && (a.ControlKey == "" || a.Provider == config.ProviderModal || a.Provider == config.ProviderPerch) {
+	if a.Provider != config.ProviderOllama && (a.ControlKey == "" || a.Provider == config.ProviderModal) {
 		// only the catalogue (and, for Ollama, the balance) can be read
 		p.mu.Lock()
 		if s := p.snaps[a.ID]; s != nil {
 			c := *s
 			c.CatalogAt = time.Time{}
 			c.BalanceAt = time.Time{}
-			c.PerchAt = time.Time{}
 			p.snaps[a.ID] = &c
 		}
 		p.mu.Unlock()
@@ -1217,12 +1113,6 @@ func (p *Poller) fetch(ctx context.Context, cfg *config.Config, a config.Account
 		return p.fetchFactory(ctx, cfg, a, false)
 	case config.ProviderDeploy:
 		return p.fetchDeploy(ctx, cfg, a, false)
-	case config.ProviderX50:
-		return p.fetchX50(ctx, cfg, a, false)
-	case config.ProviderALTAPI:
-		return p.fetchALTAPI(ctx, cfg, a, false)
-	case config.ProviderPerch:
-		return p.fetchPerch(ctx, cfg, a)
 	}
 	client := &Client{Base: cfg.Upstream.ControlBase, HTTP: p.HTTPFor(a.ProxyURL)}
 	p.mu.Lock()
@@ -1316,63 +1206,6 @@ func (p *Poller) fetch(ctx context.Context, cfg *config.Config, a config.Account
 		s.LastError = ""
 	}
 	s.NextAt = now.Add(time.Duration(cfg.Quota.IntervalSec) * time.Second)
-	p.store(a.ID, s)
-	return nil
-}
-
-// fetchPerch reads a Perch account's usage meter. It reads recorded spend
-// through Perch's own RPC, so it consumes no model allowance; a failure here
-// is Parked against the meter only and never against the session, which the
-// Perch pool's own keeper maintains independently.
-func (p *Poller) fetchPerch(ctx context.Context, cfg *config.Config, a config.Account) error {
-	p.mu.Lock()
-	prev := p.snaps[a.ID].clone()
-	p.mu.Unlock()
-	s := prev
-	if s == nil {
-		s = &Snapshot{}
-	}
-	now := time.Now()
-
-	c, cancel := context.WithTimeout(ctx, 30*time.Second)
-	met, err := p.PerchFetch(c, a)
-	cancel()
-	if err != nil {
-		s.PerchError, s.LastError, s.LastErrorAt = err.Error(), err.Error(), now
-		s.Failures++
-		s.NextAt = now.Add(backoff(s.Failures))
-		p.store(a.ID, s)
-		return err
-	}
-	s.Perch, s.PerchAt, s.PerchError = met, now, ""
-	// The workspace is an identity, so it tracks the latest answer in both
-	// directions: a workspace Perch no longer states is cleared rather than
-	// kept from the previous read. A stale id would attribute a turn to a
-	// workspace the account has since left, which is worse than the null block
-	// the published client sends when it has none.
-	if met != nil {
-		if met.WorkspaceID != "" {
-			s.WorkspaceID, s.WorkspaceAt = met.WorkspaceID, now
-		} else {
-			s.WorkspaceID, s.WorkspaceAt = "", time.Time{}
-		}
-	}
-	s.LastOKAt, s.Failures = now, 0
-	s.LastError = ""
-	// The catalogue is read on its own schedule and failure: not having a
-	// model list must not mark a healthy session as failing.
-	if p.PerchModels != nil && catalogDue(s, now, true, false) {
-		cc, cancel := context.WithTimeout(ctx, 30*time.Second)
-		cat, cerr := p.PerchModels(cc, a)
-		cancel()
-		if cerr == nil && cat != nil && len(cat.Models) > 0 {
-			applyCatalog(s, cat, now)
-		} else if cerr != nil {
-			s.CatalogError = cerr.Error() // the last good catalogue stays
-		}
-	}
-	interval := max(time.Duration(cfg.Perch.QuotaIntervalSec)*time.Second, time.Minute)
-	s.NextAt = now.Add(interval)
 	p.store(a.ID, s)
 	return nil
 }
@@ -1531,14 +1364,6 @@ func (p *Poller) store(id string, s *Snapshot) { // an account deleted while it 
 		cfg := p.Cfg()
 		a, ok := cfg.Account(id)
 		if !ok || ResponseBindingSource(cfg, a) != s.CatalogSource {
-			p.mu.Unlock()
-			return
-		}
-	}
-	if s.ALTAPI != nil && s.ALTAPI.BalanceSource != "" {
-		cfg := p.Cfg()
-		a, ok := cfg.Account(id)
-		if !ok || a.Provider != config.ProviderALTAPI || ResponseBindingSource(cfg, a) != s.ALTAPI.BalanceSource {
 			p.mu.Unlock()
 			return
 		}
