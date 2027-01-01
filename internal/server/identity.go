@@ -162,7 +162,7 @@ func (s *Server) identity(cfg *config.Config, group string, h http.Header, body 
 }
 
 func (s *Server) mistralIdentity(cfg *config.Config, group string, h http.Header, body map[string]any) Identity {
-	return s.sessionFirstIdentityWithStable(cfg, group, h, body, []string{"X-Prompt-Cache-Key", "Prompt-Cache-Key"}, mistralClaudeUserSession, stableConversationFull)
+	return s.sessionFirstIdentityWithStable(cfg, group, h, body, []string{"X-Prompt-Cache-Key", "Prompt-Cache-Key"}, mistralClaudeUserSession, mistralStableConversation)
 }
 
 // A reusable cache prefix is not necessarily a conversation. Prefer true
@@ -241,7 +241,7 @@ func (s *Server) identityWithStable(cfg *config.Config, group string, h http.Hea
 		}
 	}
 	if cfg.Routing.FallbackHash {
-		if st := stable(routingHistory(body)); st != "" {
+		if st := stable(body); st != "" {
 			return Identity{Source: "message_hmac", KeyType: "message_hmac", Confidence: "fallback", Fingerprint: s.fingerprint(group, "messages", st)}
 		}
 	}
@@ -293,31 +293,10 @@ func stableConversation(body map[string]any) string {
 	return string(out)
 }
 
-// stableConversationFull matches stableConversation byte for byte while both
-// texts fit the 4096-byte clip, and appends a SHA-256 digest of the full text
-// once either side is longer. Coding agents prepend large shared system or
-// environment prefixes, so clipping alone collapses distinct conversations
-// onto one message_hmac fingerprint and synthesized cache key.
-func stableConversationFull(body map[string]any) string {
-	sys, user := conversationTexts(body)
-	if sys == "" && user == "" {
-		return ""
-	}
-	if len(sys) <= 4096 && len(user) <= 4096 {
-		out, _ := json.Marshal([2]string{clip(sys, 4096), clip(user, 4096)})
-		return string(out)
-	}
-	digest := sha256.New()
-	digest.Write([]byte(sys))
-	digest.Write([]byte{0})
-	digest.Write([]byte(user))
-	out, _ := json.Marshal([3]string{clip(sys, 4096), clip(user, 4096), hex.EncodeToString(digest.Sum(nil))})
-	return string(out)
-}
-
 // conversationTexts extracts the first system/developer text and the first
 // user text across Chat, Messages, Responses and Gemini generate bodies.
 func conversationTexts(body map[string]any) (sys, user string) {
+	body = routingHistory(body)
 	if v, ok := body["system"]; ok {
 		sys = contentText(v)
 	}

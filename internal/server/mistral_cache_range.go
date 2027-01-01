@@ -174,7 +174,7 @@ func (s *Server) newCacheRangeRequest(cfg *config.Config, provider, model, scope
 		if !settings.Enabled {
 			return nil
 		}
-		stable := stableConversationFull(routingHistory(body))
+		stable := mistralStableConversation(body)
 		if stable == "" {
 			return nil
 		}
