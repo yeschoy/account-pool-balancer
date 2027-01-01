@@ -439,6 +439,11 @@ func (p *Pool) unavailableWithSnapLocked(cfg *config.Config, a config.Account, m
 	if a.RuntimeKey == "" {
 		return "no-key", nil, ""
 	}
+	if a.Provider == config.ProviderTencentCloudMaaS {
+		// TokenHub runs without local pool gating (no cooldown, quarantine,
+		// catalog, or quota rejection).
+		return "", nil, ""
+	}
 	var ocSnap *quota.Snapshot
 	if config.IsOpenCode(a.Provider) {
 		if !cfg.OpenCode.Enabled {
@@ -542,6 +547,7 @@ func (p *Pool) unavailableWithSnapLocked(cfg *config.Config, a config.Account, m
 		}
 		return "", snap, src // Public model discovery is not OpenDesign funding or proof of permission.
 	}
+
 	if !cfg.Routing.IgnoreCatalog && snap.NotEntitled(model, now) {
 		return "not-entitled", nil, "" // not on this account's plan
 	}
@@ -585,6 +591,9 @@ func (p *Pool) cooldownEndLocked(id, model, class string) time.Time {
 // limits are a's effective concurrency and RPM caps (0 = none): its own,
 // lowered by what the gateway said the membership allows.
 func (p *Pool) limitsLocked(a config.Account) (conc, rpm int) {
+	if a.Provider == config.ProviderTencentCloudMaaS {
+		return 0, 0
+	}
 	conc, rpm = a.MaxConc, a.MaxRPM
 	if st := p.states[a.ID]; st != nil {
 		if l := st.LearnedConcurrency; l > 0 && (conc == 0 || l < conc) {
@@ -648,6 +657,9 @@ func (p *Pool) healthLocked(id string, now time.Time) (rate float64, samples int
 // Recent-hour balancing always honors the configured health threshold. Other
 // strategies keep their opt-in filter, and insufficient samples remain unknown.
 func (p *Pool) healthExcludedLocked(cfg *config.Config, id string, now time.Time) bool {
+	if a, ok := cfg.Account(id); ok && a.Provider == config.ProviderTencentCloudMaaS {
+		return false
+	}
 	if !cfg.Routing.HealthFilter && cfg.Routing.Strategy != "least-requests-1h" {
 		return false
 	}

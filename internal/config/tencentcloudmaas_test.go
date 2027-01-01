@@ -32,6 +32,16 @@ func TestTencentCloudMaaSDefaultsAndInferenceBase(t *testing.T) {
 	if c.ForProvider(ProviderTencentCloudMaaS).Routing.Strategy != "least-connections" {
 		t.Fatalf("unexpected strategy: %q", c.ForProvider(ProviderTencentCloudMaaS).Routing.Strategy)
 	}
+	if c.ForProvider(ProviderTencentCloudMaaS).Routing.MaxBodyMB != 256 {
+		t.Fatalf("unexpected default maxBodyMB: %d", c.ForProvider(ProviderTencentCloudMaaS).Routing.MaxBodyMB)
+	}
+	tcRouting := c.ForProvider(ProviderTencentCloudMaaS).Routing
+	if !tcRouting.IgnoreCatalog || tcRouting.ConcurrencyWaitMs != 0 || tcRouting.HealthFilter || tcRouting.MinimumHealth != 0 || tcRouting.FirstEventSec != 600 || tcRouting.IdleSec != 3600 || tcRouting.RequestSec != 7200 {
+		t.Fatalf("unexpected unconstrained tencentcloudmaas routing defaults: %+v", tcRouting)
+	}
+	if c.ForProvider(ProviderTencentCloudMaaS).Quota.Enabled {
+		t.Fatal("expected Quota.Enabled default false for tencentcloudmaas")
+	}
 
 	// Standard /v1 serves both OpenAI and Anthropic on the same base.
 	if got := c.TencentCloudMaaS.InferenceBase("chat"); got != TencentCloudMaaSDefaultBase {

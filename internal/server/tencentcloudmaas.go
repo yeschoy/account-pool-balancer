@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -167,12 +168,44 @@ func (s *Server) tencentCloudMaaSOverviewFor(cfg *config.Config, views []account
 const tcmaasTransportPrefix = "\x00tcmaas:"
 
 func (s *Server) tcmaasHTTPClient(cfg *config.Config, proxy string) *http.Client {
-	r := cfg.TencentCloudMaaS.EffectiveRouting()
-	key := tcmaasTransportPrefix + strconv.Itoa(r.DirectMaxConns) + ":" + strconv.Itoa(r.ProxyMaxConns) + ":" + proxy
+	key := tcmaasTransportPrefix + "unbounded:" + proxy
 	return &http.Client{
-		Transport:     s.transportFor(proxy, r, key),
+		Transport:     s.tcmaasTransport(proxy, key),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+}
+
+func (s *Server) tcmaasTransport(proxyURL, key string) *http.Transport {
+	if t, ok := s.transports.Load(key); ok {
+		return t.(*http.Transport)
+	}
+	s.tmu.Lock()
+	defer s.tmu.Unlock()
+	if t, ok := s.transports.Load(key); ok {
+		return t.(*http.Transport)
+	}
+	t := &http.Transport{
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          2048,
+		MaxIdleConnsPerHost:   512,
+		MaxConnsPerHost:       0,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		DisableCompression:    true,
+		ReadBufferSize:        64 << 10,
+		WriteBufferSize:       64 << 10,
+	}
+	if proxyURL != "" {
+		u, err := url.Parse(proxyURL)
+		if err != nil {
+			t.Proxy = func(*http.Request) (*url.URL, error) { return nil, errors.New("invalid proxy URL") }
+		} else {
+			t.Proxy = http.ProxyURL(u)
+		}
+	}
+	s.transports.Store(key, t)
+	return t
 }
 
 // tencentCloudMaaSCachePlan holds the resolved session identity, secondary
@@ -373,20 +406,12 @@ func (s *Server) tencentCloudMaaSIdentity(cfg *config.Config, scope string, h ht
 		plan.promptCacheKey = rawCacheKey
 	case rawCacheKey != "":
 		// Header X-Prompt-Cache-Key / Prompt-Cache-Key or body.promptCacheKey.
-		if len(rawCacheKey) >= 8 {
-			plan.promptCacheKey = rawCacheKey
-		} else {
-			plan.promptCacheKey = prefix + s.fingerprint(scope, "tcmaas-ck", rawCacheKey)[:32]
-		}
+		plan.promptCacheKey = s.tcmaasSafeID(scope, "tcmaas-ck", prefix, rawCacheKey)
 	case rawSession != "":
 		// Claude Code / Codex / OpenCode / generic session header or metadata.
-		// Pass clean >=8-char IDs straight through so upstream sees the exact
-		// agent session ID; hash short degenerate values to prevent collisions.
-		if len(rawSession) >= 8 {
-			plan.promptCacheKey = rawSession
-		} else {
-			plan.promptCacheKey = prefix + s.fingerprint(scope, "tcmaas-sess", rawSession)[:32]
-		}
+		// Pass clean 8..128-char ASCII IDs straight through; hash degenerate,
+		// overlong, or non-ASCII values to avoid collisions and upstream rejections.
+		plan.promptCacheKey = s.tcmaasSafeID(scope, "tcmaas-sess", prefix, rawSession)
 		if plan.cacheHintSource == "none" {
 			plan.cacheHintSource = "session." + plan.ident.KeyType
 		}
@@ -409,16 +434,16 @@ func (s *Server) tencentCloudMaaSIdentity(cfg *config.Config, scope string, h ht
 	//  - When a parent session or previous_response_id chain won, force
 	//    X-Session-ID to match promptCacheKey so parent & sub-agents (and
 	//    Responses continuations) always land on the exact same inference node.
-	//  - Otherwise preserve a caller's explicit X-Session-ID (>=8 chars) when
-	//    present, or align with promptCacheKey.
+	//  - Otherwise preserve a caller's explicit X-Session-ID when safe
+	//    (8..128 ASCII chars without whitespace), or align with promptCacheKey.
 	alignToCacheKey := plan.ident.KeyType == "parent_session" || plan.ident.KeyType == "previous_response_id"
 	if !alignToCacheKey {
-		if callerSess, ok := validValue(headerValue(h, "X-Session-Id")); ok && len(callerSess) >= 8 {
-			plan.baseSessionID = callerSess
+		if callerSess, ok := validValue(headerValue(h, "X-Session-Id")); ok {
+			plan.baseSessionID = s.tcmaasSafeID(scope, "tcmaas-sess", prefix, callerSess)
 		}
 	}
 	if plan.baseSessionID == "" {
-		plan.baseSessionID = plan.promptCacheKey
+		plan.baseSessionID = s.tcmaasSafeID(scope, "tcmaas-ck-sess", prefix, plan.promptCacheKey)
 	}
 	if plan.baseSessionID != "" {
 		plan.sessionTrackKey = s.fingerprint(scope, "tcmaas-sgen", plan.baseSessionID)
@@ -435,6 +460,30 @@ func (s *Server) tencentCloudMaaSIdentity(cfg *config.Config, scope string, h ht
 		plan.cacheAffinity = s.fingerprint(scope, "tcmaas-cache:"+lookup(body, "model"), plan.promptCacheKey)
 	}
 	return plan
+}
+
+const tcmaasMaxSafeIDLen = 128
+
+func isTCMaaSSafeID(v string) bool {
+	if len(v) < 8 || len(v) > tcmaasMaxSafeIDLen {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] <= 0x20 || v[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) tcmaasSafeID(scope, tag, prefix, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if isTCMaaSSafeID(raw) {
+		return raw
+	}
+	return prefix + s.fingerprint(scope, tag, raw)[:32]
 }
 
 // Volatile timestamp patterns stripped ONLY from the synthetic fallback hash
@@ -588,6 +637,47 @@ func tcmaasExtractMultimodal(content any) string {
 	return b.String()
 }
 
+func tcmaasToolCallsAnchor(raw any) string {
+	list, ok := raw.([]any)
+	if !ok || len(list) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, it := range list {
+		if i >= 4 {
+			break
+		}
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fn, ok := m["function"].(map[string]any); ok {
+			name, _ := fn["name"].(string)
+			args, _ := fn["arguments"].(string)
+			if name != "" {
+				if b.Len() > 0 {
+					b.WriteByte(';')
+				}
+				b.WriteString("tool:")
+				b.WriteString(name)
+				if args != "" {
+					b.WriteByte(':')
+					b.WriteString(clip(args, 256))
+				}
+				continue
+			}
+		}
+		if name, _ := m["name"].(string); name != "" {
+			if b.Len() > 0 {
+				b.WriteByte(';')
+			}
+			b.WriteString("tool:")
+			b.WriteString(name)
+		}
+	}
+	return b.String()
+}
+
 // tcmaasContentAnchor returns a deterministic anchor combining text and any
 // multimodal descriptors in one message so image-only prompts or identical
 // text paired with distinct screenshots never collapse onto one cache key.
@@ -699,6 +789,8 @@ func tcmaasStableConversation(body map[string]any) string {
 					seenAssistant = true
 					if a, _ := tcmaasContentAnchor(m["content"]); a != "" {
 						firstAssistant = a
+					} else if tc := tcmaasToolCallsAnchor(m["tool_calls"]); tc != "" {
+						firstAssistant = tc
 					} else if name, _ := m["name"].(string); name != "" {
 						firstAssistant = "tool:" + name
 					}
@@ -769,7 +861,7 @@ func tcmaasStableConversation(body map[string]any) string {
 		return ""
 	}
 	sys := normalizeVolatileTimestamps(strings.Join(sysParts, "\n\x1e\n"))
-	user := strings.Join(userParts, "\n\x1e\n")
+	user := normalizeVolatileTimestamps(strings.Join(userParts, "\n\x1e\n"))
 
 	followUp := ""
 	if len(userParts) > 0 && !lastUserHasMedia && tcmaasIsGenericShortStarter(userParts[len(userParts)-1]) {

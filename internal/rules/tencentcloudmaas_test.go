@@ -10,6 +10,17 @@ func TestTencentCloudMaaSErrorAndRetryRules(t *testing.T) {
 	if err := ValidateErrorRules(errs); err != nil {
 		t.Fatalf("default error rules invalid: %v", err)
 	}
+	for _, r := range errs {
+		if r.Action == ActionCooldown {
+			t.Fatalf("default rule %s must not use cooldown", r.ID)
+		}
+		if r.Action == ActionHardQuarantine {
+			t.Fatalf("default rule %s must not use hard-quarantine", r.ID)
+		}
+		if r.DownstreamStatus != 0 {
+			t.Fatalf("default rule %s must not rewrite downstream status (got %d)", r.ID, r.DownstreamStatus)
+		}
+	}
 	retries := DefaultTencentCloudMaaSRetryRules()
 	if err := ValidateRetryRules(retries); err != nil {
 		t.Fatalf("default retry rules invalid: %v", err)
@@ -29,7 +40,7 @@ func TestTencentCloudMaaSErrorAndRetryRules(t *testing.T) {
 			status:     401,
 			body:       `{"error":{"code":"401002","message":"Invalid API key"}}`,
 			wantID:     "tencentcloudmaas-invalid-key",
-			wantAction: ActionHardQuarantine,
+			wantAction: ActionSwitchAccount,
 			wantScope:  ScopeAccount,
 		},
 		{
@@ -37,7 +48,7 @@ func TestTencentCloudMaaSErrorAndRetryRules(t *testing.T) {
 			status:     403,
 			body:       `{"error":{"code":"403004","message":"Insufficient balance"}}`,
 			wantID:     "tencentcloudmaas-insufficient-balance",
-			wantAction: ActionCooldown,
+			wantAction: ActionSwitchAccount,
 			wantScope:  ScopeAccount,
 		},
 		{
@@ -45,7 +56,7 @@ func TestTencentCloudMaaSErrorAndRetryRules(t *testing.T) {
 			status:     402,
 			body:       `{"error":{"code":"403004","message":"Insufficient balance"}}`,
 			wantID:     "tencentcloudmaas-insufficient-balance",
-			wantAction: ActionCooldown,
+			wantAction: ActionSwitchAccount,
 			wantScope:  ScopeAccount,
 		},
 		{
@@ -53,7 +64,7 @@ func TestTencentCloudMaaSErrorAndRetryRules(t *testing.T) {
 			status:     403,
 			body:       `{"error":{"code":"403003","message":"Account blocked"}}`,
 			wantID:     "tencentcloudmaas-account-blocked",
-			wantAction: ActionHardQuarantine,
+			wantAction: ActionSwitchAccount,
 			wantScope:  ScopeAccount,
 		},
 		{
@@ -61,7 +72,7 @@ func TestTencentCloudMaaSErrorAndRetryRules(t *testing.T) {
 			status:     403,
 			body:       `{"error":{"code":"403001","message":"Model access denied"}}`,
 			wantID:     "tencentcloudmaas-model-access-denied",
-			wantAction: ActionCooldown,
+			wantAction: ActionSwitchAccount,
 			wantScope:  ScopeModel,
 		},
 		{
@@ -69,7 +80,7 @@ func TestTencentCloudMaaSErrorAndRetryRules(t *testing.T) {
 			status:     429,
 			body:       `{"error":{"code":"429002","message":"RPM limit exceeded"}}`,
 			wantID:     "tencentcloudmaas-rate-limited",
-			wantAction: ActionCooldown,
+			wantAction: ActionSwitchAccount,
 			wantScope:  ScopeModel,
 		},
 		{
@@ -77,7 +88,7 @@ func TestTencentCloudMaaSErrorAndRetryRules(t *testing.T) {
 			status:     429,
 			body:       `{"error":{"code":"429004","message":"TPD limit exceeded"}}`,
 			wantID:     "tencentcloudmaas-tpd-limit",
-			wantAction: ActionCooldown,
+			wantAction: ActionSwitchAccount,
 			wantScope:  ScopeModel,
 		},
 		{
@@ -112,23 +123,24 @@ func TestTencentCloudMaaSErrorAndRetryRules(t *testing.T) {
 			status:     401,
 			body:       `{"error":{"code":"401007","message":"No free package"}}`,
 			wantID:     "tencentcloudmaas-model-unactivated",
-			wantAction: ActionCooldown,
+			wantAction: ActionSwitchAccount,
 			wantScope:  ScopeModel,
 		},
 		{
-			name:       "invalid endpoint 401006 even on HTTP 401 must not hard-quarantine",
+			name:       "invalid endpoint 401006 even on HTTP 401 must not hard-quarantine or cool down",
 			status:     401,
 			body:       `{"error":{"code":"401006","message":"Invalid endpoint"}}`,
 			wantID:     "tencentcloudmaas-model-not-found",
-			wantAction: ActionCooldown,
+			wantAction: ActionIgnore,
 			wantScope:  ScopeModel,
+			wantStop:   true,
 		},
 		{
 			name:       "upstream 502001",
 			status:     502,
 			body:       `{"error":{"code":"502001","message":"Upstream error"}}`,
 			wantID:     "tencentcloudmaas-server-error",
-			wantAction: ActionCooldown,
+			wantAction: ActionSwitchAccount,
 			wantScope:  ScopeAccount,
 		},
 	}
@@ -145,6 +157,38 @@ func TestTencentCloudMaaSErrorAndRetryRules(t *testing.T) {
 			stop := MatchRetry(retries, tc.status, tc.body, http.Header{}) != nil
 			if stop != tc.wantStop {
 				t.Fatalf("retry stop = %v, want %v", stop, tc.wantStop)
+			}
+		})
+	}
+
+	passthrough := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{
+			name:   "http 400 401006 service mismatch passes through without cooldown",
+			status: 400,
+			body:   `{"error":{"type":"invalid_request_error","code":"401006","message":"The service ID does not exist, or the model does not match the service."}}`,
+		},
+		{
+			name:   "http 400 400004 model not found passes through without cooldown",
+			status: 400,
+			body:   `{"error":{"type":"invalid_request_error","code":"400004","message":"Model not found"}}`,
+		},
+		{
+			name:   "http 404 model not found passes through without cooldown",
+			status: 404,
+			body:   `{"error":{"type":"invalid_request_error","code":"400004","message":"Model not found"}}`,
+		},
+	}
+	for _, tc := range passthrough {
+		t.Run(tc.name, func(t *testing.T) {
+			if r := MatchError(errs, tc.status, tc.body, http.Header{}); r != nil {
+				t.Fatalf("expected no error rule match (passthrough), got %+v", r)
+			}
+			if MatchRetry(retries, tc.status, tc.body, http.Header{}) == nil {
+				t.Fatalf("expected retry stop for status=%d body=%s", tc.status, tc.body)
 			}
 		})
 	}

@@ -625,13 +625,15 @@ func TestTencentCloudMaaSCamelAliasAndClaudeMetadataJSON(t *testing.T) {
 		t.Fatalf("goPrivateBody leaked promptCacheKey: %s", redacted)
 	}
 
-	// Conflicting promptCacheKey + prompt_cache_key must fail locally with 400.
+	// Conflicting promptCacheKey + prompt_cache_key passes straight through
+	// untouched instead of being rejected locally with 400.
 	e.resetCalls()
 	conflictBody := `{"model":"hy4-flash","promptCacheKey":"key-a-123456","prompt_cache_key":"key-b-123456","messages":[{"role":"user","content":"hi"}]}`
-	respBad, _ := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", conflictBody, nil)
-	if respBad.StatusCode != 400 || len(e.snapshot()) != 0 {
-		t.Fatalf("conflicting aliases expected 400 with 0 upstream calls, got %d (%d calls)", respBad.StatusCode, len(e.snapshot()))
+	respConflict, _ := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", conflictBody, nil)
+	if respConflict.StatusCode != 200 || len(e.snapshot()) != 1 || e.snapshot()[0].body != conflictBody {
+		t.Fatalf("conflicting aliases expected raw passthrough, got status=%d calls=%d", respConflict.StatusCode, len(e.snapshot()))
 	}
+	e.resetCalls()
 
 	// Claude Code JSON metadata.user_id with claude_session_id alias.
 	claudeJSON := `{"model":"hy4-flash","metadata":{"user_id":"{\"claude_session_id\":\"claude-json-sess-1234\"}"},"messages":[{"role":"user","content":"hi"}]}`
@@ -841,5 +843,329 @@ func TestTencentCloudMaaSAntiHomogenizationFallbackAndClientFamily(t *testing.T)
 	}
 	if rows[1]["clientFamily"] != "claude-code" {
 		t.Fatalf("expected claude_session_id JSON classified as claude-code, got %v", rows[1]["clientFamily"])
+	}
+}
+
+func TestTencentCloudMaaS400PassThroughNoCooldown(t *testing.T) {
+	e := newTCEnv(t)
+	// Keep only a single account to mirror production where a model cooldown
+	// previously turned every subsequent request into local 429 pool_cooling_down.
+	if _, err := e.s.cfg.Update(-1, func(c *config.Config) error {
+		c.Accounts = c.Accounts[:1]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const errBody = `{"error":{"type":"invalid_request_error","code":"401006","message":"The service ID does not exist, or the model does not match the service."}}`
+	e.mu.Lock()
+	e.handler = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(errBody))
+	}
+	e.mu.Unlock()
+
+	reqBody := `{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`
+	for i := 0; i < 2; i++ {
+		resp, out := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", reqBody, nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("call %d: status=%d, want 400 (body=%s)", i+1, resp.StatusCode, out)
+		}
+		if !strings.Contains(out, `"401006"`) {
+			t.Fatalf("call %d: expected upstream 401006 body passthrough, got %s", i+1, out)
+		}
+	}
+	if calls := e.snapshot(); len(calls) != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (no local cooldown / 429)", len(calls))
+	}
+
+	// Upstream 429 and 502 must also never cool down the account or model.
+	for _, tc := range []struct {
+		upStatus   int
+		upBody     string
+		wantStatus int
+	}{
+		{http.StatusTooManyRequests, `{"error":{"code":"429002","message":"RPM limit exceeded"}}`, http.StatusTooManyRequests},
+		{http.StatusBadGateway, `{"error":{"code":"502001","message":"Upstream error"}}`, http.StatusBadGateway},
+	} {
+		e.resetCalls()
+		e.mu.Lock()
+		e.handler = func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(tc.upStatus)
+			_, _ = w.Write([]byte(tc.upBody))
+		}
+		e.mu.Unlock()
+		for i := 0; i < 2; i++ {
+			resp, out := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", reqBody, nil)
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("upStatus=%d call %d: status=%d, want %d (body=%s)", tc.upStatus, i+1, resp.StatusCode, tc.wantStatus, out)
+			}
+			if strings.Contains(out, "pool_cooling_down") {
+				t.Fatalf("upStatus=%d call %d: unexpected local cooldown response: %s", tc.upStatus, i+1, out)
+			}
+		}
+		if calls := e.snapshot(); len(calls) != 2 {
+			t.Fatalf("upStatus=%d: upstream calls = %d, want 2 (no cooldown)", tc.upStatus, len(calls))
+		}
+	}
+}
+
+func TestTencentCloudMaaSDirectPassthroughNoPoolRestrictions(t *testing.T) {
+	e := newTCEnv(t)
+	if _, err := e.s.cfg.Update(-1, func(c *config.Config) error {
+		c.Accounts = c.Accounts[:1]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate the /v1/models catalog (contains only hy4-flash & deepseek-v3.2).
+	acct, _ := e.s.cfg.Get().Account("tc1")
+	if err := e.s.quota.RefreshNow(t.Context(), acct); err != nil {
+		t.Fatalf("RefreshNow failed: %v", err)
+	}
+
+	// 1. Unlisted model must bypass catalog gating (ignoreCatalog=true by default).
+	unlistedBody := `{"model":"ep-custom-new-model-999","messages":[{"role":"user","content":"hi"}]}`
+	resp, out := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", unlistedBody, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unlisted model rejected locally: status=%d body=%s", resp.StatusCode, out)
+	}
+
+	// 2. Non-chat /v1/* paths (e.g. /v1/embeddings) pass straight through.
+	e.resetCalls()
+	embBody := `{"model":"kinfra-text-embedding-001","input":"hello"}`
+	respEmb, outEmb := e.doAs(t, "downstream-tc-1", "/v1/embeddings", embBody, nil)
+	if respEmb.StatusCode != http.StatusOK {
+		t.Fatalf("/v1/embeddings status=%d body=%s", respEmb.StatusCode, outEmb)
+	}
+	if calls := e.snapshot(); len(calls) != 1 || calls[0].path != "/v1/embeddings" {
+		t.Fatalf("expected /v1/embeddings forwarded upstream, got %+v", calls)
+	}
+
+	// 3. Upstream 401/403/429 pass exact status, Retry-After, and JSON error body
+	//    verbatim (with secrets redacted), never quarantine, and never learn RPM/concurrency caps.
+	errCases := []struct {
+		name       string
+		status     int
+		retryAfter string
+		body       string
+		wantSubstr string
+	}{
+		{
+			name:       "401 invalid key never quarantines and preserves upstream body",
+			status:     http.StatusUnauthorized,
+			body:       `{"error":{"code":"401002","message":"Invalid API key sk-tcmaas-secret-key-1"}}`,
+			wantSubstr: `"401002"`,
+		},
+		{
+			name:       "403 account blocked never quarantines and preserves upstream body",
+			status:     http.StatusForbidden,
+			body:       `{"error":{"code":"403003","message":"Account blocked","message_zh":"账号已被禁用"}}`,
+			wantSubstr: `"403003"`,
+		},
+		{
+			name:       "429 preserves Retry-After and raw JSON without learning limits",
+			status:     http.StatusTooManyRequests,
+			retryAfter: "7",
+			body:       `{"error":{"code":"429002","message":"RPM limit exceeded 1/2 concurrent 1/2"}}`,
+			wantSubstr: `"429002"`,
+		},
+	}
+
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			e.resetCalls()
+			e.mu.Lock()
+			e.handler = func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}
+			e.mu.Unlock()
+
+			for i := 0; i < 2; i++ {
+				r, bodyStr := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", unlistedBody, nil)
+				if r.StatusCode != tc.status {
+					t.Fatalf("call %d: status=%d want %d (body=%s)", i+1, r.StatusCode, tc.status, bodyStr)
+				}
+				if !strings.Contains(bodyStr, tc.wantSubstr) {
+					t.Fatalf("call %d: expected %s in passthrough body, got %s", i+1, tc.wantSubstr, bodyStr)
+				}
+				if strings.Contains(bodyStr, "sk-tcmaas-secret-key-1") {
+					t.Fatalf("call %d: upstream key leaked in error body: %s", i+1, bodyStr)
+				}
+				if tc.retryAfter != "" && r.Header.Get("Retry-After") != tc.retryAfter {
+					t.Fatalf("call %d: Retry-After=%q want %q", i+1, r.Header.Get("Retry-After"), tc.retryAfter)
+				}
+			}
+			if calls := e.snapshot(); len(calls) != 2 {
+				t.Fatalf("expected 2 direct upstream calls (no quarantine/cooldown), got %d", len(calls))
+			}
+			v := e.s.pool.Views(e.s.cfg.Get())["tc1"]
+			if v.State != nil {
+				if v.State.HardQuarantined {
+					t.Fatal("account tc1 must not be hard-quarantined")
+				}
+				if v.State.LearnedConcurrency != 0 || v.State.LearnedRPM != 0 {
+					t.Fatalf("unexpected learned limits on TokenHub account: conc=%d rpm=%d", v.State.LearnedConcurrency, v.State.LearnedRPM)
+				}
+			}
+		})
+	}
+
+	// 4. Even if maxConcurrent/maxRpm/healthFilter/cooldown/quarantine are set on a
+	//    TokenHub account, requests are never rate-limited or blocked locally.
+	e.mu.Lock()
+	e.handler = nil
+	e.mu.Unlock()
+	if _, err := e.s.cfg.Update(-1, func(c *config.Config) error {
+		c.Accounts[0].MaxConc = 1
+		c.Accounts[0].MaxRPM = 1
+		r := c.TencentCloudMaaS.EffectiveRouting()
+		r.HealthFilter = true
+		r.MinimumHealth = 1
+		c.TencentCloudMaaS.Routing = &r
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.pool.Cooldown("tc1", "", time.Now().Add(time.Hour), 429, "manual", "manual")
+	e.s.pool.Quarantine("tc1", 401, "manual", "manual")
+	for i := 0; i < 3; i++ {
+		r, bodyStr := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", unlistedBody, nil)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("call %d blocked despite TokenHub unlimited mode: status=%d body=%s", i+1, r.StatusCode, bodyStr)
+		}
+	}
+	if tr, ok := e.s.tcmaasHTTPClient(e.s.cfg.Get(), "").Transport.(*http.Transport); !ok || tr.MaxConnsPerHost != 0 {
+		t.Fatalf("expected unbounded MaxConnsPerHost=0 on tcmaasHTTPClient, got %#v", tr)
+	}
+
+	// 5. Non-JSON POST bodies (e.g. multipart /v1/audio/transcriptions) pass
+	//    straight through untouched without local 400 invalid_json rejection.
+	e.resetCalls()
+	rawMultipart := "--boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--boundary--\r\n"
+	rMulti, outMulti := e.doAs(t, "downstream-tc-1", "/v1/audio/transcriptions", rawMultipart, map[string]string{
+		"Content-Type": "multipart/form-data; boundary=boundary",
+		"X-Session-Id": "audio-sess-123456",
+	})
+	if rMulti.StatusCode != http.StatusOK {
+		t.Fatalf("non-JSON multipart POST rejected: status=%d body=%s", rMulti.StatusCode, outMulti)
+	}
+	if calls := e.snapshot(); len(calls) != 1 || calls[0].path != "/v1/audio/transcriptions" || calls[0].body != rawMultipart || calls[0].sessionID != "audio-sess-123456" {
+		t.Fatalf("non-JSON multipart POST altered or not forwarded: %+v", calls)
+	}
+}
+
+func TestTencentCloudMaaSRefinements(t *testing.T) {
+	e := newTCEnv(t)
+
+	// 1. Volatile timestamps in user messages are normalized for hashing only
+	//    while forwarded bytes remain untouched.
+	u1 := `{"model":"hy4-flash","messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"今天是2027年1月2日 10:00:01，请帮我分析日志"}]}`
+	u2 := `{"model":"hy4-flash","messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"今天是2027年1月2日 10:05:30，请帮我分析日志"},{"role":"assistant","content":"好的"},{"role":"user","content":"再看看错误分布"}]}`
+	if r, out := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", u1, nil); r.StatusCode != 200 {
+		t.Fatalf("u1 status=%d body=%s", r.StatusCode, out)
+	}
+	if r, out := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", u2, nil); r.StatusCode != 200 {
+		t.Fatalf("u2 status=%d body=%s", r.StatusCode, out)
+	}
+	ucalls := e.snapshot()
+	uk1, _ := extractJSONField(t, ucalls[0].body, "prompt_cache_key")
+	uk2, _ := extractJSONField(t, ucalls[1].body, "prompt_cache_key")
+	if uk1 == "" || uk1 != uk2 {
+		t.Fatalf("user timestamp busted synthetic key: %q vs %q", uk1, uk2)
+	}
+	if !strings.Contains(ucalls[0].body, "10:00:01") || !strings.Contains(ucalls[1].body, "10:05:30") {
+		t.Fatal("user timestamp normalization mutated forwarded bytes")
+	}
+
+	// Verify cacheKeyHash is logged (12-char hex), identical across both turns, and never leaks raw key.
+	rows := goLogRows(t, e.s, "requests", map[string]string{"provider": config.ProviderTencentCloudMaaS}, 2)
+	h0, _ := rows[0]["cacheKeyHash"].(string)
+	h1, _ := rows[1]["cacheKeyHash"].(string)
+	if len(h0) != 12 || h0 != h1 || h0 == uk1 {
+		t.Fatalf("unexpected cacheKeyHash: h0=%q h1=%q raw=%q", h0, h1, uk1)
+	}
+
+	// 2. OpenAI assistant tool_calls-only (content:null) turn 1 separates parallel
+	//    generic-opener conversations on turn 2.
+	e.resetCalls()
+	tcA := `{"model":"hy4-flash","messages":[{"role":"system","content":"Agent"},{"role":"user","content":"继续"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}]}`
+	tcB := `{"model":"hy4-flash","messages":[{"role":"system","content":"Agent"},{"role":"user","content":"继续"},{"role":"assistant","content":null,"tool_calls":[{"id":"c2","type":"function","function":{"name":"run_sql","arguments":"{\"q\":\"select 1\"}"}}]}]}`
+	if r, out := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", tcA, nil); r.StatusCode != 200 {
+		t.Fatalf("tcA status=%d body=%s", r.StatusCode, out)
+	}
+	if r, out := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", tcB, nil); r.StatusCode != 200 {
+		t.Fatalf("tcB status=%d body=%s", r.StatusCode, out)
+	}
+	tcalls := e.snapshot()
+	tckA, _ := extractJSONField(t, tcalls[0].body, "prompt_cache_key")
+	tckB, _ := extractJSONField(t, tcalls[1].body, "prompt_cache_key")
+	if tckA == "" || tckA == tckB {
+		t.Fatalf("tool_calls-only assistant turns collided on %q", tckA)
+	}
+
+	// 3. Overlong (>128 chars) or unsafe (spaces/non-ASCII) X-Session-Id is hashed
+	//    to safe conv-<32hex> for both prompt_cache_key and X-Session-ID.
+	e.resetCalls()
+	longID := strings.Repeat("a", 200)
+	unsafeID := "session with spaces 中文 1234"
+	for _, badSess := range []string{longID, unsafeID} {
+		r, out := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", u1, map[string]string{"X-Session-Id": badSess})
+		if r.StatusCode != 200 {
+			t.Fatalf("badSess status=%d body=%s", r.StatusCode, out)
+		}
+	}
+	scalls := e.snapshot()
+	for i, c := range scalls {
+		ck, _ := extractJSONField(t, c.body, "prompt_cache_key")
+		if !strings.HasPrefix(ck, "conv-") || len(ck) > 64 || c.sessionID != ck {
+			t.Fatalf("call %d unsafe session id not hashed safely: ck=%q session=%q", i, ck, c.sessionID)
+		}
+	}
+
+	// 4. Non-POST methods (GET/DELETE /v1/responses/{id}) pass straight through
+	//    with exact method, path, query, and X-Session-ID; browser UA gets no Sec-Ch-Ua.
+	var seenMethod, seenPath, seenQuery, seenSecCH string
+	var mu sync.Mutex
+	e.mu.Lock()
+	e.handler = func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenMethod, seenPath, seenQuery, seenSecCH = r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Sec-Ch-Ua")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_123","status":"completed"}`))
+	}
+	e.mu.Unlock()
+
+	for _, m := range []string{http.MethodGet, http.MethodDelete} {
+		req, _ := http.NewRequest(m, e.front.URL+"/v1/responses/resp_123?include=usage", nil)
+		req.Header.Set("Authorization", "Bearer downstream-tc-1")
+		req.Header.Set("X-Session-Id", "resp-sess-123456")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s /v1/responses/resp_123 status=%d want 200", m, resp.StatusCode)
+		}
+		mu.Lock()
+		gotM, gotP, gotQ, gotCH := seenMethod, seenPath, seenQuery, seenSecCH
+		mu.Unlock()
+		if gotM != m || gotP != "/v1/responses/resp_123" || gotQ != "include=usage" {
+			t.Fatalf("non-POST forwarding mismatch: method=%q path=%q query=%q", gotM, gotP, gotQ)
+		}
+		if gotCH != "" {
+			t.Fatalf("unexpected Sec-Ch-Ua injected on TokenHub: %q", gotCH)
+		}
 	}
 }

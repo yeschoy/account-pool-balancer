@@ -79,6 +79,7 @@ type requestLog struct {
 	Switched            bool                `json:"switched"`
 	ClientFamily        string              `json:"clientFamily,omitempty"`
 	CacheHintSource     string              `json:"cacheHintSource,omitempty"`
+	CacheKeyHash        string              `json:"cacheKeyHash,omitempty"`
 	CacheAffinityResult string              `json:"cacheAffinityResult,omitempty"`
 	CacheControl        bool                `json:"cacheControl,omitempty"`
 	EgressStatus        string              `json:"egressStatus,omitempty"`
@@ -413,9 +414,9 @@ func poolPathOK(provider, path string) bool {
 		// listing is a real catalogue endpoint and is served too.
 		return path == "/v1/chat/completions" || path == "/v1/messages" || path == "/v1/models"
 	case config.ProviderTencentCloudMaaS:
-		// Tencent Cloud TokenHub natively serves Chat Completions, Responses,
-		// Anthropic Messages, and Models (product/1300/78941).
-		return path == "/v1/chat/completions" || path == "/v1/responses" || path == "/v1/messages" || path == "/v1/models"
+		// Pass all /v1/* paths through to TokenHub (chat, responses, messages,
+		// embeddings, images, audio, models, etc.) without local path gating.
+		return true
 	case config.ProviderPerch:
 		return perchPath(path)
 	case config.ProviderRiver:
@@ -473,6 +474,11 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodPost {
+		cfg := s.cfg.Get()
+		if ck, ok := s.authClient(cfg, r); ok && keyPool(cfg, ck) == config.ProviderTencentCloudMaaS {
+			s.handleProxy(w, r)
+			return
+		}
 		writeLocalError(w, "openai", http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "method not allowed", 0)
 		return
 	}
@@ -848,23 +854,38 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		finish(499, "client_cancelled")
 		return
 	}
-	obj, err := parseRoutingBodyWithHistory(body, rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider), !config.IsMistralFamily(rec.Provider) && rec.Provider != config.ProviderOpenCodeGo && rec.Provider != config.ProviderTencentCloudMaaS)
+	tcmaasJSONBody := true
+	var obj map[string]any
+	if rec.Provider == config.ProviderTencentCloudMaaS && r.Method != http.MethodPost && len(body) == 0 {
+		tcmaasJSONBody = false
+		obj = map[string]any{}
+		err = nil
+	} else {
+		obj, err = parseRoutingBodyWithHistory(body, rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider), !config.IsMistralFamily(rec.Provider) && rec.Provider != config.ProviderOpenCodeGo && rec.Provider != config.ProviderTencentCloudMaaS)
+	}
 	if err != nil {
-		if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
-			redactionObject, _ := parseRequestBody(body) // identity removal only; never used for admission
-			detailIdentities = thIdentityValues(r.Header, redactionObject, cfg.Routing.SessionHeaders)
-			if config.IsMistralFamily(rec.Provider) {
-				detailIdentities = append(detailIdentities, mistralClaudeIdentityValues(redactionObject)...)
+		if rec.Provider == config.ProviderTencentCloudMaaS {
+			// Pass non-JSON bodies (e.g. multipart audio uploads) straight through
+			// without local 400 rejection; skip JSON prompt_cache_key injection.
+			tcmaasJSONBody = false
+			obj = map[string]any{}
+		} else {
+			if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
+				redactionObject, _ := parseRequestBody(body) // identity removal only; never used for admission
+				detailIdentities = thIdentityValues(r.Header, redactionObject, cfg.Routing.SessionHeaders)
+				if config.IsMistralFamily(rec.Provider) {
+					detailIdentities = append(detailIdentities, mistralClaudeIdentityValues(redactionObject)...)
+				}
 			}
+			rec.ErrorCategory = "request"
+			message := "request body must be a JSON object"
+			if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
+				message = "request body must be valid JSON with at most one lowercase model field"
+			}
+			writeLocalError(w, proto, http.StatusBadRequest, "invalid_request_error", "invalid_json", message, 0)
+			finish(http.StatusBadRequest, "failed")
+			return
 		}
-		rec.ErrorCategory = "request"
-		message := "request body must be a JSON object"
-		if rec.Provider == config.ProviderTokenHarbor || config.IsMistralFamily(rec.Provider) || config.NativeGateway(rec.Provider) {
-			message = "request body must be valid JSON with at most one lowercase model field"
-		}
-		writeLocalError(w, proto, http.StatusBadRequest, "invalid_request_error", "invalid_json", message, 0)
-		finish(http.StatusBadRequest, "failed")
-		return
 	}
 	if messagesMetadata != nil {
 		// Never sent upstream, but it names the Claude session.
@@ -895,19 +916,14 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		body = prepared
 	}
-	if rec.Provider == config.ProviderTencentCloudMaaS {
+	if rec.Provider == config.ProviderTencentCloudMaaS && tcmaasJSONBody {
 		if _, hasAlias := obj["promptCacheKey"]; hasAlias {
-			prepared, aliasErr := normalizeTencentCloudCacheAlias(body, r.URL.Path)
-			if aliasErr == nil && !bytes.Equal(prepared, body) {
-				obj, aliasErr = parseRoutingBodyWithHistory(prepared, false, false)
+			if prepared, aliasErr := normalizeTencentCloudCacheAlias(body, r.URL.Path); aliasErr == nil && !bytes.Equal(prepared, body) {
+				if parsed, parseErr := parseRoutingBodyWithHistory(prepared, false, false); parseErr == nil {
+					obj = parsed
+					body = prepared
+				}
 			}
-			if aliasErr != nil {
-				rec.ErrorCategory = "request"
-				writeLocalError(w, proto, 400, "invalid_request_error", "invalid_request", aliasErr.Error(), 0)
-				finish(400, "failed")
-				return
-			}
-			body = prepared
 		}
 	}
 	if rec.Provider == config.ProviderDeploy && r.URL.Path == "/v1/chat/completions" {
@@ -1003,10 +1019,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	} else if rec.Provider == config.ProviderTencentCloudMaaS {
 		tcPlan := s.tencentCloudMaaSIdentity(cfg, identityScope, r.Header, obj, rid)
 		ident, cacheAffinity, rec.CacheHintSource = tcPlan.ident, tcPlan.cacheAffinity, tcPlan.cacheHintSource
+		if tcPlan.promptCacheKey != "" {
+			rec.CacheKeyHash = s.fingerprint(identityScope, "tcmaas-cklog", tcPlan.promptCacheKey)[:12]
+		}
 		tcmaasSessionTrackKey, tcmaasBaseSessionID = tcPlan.sessionTrackKey, tcPlan.baseSessionID
 		rec.ClientFamily = goClientFamily(r.Header, obj)
 		rec.CacheControl = bytes.Contains(body, []byte(`"cache_control"`))
-		if cfg.TencentCloudMaaS.EffectiveInjectPromptCacheKey() && !tcPlan.hasBodyCacheKey && tcPlan.promptCacheKey != "" {
+		if tcmaasJSONBody && cfg.TencentCloudMaaS.EffectiveInjectPromptCacheKey() && !tcPlan.hasBodyCacheKey && tcPlan.promptCacheKey != "" {
 			if r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/responses" || (r.URL.Path == "/v1/messages" && cfg.TencentCloudMaaS.InjectPromptCacheKeyOnMessages) {
 				body = injectTencentCloudPromptCacheKey(body, tcPlan.promptCacheKey)
 			}
@@ -1370,7 +1389,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		att.Action, att.RuleID = ev.action, ev.ruleID
 		rec.Attempts = append(rec.Attempts, att)
 		last = res
-		if !config.IsOpenCode(rec.Provider) && rec.Provider != config.ProviderTokenHarbor && !config.IsMistralFamily(rec.Provider) && !config.NativeGateway(rec.Provider) && res.status == http.StatusBadRequest && strippedTools < 3 {
+		if !config.IsOpenCode(rec.Provider) && rec.Provider != config.ProviderTokenHarbor && rec.Provider != config.ProviderTencentCloudMaaS && !config.IsMistralFamily(rec.Provider) && !config.NativeGateway(rec.Provider) && res.status == http.StatusBadRequest && strippedTools < 3 {
 			// the upstream refuses a hosted tool (e.g. web_search) on this route:
 			// drop that tool type and ask the same account again
 			if nb, ok := stripUnsupportedTool(body, res.body); ok {
@@ -1565,8 +1584,10 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 			el.RetryRuleID, el.RetryDecision = retry.ID, retry.Decision
 		}
 		rule := rules.MatchError(errRules, st, ruleText, res.header)
-		if c, r := membershipLimits(matchText); c > 0 || r > 0 {
-			s.pool.Learn(acct.ID, c, r)
+		if acct.Provider != config.ProviderTencentCloudMaaS {
+			if c, r := membershipLimits(matchText); c > 0 || r > 0 {
+				s.pool.Learn(acct.ID, c, r)
+			}
 		}
 		if rule == nil {
 			if st >= 400 && st < 500 && st != 401 && st != 402 && st != 403 && st != 429 {
@@ -1765,6 +1786,14 @@ func (s *Server) writeFailure(w http.ResponseWriter, cfg *config.Config, proto, 
 	case res.terminal == "network" || res.terminal == "proxy":
 		writeLocalError(w, proto, http.StatusBadGateway, "api_error", "upstream_connection_failed", "upstream connection failed", 0)
 		return http.StatusBadGateway
+	case provider == config.ProviderTencentCloudMaaS && (res.terminal == "upstream_http" || res.terminal == "upstream_envelope") && st > 0:
+		// TokenHub acts as a direct passthrough proxy: preserve the exact
+		// upstream status code, Retry-After header, and JSON error body.
+		if res.header != nil {
+			if hint := res.header.Get("Retry-After"); hint != "" {
+				w.Header().Set("Retry-After", hint)
+			}
+		}
 	case res.wrapped:
 		// pass the deterministic request error through
 	case res.downstreamStatus != 0:
@@ -2073,7 +2102,15 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	if acct.Provider != config.ProviderTokenHarbor && acct.Provider != config.ProviderTencentCloudMaaS && !config.IsMistralFamily(acct.Provider) && !config.NativeGateway(acct.Provider) && !config.IsOpenCode(acct.Provider) {
 		body = s.upstreamBody(cfg, acct.ID, rec.Model, body)
 	}
-	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(actx, trace), http.MethodPost, target, bytes.NewReader(body))
+	method := http.MethodPost
+	if acct.Provider == config.ProviderTencentCloudMaaS && r.Method != "" {
+		method = r.Method
+	}
+	var reqBodyReader io.Reader
+	if len(body) > 0 || (method != http.MethodGet && method != http.MethodDelete && method != http.MethodHead) {
+		reqBodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(actx, trace), method, target, reqBodyReader)
 	if err != nil {
 		res.kind, res.status, res.terminal, res.category = outFailed, http.StatusBadGateway, "network", "network"
 		return res
@@ -2091,7 +2128,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 	// which is a stronger signal than an honest library name. Only a browser
 	// User-Agent is completed this way: Codex, Claude Code and OpenCode send
 	// their own product strings and must keep them untouched.
-	if acct.Provider != config.ProviderOllama && acct.Provider != config.ProviderFactory {
+	if acct.Provider != config.ProviderOllama && acct.Provider != config.ProviderFactory && acct.Provider != config.ProviderTencentCloudMaaS {
 		completeBrowserHints(req.Header)
 	}
 	if acct.Provider == config.ProviderTokenHarbor {
