@@ -45,6 +45,17 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
 记录保留。清理前核对绝对路径，不触碰线上数据；仍需保留的临时产物登记
 `_tmp_artifacts.md`。清理不得省略备份与回退保护。
 
+## TokenHub 独立容器纯透传网关与缓存键加固上线（2027-01-01 17:31 UTC，9c655da）
+
+- 目标服务：独立容器 `tokenhub-balancer`（`/home/ubuntu/project/tokenhub-balancer`，宿主机 `127.0.0.1:8792 -> 8790`，内网 `http://tokenhub-balancer:8790`）；主服务 `account-pool-balancer`（`release-775b53f-20261231T134021Z`）保持原样未触碰。
+- 入库：`9c655da`（基于 `d94d730`）：将 `tencentcloudmaas` 转为仅负责 `prompt_cache_key` + `X-Session-ID` 生成与对齐的纯透传网关，禁用号池冷却/硬隔离/并发与 RPM 限制/目录与额度拦截/浏览器头补全/本地错误改写与 400 拦截，使用无上限连接池（`MaxConnsPerHost: 0`）；并落地 6 项加固——`user` 首轮易变时间戳哈希归一化（不改透传字节）、OpenAI `assistant` 纯 `tool_calls` 首轮锚点、自动提取会话/缓存键 8..128 安全 ASCII 长度字符保护（超长或非法字符统一哈希对齐 `prompt_cache_key` 与 `X-Session-ID`）、请求日志脱敏 `cacheKeyHash`（12 位 HMAC 前缀）、`/v1/*` 非 POST 方法（如 `GET`/`DELETE /v1/responses/{id}`）及非 JSON 请求体原样透传、消除别名冲突本地 400 与 `Sec-Ch-Ua` 注入。隔离归档快照通过全仓 `go vet ./...` 与 `config`/`pool`/`rules`/`TestTencentCloudMaaS*`（16 组）`-race` 单测。
+- 预检：线上 `tokenhub-balancer:release-d94d730-passthrough-20270101T150150Z`（healthy、0 重启、1000:1000），磁盘余 301G；`account-pool-balancer` 与 `new-api` 均 healthy。
+- 构建：`git archive 9c655da`（3,394,092 字节，SHA256 前16位 `6fc6ed45ac8273dd`）经 rsync 上传（31 秒，SHA256 一致）→ `/tmp/th-src-9c655da-20270101T172955Z`；耗时 **8.08 秒**（层缓存命中）构建 `tokenhub-balancer:release-9c655da-20270101T172955Z`（`sha256:c745e82d7924…`，revision `9c655da`）。旧镜像保留为 `tokenhub-balancer:rollback-20270101T172955Z`。
+- 切换（在 `/home/ubuntu/project/tokenhub-balancer` 执行）：停旧并完成一致备份（`data.tgz` 129,283 字节，SHA256 前16位 `5eebf67458cf58f1`，`gzip -t` 通过，另存 `docker-compose.yml`/`config.json`）存 `/home/ubuntu/backups/tokenhub-balancer/20270101T172955Z-9c655da/`（0700）；仅更新 `docker-compose.yml` 镜像行并 `docker compose up -d --no-build --no-deps tokenhub-balancer`。宿主机首次健康停机约 **0.74 秒**，Docker healthy 确认耗时 **30.80 秒**。
+- 验收：0 重启、1000:1000、`Memory=6GiB`、`init=true`、Healthcheck 存在、revision `9c655da`；宿主机 `http://127.0.0.1:8792/healthz` 与 `new-api` 内网 `http://tokenhub-balancer:8790/healthz` 均返回 `{"ok":true}`；`config.json` SHA256 与备份完全一致（`eb314320cd329333`）；启动日志干净；`account-pool-balancer` 未受影响（Up 28 hours healthy）。
+- 回退：`docker-compose.yml` 镜像行改回 `tokenhub-balancer:rollback-20270101T172955Z` 后在 `/home/ubuntu/project/tokenhub-balancer` 执行 `docker compose up -d --no-build --no-deps tokenhub-balancer`；不自动用旧 data 覆盖上线后写入。
+- 产物清理：已自动清理本地 `/tmp/th-9c655da-20270101T172955Z.tar.gz` 及服务器 `/tmp/th-9c655da-20270101T172955Z.tar.gz`、`/tmp/th-src-9c655da-20270101T172955Z`、`/tmp/th-build-9c655da-20270101T172955Z.log`；保留正式备份、回退镜像与运行镜像。
+
 ## Mistral Reasoning Chat chat_template_kwargs 422 修复（2026-12-31 13:42 UTC，775b53f）
 
 - 现场：2026-12-31 12:22:34–13:33:53 UTC Mistral 池出现 796 次上游 422（`provider=mistral`、`model=deepseek-v4-1-flash-1017`、`clientKeyName=newapi`、`path=/v1/chat/completions`），上游返回 `{"object":"error","message":"chat_template_kwargs: Extra inputs are not permitted","type":"invalid_request_invalid_args","param":"chat_template_kwargs","code":"3051","raw_status_code":422}`。根因是下游 vLLM/SGLang 兼容客户端发送根级 `chat_template_kwargs`，而 `adaptMistralReasoningParameters` 仅消费根级 `thinking` 和 `enable_thinking`。
