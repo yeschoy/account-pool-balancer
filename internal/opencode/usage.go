@@ -49,6 +49,10 @@ type State struct {
 	UsageAt         time.Time        `json:"usageAt,omitzero"`
 	CheckedAt       time.Time        `json:"checkedAt,omitzero"`
 	UsageError      string           `json:"usageError,omitempty"`
+	Banned          bool             `json:"banned,omitempty"`
+	BannedAt        time.Time        `json:"bannedAt,omitzero"`
+	BanStatus       int              `json:"banStatus,omitempty"`
+	BanCode         string           `json:"banCode,omitempty"`
 }
 
 func (s *State) Clone() *State {
@@ -68,8 +72,11 @@ func (s *State) Clone() *State {
 	}
 	return &c
 }
+func (s *State) IsBanned() bool {
+	return s != nil && s.Banned
+}
 func (s *State) Fresh(now time.Time, ttl time.Duration) bool {
-	return s != nil && s.UsageError == "" && !s.UsageAt.IsZero() && now.Sub(s.UsageAt) < ttl
+	return s != nil && !s.Banned && s.UsageError == "" && !s.UsageAt.IsZero() && now.Sub(s.UsageAt) < ttl
 }
 func (s *State) Exhausted(now time.Time, ttl time.Duration) bool {
 	if !s.Fresh(now, ttl) {

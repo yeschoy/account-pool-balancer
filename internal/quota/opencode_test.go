@@ -222,3 +222,87 @@ func TestOpenCodeGoQuotaPollingRespectsIndependentConfigAndInterval(t *testing.T
 		t.Fatalf("opencode-go polled despite goQuota.enabled=false: calls=%d", usageCalls.Load())
 	}
 }
+
+func TestOpenCodeGoBanDetectionAndRecovery(t *testing.T) {
+	var mode atomic.Int32 // 0 = usage 403 banned, 1 = usage 500 transient, 2 = 200 ok, 3 = models 403 suspended
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			if mode.Load() == 3 {
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `{"error":{"code":"account_suspended","message":"account has been suspended"}}`)
+				return
+			}
+			fmt.Fprint(w, `{"data":[{"id":"m1"}]}`)
+		case "/cap":
+			fmt.Fprint(w, `{"opencode-go":{"npm":"@ai-sdk/openai-compatible","models":{"m1":{}}}}`)
+		case "/v1/usage":
+			switch mode.Load() {
+			case 0:
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `{"error":{"code":"account_banned","message":"Your account has been banned"}}`)
+			case 1:
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprint(w, `upstream error`)
+			default:
+				fmt.Fprint(w, `{"usage":{"rolling":{"status":"ok","percent":5,"resetsAt":"2099-01-01T00:00:00Z"},"weekly":{"status":"ok","percent":10,"resetsAt":"2099-02-01T00:00:00Z"},"monthly":{"status":"ok","percent":20,"resetsAt":"2099-03-01T00:00:00Z"}}}`)
+			}
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer up.Close()
+
+	c := config.Default()
+	c.OpenCode.Enabled = true
+	c.OpenCode.GoBase = up.URL + "/v1"
+	c.OpenCode.CapabilitiesURL = up.URL + "/cap"
+	c.Accounts = []config.Account{{ID: "go1", Provider: config.ProviderOpenCodeGo, RuntimeKey: "go-key-1234", Enabled: true}}
+	if err := c.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPoller(func() *config.Config { return c }, func(string) *http.Client { return up.Client() })
+	ctx := context.Background()
+
+	// 1. /v1/usage returns 403 account_banned -> snapshot marked Banned with backoff >= 30m.
+	mode.Store(0)
+	_ = p.RefreshNow(ctx, c.Accounts[0])
+	snap := p.View("go1")
+	if snap == nil || snap.OpenCode == nil || !snap.OpenCode.Banned || snap.OpenCode.BanCode != "account_banned" || snap.OpenCode.BanStatus != 403 {
+		t.Fatalf("expected OpenCode.Banned from /v1/usage 403, got %+v", snap)
+	}
+	if time.Until(snap.NextAt) < 25*time.Minute {
+		t.Fatalf("expected >=30m backoff for banned account, got %v", time.Until(snap.NextAt))
+	}
+
+	// 2. Subsequent transient 500 must NOT erase Banned.
+	mode.Store(1)
+	_ = p.RefreshNow(ctx, c.Accounts[0])
+	snap = p.View("go1")
+	if snap == nil || snap.OpenCode == nil || !snap.OpenCode.Banned {
+		t.Fatalf("transient 500 erased confirmed ban: %+v", snap)
+	}
+
+	// 3. Subsequent fresh 200 OK clears Banned.
+	mode.Store(2)
+	if err := p.RefreshNow(ctx, c.Accounts[0]); err != nil {
+		t.Fatalf("expected 200 recovery to succeed: %v", err)
+	}
+	snap = p.View("go1")
+	if snap == nil || snap.OpenCode == nil || snap.OpenCode.Banned {
+		t.Fatalf("200 OK did not clear ban: %+v", snap)
+	}
+
+	// 4. /v1/models returning 403 account_suspended marks Banned; ClearOpenCodeBan clears it.
+	mode.Store(3)
+	_ = p.RefreshNow(ctx, c.Accounts[0])
+	snap = p.View("go1")
+	if snap == nil || snap.OpenCode == nil || !snap.OpenCode.Banned || snap.OpenCode.BanCode != "account_suspended" {
+		t.Fatalf("expected OpenCode.Banned from /v1/models 403, got %+v", snap)
+	}
+	p.ClearOpenCodeBan("go1")
+	snap = p.View("go1")
+	if snap == nil || snap.OpenCode == nil || snap.OpenCode.Banned {
+		t.Fatalf("ClearOpenCodeBan did not clear ban: %+v", snap)
+	}
+}

@@ -50,13 +50,31 @@ func (p *Poller) fetchOpenCodeForce(ctx context.Context, cfg *config.Config, a c
 	}
 	ttl := time.Duration(cfg.OpenCode.RefreshSec) * time.Second
 	var partErr error
+	var sawBan bool
+	var catalogOK, usageOK bool
+	recordBan := func(status int, code string) {
+		sawBan = true
+		state.Banned = true
+		state.BannedAt = now
+		state.BanStatus = status
+		state.BanCode = code
+	}
 	if force || s.CatalogAt.IsZero() || now.Sub(s.CatalogAt) >= ttl {
 		c, err := FetchCatalogFull(ctx, client, cfg.RuntimeBase(a), a.RuntimeKey, a.ID)
 		if err != nil {
 			s.CatalogError = err.Error()
 			partErr = err
+			var he *HTTPError
+			if errors.As(err, &he) && (he.OpenCodeBanned || he.OwnerBanned) {
+				code := he.OpenCodeBanCode
+				if code == "" {
+					code = "account_banned"
+				}
+				recordBan(he.Status, code)
+			}
 		} else {
 			applyCatalog(s, c, now)
+			catalogOK = true
 		}
 	}
 	if force || state.ModelsAt.IsZero() || now.Sub(state.ModelsAt) >= ttl {
@@ -95,14 +113,32 @@ func (p *Poller) fetchOpenCodeForce(ctx context.Context, cfg *config.Config, a c
 		if err != nil {
 			state.UsageError = err.Error()
 			partErr = err
+			var he *opencode.HTTPError
+			if errors.As(err, &he) && he.Banned {
+				recordBan(he.Status, he.BanCode)
+			}
 		} else {
 			state.Usage, state.UsageAt, state.UsageError = u, now, ""
+			usageOK = true
 		}
+	}
+	// A transient error must not erase a prior confirmed ban; only fresh 200
+	// responses from upstream (or credential source rotation) clear it.
+	if state.Banned && !sawBan && partErr == nil && (a.Provider != config.ProviderOpenCodeGo && catalogOK || a.Provider == config.ProviderOpenCodeGo && usageOK) {
+		state.Banned, state.BannedAt, state.BanStatus, state.BanCode = false, time.Time{}, 0, ""
 	}
 	if partErr != nil {
 		s.LastError, s.LastErrorAt = partErr.Error(), now
 		s.Failures++
-		s.NextAt = now.Add(time.Minute)
+		if state.Banned {
+			backoff := 30 * time.Minute
+			if usageTTL > backoff {
+				backoff = usageTTL
+			}
+			s.NextAt = now.Add(backoff)
+		} else {
+			s.NextAt = now.Add(time.Minute)
+		}
 	} else {
 		s.LastError = ""
 		s.Failures = 0
@@ -137,4 +173,23 @@ func (p *Poller) storeOpenCodeCurrent(cfg *config.Config, a config.Account, sour
 	if next, ok := current.Account(a.ID); ok && current.Revision == cfg.Revision && OpenCodeSource(current, next) == source {
 		p.store(a.ID, s)
 	}
+}
+
+// ClearOpenCodeBan clears a cached OpenCode ban flag when an operator
+// explicitly recovers the account, and schedules a fresh check.
+func (p *Poller) ClearOpenCodeBan(id string) {
+	p.mu.Lock()
+	s := p.snaps[id]
+	if s == nil || s.OpenCode == nil || !s.OpenCode.Banned {
+		p.mu.Unlock()
+		return
+	}
+	next := s.clone()
+	p.mu.Unlock()
+	next.OpenCode.Banned = false
+	next.OpenCode.BannedAt = time.Time{}
+	next.OpenCode.BanStatus = 0
+	next.OpenCode.BanCode = ""
+	next.NextAt = time.Now()
+	p.store(id, next)
 }

@@ -96,7 +96,9 @@ func ReadJSON(ctx context.Context, hc *http.Client, endpoint, key string, out an
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("OpenCode endpoint returned HTTP %d", resp.StatusCode)
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		banned, banCode := ClassifyBan(resp.StatusCode, string(errBody))
+		return &HTTPError{Status: resp.StatusCode, Banned: banned, BanCode: banCode}
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
 	if err != nil || len(b) > 16<<20 {

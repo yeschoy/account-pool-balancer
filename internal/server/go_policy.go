@@ -5,14 +5,22 @@ import (
 	"time"
 
 	"account-pool-balancer/internal/config"
+	"account-pool-balancer/internal/opencode"
 )
 
+func goAccountBanned(status int, body string) (bool, string) {
+	return opencode.ClassifyBan(status, body)
+}
+
 func goPolicyRefusal(status int, body string) bool {
+	if banned, _ := goAccountBanned(status, body); banned {
+		return true
+	}
 	if status != 403 {
 		return false
 	}
 	lower := strings.ToLower(body)
-	for _, code := range []string{"policy_violation", "account_suspended", "account disabled", "access has been suspended", "terms of service violation"} {
+	for _, code := range []string{"policy_violation", "terms of service violation"} {
 		if strings.Contains(lower, code) {
 			return true
 		}

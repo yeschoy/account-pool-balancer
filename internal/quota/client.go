@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"account-pool-balancer/internal/egressid"
+	"account-pool-balancer/internal/opencode"
 )
 
 // HTTPError is a non-2xx control-plane answer. Only the status and a fixed
@@ -28,6 +29,10 @@ type HTTPError struct {
 	Code   string
 	// OwnerBanned is a recognized explicit refusal, never an arbitrary body.
 	OwnerBanned bool
+	// OpenCodeBanned records an explicit OpenCode account ban/suspension signal
+	// without altering OpenDesign's stricter OwnerBanned contract.
+	OpenCodeBanned  bool
+	OpenCodeBanCode string
 }
 
 // Unrecognized error strings may contain secrets. Retain only known codes;
@@ -45,10 +50,14 @@ func knownErrorCode(code string) string {
 
 func readHTTPError(status int, body []byte) *HTTPError {
 	e := &HTTPError{Status: status}
+	if len(body) > 1<<20 {
+		return e
+	}
+	e.OpenCodeBanned, e.OpenCodeBanCode = opencode.ClassifyBan(status, string(body))
 	var raw struct {
 		Error json.RawMessage `json:"error"`
 	}
-	if len(body) > 1<<20 || json.Unmarshal(body, &raw) != nil {
+	if json.Unmarshal(body, &raw) != nil {
 		return e
 	}
 	var code string

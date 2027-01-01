@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"account-pool-balancer/internal/config"
+	"account-pool-balancer/internal/opencode"
 	"account-pool-balancer/internal/quota"
 	"account-pool-balancer/internal/routes"
 )
@@ -449,7 +450,18 @@ func (p *Pool) unavailableWithSnapLocked(cfg *config.Config, a config.Account, m
 		if !cfg.OpenCode.Enabled {
 			return "provider-disabled", nil, ""
 		}
+		// Check explicit ban / hard quarantine before catalog or quota gating so
+		// a banned account is never masked as catalog-pending or quota-exhausted.
+		if st := p.stateLocked(a.ID, now); st != nil && st.HardQuarantined {
+			if st.RuleID == opencode.BanRuleID {
+				return "banned", nil, ""
+			}
+			return "quarantined", nil, ""
+		}
 		ocSnap = p.quota(a.ID)
+		if ocSnap != nil && ocSnap.OpenCode != nil && ocSnap.OpenCode.Source == quota.OpenCodeSource(cfg, a) && ocSnap.OpenCode.Banned {
+			return "banned", nil, ""
+		}
 		if ocSnap == nil || ocSnap.OpenCode == nil || ocSnap.OpenCode.Source != quota.OpenCodeSource(cfg, a) || ocSnap.CatalogAt.IsZero() || now.Sub(ocSnap.CatalogAt) >= 24*time.Hour {
 			return "catalog-pending", nil, ""
 		}
@@ -474,6 +486,9 @@ func (p *Pool) unavailableWithSnapLocked(cfg *config.Config, a config.Account, m
 	}
 	if st := p.stateLocked(a.ID, now); st != nil {
 		if st.HardQuarantined {
+			if st.RuleID == opencode.BanRuleID || st.RuleID == "account-banned" || st.RuleID == "account-suspended" || st.RuleID == "ollama-account-suspended" {
+				return "banned", nil, ""
+			}
 			return "quarantined", nil, ""
 		}
 		if !st.CooldownUntil.IsZero() {

@@ -1546,6 +1546,15 @@ func (s *Server) evaluate(cfg *config.Config, acct config.Account, model string,
 			s.logs.Append("errors", el.TS, el)
 			return ev
 		}
+		if acct.Provider == config.ProviderOpenCodeGo {
+			if banned, banCode := goAccountBanned(st, redacted); banned {
+				res.downstreamStatus, res.ruleID, res.category = 403, opencode.BanRuleID, "banned"
+				el.RuleID, el.RuleAction, el.HealthAction, el.MatchedBy, el.RetryDecision, el.Category = opencode.BanRuleID, rules.ActionHardQuarantine, "none", "account-banned", "stop", "banned"
+				s.pool.Quarantine(acct.ID, st, "Go account banned/suspended ("+banCode+"); manual review required", opencode.BanRuleID)
+				s.logs.Append("errors", el.TS, el)
+				return ev
+			}
+		}
 		if config.IsOpenCode(acct.Provider) && (rules.IsOpenCodePolicyRefusal(st, redacted) || acct.Provider == config.ProviderOpenCodeGo && goPolicyRefusal(st, redacted)) {
 			res.downstreamStatus, res.ruleID, res.category = 403, acct.Provider+"-policy-refusal", "policy"
 			el.RuleID, el.RuleAction, el.HealthAction, el.MatchedBy, el.RetryDecision, el.Category = res.ruleID, rules.ActionIgnore, "none", "provider-policy", "stop", "policy"
@@ -1785,6 +1794,8 @@ func (s *Server) writeFailure(w http.ResponseWriter, cfg *config.Config, proto, 
 			ra, typ, msg = ceilSeconds(res.retryAfter), "rate_limit_error", "upstream account limit reached, retry later"
 		case ds == http.StatusBadGateway:
 			msg = "upstream service unavailable"
+		case ds == http.StatusForbidden && res.ruleID == opencode.BanRuleID:
+			typ, msg = "permission_error", "upstream account is banned or suspended; no account or egress replay was attempted"
 		case ds == http.StatusForbidden && strings.Contains(res.ruleID, "policy-refusal"):
 			typ, msg = "permission_error", "upstream policy refused this request; no account or egress replay was attempted"
 		}

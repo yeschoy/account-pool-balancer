@@ -978,6 +978,9 @@ func (s *Server) apiAccountAction(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasSuffix(r.URL.Path, "/recover"):
 		s.pool.Recover(id)
+		if config.IsOpenCode(a.Provider) {
+			s.quota.ClearOpenCodeBan(id)
+		}
 	case strings.HasSuffix(r.URL.Path, "/reset-health"):
 		s.pool.ResetHealth(id)
 	case strings.HasSuffix(r.URL.Path, "/refresh-quota"):

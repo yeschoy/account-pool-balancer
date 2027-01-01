@@ -376,6 +376,13 @@ func (s *Server) testOpenCode(ctx context.Context, cfg *config.Config, a config.
 	result := map[string]any{"ok": resp.StatusCode/100 == 2, "status": resp.StatusCode, "ms": time.Since(start).Milliseconds(), "model": model, "nativeProtocol": native}
 	if resp.StatusCode/100 != 2 {
 		result["error"], _ = errorReason(cfg, body, resp.Header.Get("Content-Type"))
+		if a.Provider == config.ProviderOpenCodeGo {
+			if banned, banCode := goAccountBanned(resp.StatusCode, string(body)); banned {
+				result["banned"] = true
+				result["banCode"] = banCode
+				s.pool.Quarantine(a.ID, resp.StatusCode, "Go account banned/suspended ("+banCode+"); manual review required", opencode.BanRuleID)
+			}
+		}
 	}
 	out["inference"] = result
 	return out
