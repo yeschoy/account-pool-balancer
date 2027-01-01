@@ -162,13 +162,17 @@ func (s *Server) identity(cfg *config.Config, group string, h http.Header, body 
 }
 
 func (s *Server) mistralIdentity(cfg *config.Config, group string, h http.Header, body map[string]any) Identity {
-	return s.sessionFirstIdentity(cfg, group, h, body, []string{"X-Prompt-Cache-Key", "Prompt-Cache-Key"}, mistralClaudeUserSession)
+	return s.sessionFirstIdentityWithStable(cfg, group, h, body, []string{"X-Prompt-Cache-Key", "Prompt-Cache-Key"}, mistralClaudeUserSession, stableConversationFull)
 }
 
 // A reusable cache prefix is not necessarily a conversation. Prefer true
 // sessions; only use body-cache > cache-header > message-HMAC without one.
 // Keep the legacy identity order unchanged for other providers.
 func (s *Server) sessionFirstIdentity(cfg *config.Config, group string, h http.Header, body map[string]any, hints []string, claudeSession func(string) string) Identity {
+	return s.sessionFirstIdentityWithStable(cfg, group, h, body, hints, claudeSession, stableConversation)
+}
+
+func (s *Server) sessionFirstIdentityWithStable(cfg *config.Config, group string, h http.Header, body map[string]any, hints []string, claudeSession func(string) string, stable func(map[string]any) string) Identity {
 	local := *cfg
 	local.Routing.FallbackHash = false
 	sessionBody := body
@@ -180,10 +184,10 @@ func (s *Server) sessionFirstIdentity(cfg *config.Config, group string, h http.H
 			}
 		}
 	}
-	if id := s.identityWithFallbackHeaders(&local, group, h, sessionBody, nil, claudeSession); id.Fingerprint != "" {
+	if id := s.identityWithStable(&local, group, h, sessionBody, nil, claudeSession, stable); id.Fingerprint != "" {
 		return id
 	}
-	return s.identityWithFallbackHeaders(cfg, group, h, body, hints, claudeSession)
+	return s.identityWithStable(cfg, group, h, body, hints, claudeSession, stable)
 }
 
 func (s *Server) identityWithFallbackHeaders(cfg *config.Config, group string, h http.Header, body map[string]any, hints []string, claudeSession func(string) string) Identity {
@@ -191,8 +195,8 @@ func (s *Server) identityWithFallbackHeaders(cfg *config.Config, group string, h
 }
 
 // identityWithStable is identityWithFallbackHeaders with a pluggable
-// message-HMAC representation, so the Go pool can widen its fallback beyond
-// the shared 4096-byte clip without changing other providers.
+// message-HMAC representation, so pools like Go and Mistral can widen their
+// fallback beyond the shared 4096-byte clip without changing other providers.
 func (s *Server) identityWithStable(cfg *config.Config, group string, h http.Header, body map[string]any, hints []string, claudeSession func(string) string, stable func(map[string]any) string) Identity {
 	if v, ok := validValue(lookup(body, "previous_response_id")); ok {
 		return Identity{Source: "body", KeyType: "previous_response_id", Confidence: "explicit", Fingerprint: s.responseFingerprint(group, v)}
@@ -286,6 +290,28 @@ func stableConversation(body map[string]any) string {
 		return ""
 	}
 	out, _ := json.Marshal([2]string{clip(sys, 4096), clip(user, 4096)})
+	return string(out)
+}
+
+// stableConversationFull matches stableConversation byte for byte while both
+// texts fit the 4096-byte clip, and appends a SHA-256 digest of the full text
+// once either side is longer. Coding agents prepend large shared system or
+// environment prefixes, so clipping alone collapses distinct conversations
+// onto one message_hmac fingerprint and synthesized cache key.
+func stableConversationFull(body map[string]any) string {
+	sys, user := conversationTexts(body)
+	if sys == "" && user == "" {
+		return ""
+	}
+	if len(sys) <= 4096 && len(user) <= 4096 {
+		out, _ := json.Marshal([2]string{clip(sys, 4096), clip(user, 4096)})
+		return string(out)
+	}
+	digest := sha256.New()
+	digest.Write([]byte(sys))
+	digest.Write([]byte{0})
+	digest.Write([]byte(user))
+	out, _ := json.Marshal([3]string{clip(sys, 4096), clip(user, 4096), hex.EncodeToString(digest.Sum(nil))})
 	return string(out)
 }
 

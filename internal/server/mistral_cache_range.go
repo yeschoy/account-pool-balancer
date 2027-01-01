@@ -174,7 +174,7 @@ func (s *Server) newCacheRangeRequest(cfg *config.Config, provider, model, scope
 		if !settings.Enabled {
 			return nil
 		}
-		stable := stableConversation(routingHistory(body))
+		stable := stableConversationFull(routingHistory(body))
 		if stable == "" {
 			return nil
 		}

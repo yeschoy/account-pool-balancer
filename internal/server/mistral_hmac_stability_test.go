@@ -148,12 +148,15 @@ func TestMistralHMACRepresentationBoundaries(t *testing.T) {
 	if identity("system", "question", h) != identity("system", chunks("question"), h) {
 		t.Fatal("explicit session must not depend on content representation")
 	}
-	long := strings.Repeat("中", 1500) // Both representations clip before the extra newline.
-	if identity(long, long, nil) != identity(chunks(long), chunks(long), nil) {
-		t.Fatal("representation beyond the 4096-byte fingerprint prefix changed HMAC")
+	long := strings.Repeat("中", 1500) // 4500 bytes (> 4096 clip): full-text digest differentiates tails.
+	if identity(long, long, nil) == identity(chunks(long), chunks(long), nil) {
+		t.Fatal("full-text digest should reflect trailing LF from text-chunk extraction beyond 4096 bytes")
 	}
-	if identity(long+"A", long+"A", nil) != identity(long+"B", long+"B", nil) {
-		t.Fatal("suffix outside the identity prefix should not affect HMAC")
+	if identity(long, long, h) != identity(chunks(long), chunks(long), h) {
+		t.Fatal("explicit session must not depend on long content representation")
+	}
+	if identity(long+"A", long+"A", nil) == identity(long+"B", long+"B", nil) {
+		t.Fatal("distinct suffixes beyond the 4096-byte prefix must not collide on Mistral HMAC")
 	}
 	if plain.Fingerprint == identity("different-system", "question", nil).Fingerprint {
 		t.Fatal("a changed leading identity input must change the HMAC")
