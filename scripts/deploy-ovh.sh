@@ -23,6 +23,7 @@ PUBLIC_URL_SET=0
 SKIP_PUBLIC=0
 FORCE=0
 KEEP_STANDBY=0
+STAGE_ONLY=0
 DRY_RUN=0
 
 usage() {
@@ -39,7 +40,9 @@ Options:
   --public-url <url> Public HTTPS healthz URL to check after deploy
   --skip-public      Skip public HTTPS healthz check
   --force            Deploy even if target image digest is already running
-  --keep-standby     (Blue/Green mode) Keep old slot running after switch instead of stopping it
+  --stage            (Blue/Green mode) Deploy new image to standby slot (ODB_STANDBY=1) WITHOUT switching traffic; switch manually later via Admin Web UI or gateway-ctl.sh promote
+  --no-switch        Alias for --stage
+  --keep-standby     (Blue/Green mode) Keep old slot running as warm standby after automatic switch
   --dry-run          Run pre-check only; do not pull image or switch traffic
   -h, --help         Show this help
 EOF
@@ -71,6 +74,8 @@ while [ $# -gt 0 ]; do
       SKIP_PUBLIC=1; shift ;;
     --force)
       FORCE=1; shift ;;
+    --stage|--no-switch)
+      STAGE_ONLY=1; shift ;;
     --keep-standby)
       KEEP_STANDBY=1; shift ;;
     --dry-run)
@@ -133,7 +138,7 @@ case "$IMAGE" in
     exit 2 ;;
 esac
 
-echo "[deploy] host=${HOST} service=${SERVICE} image=${IMAGE} dry_run=${DRY_RUN}"
+echo "[deploy] host=${HOST} service=${SERVICE} image=${IMAGE} stage=${STAGE_ONLY} dry_run=${DRY_RUN}"
 
 ssh "$HOST" 'bash -s' -- \
   "$SERVICE" \
@@ -144,6 +149,7 @@ ssh "$HOST" 'bash -s' -- \
   "$IMAGE" \
   "$FORCE" \
   "$KEEP_STANDBY" \
+  "$STAGE_ONLY" \
   "$DRY_RUN" <<'REMOTE_EOF'
 set -euo pipefail
 
@@ -155,7 +161,8 @@ INTERNAL_URLS_CSV="$5"
 TARGET_IMAGE="$6"
 FORCE="$7"
 KEEP_STANDBY="$8"
-DRY_RUN="$9"
+STAGE_ONLY="$9"
+DRY_RUN="${10}"
 
 BACKUP_BASE="/home/ubuntu/backups/${SERVICE}"
 COMPOSE_FILE="${PROJECT_DIR}/docker-compose.yml"
@@ -285,7 +292,11 @@ if [ "$BG_MODE" -eq 1 ]; then
   echo "current: image=${CUR_IMAGE:-none} id=${CUR_IMAGE_ID:0:19} rev=${CUR_REV:-none} health=${CUR_HEALTH}"
 
   if [ "$DRY_RUN" = "1" ]; then
-    echo "dry-run: blue/green pre-check passed; would pull ${TARGET_IMAGE}, warm ${TARGET_CTR}, atomically switch gateway, then drain ${ACTIVE_CTR}"
+    if [ "$STAGE_ONLY" = "1" ]; then
+      echo "dry-run: blue/green stage pre-check passed; would pull ${TARGET_IMAGE} and start ${TARGET_CTR} in warm standby (ODB_STANDBY=1) WITHOUT switching traffic"
+    else
+      echo "dry-run: blue/green pre-check passed; would pull ${TARGET_IMAGE}, warm ${TARGET_CTR}, atomically switch gateway, then drain ${ACTIVE_CTR}"
+    fi
     exit 0
   fi
 
@@ -315,10 +326,16 @@ if [ "$BG_MODE" -eq 1 ]; then
 
   TARGET_OVERRIDE="${PROJECT_DIR}/deploy-slot-${TARGET_SLOT}.override.yml"
   NEXT_OVERRIDE_FILE="${TARGET_OVERRIDE}.next"
+  STANDBY_ENV_VAL="0"
+  if [ "$STAGE_ONLY" = "1" ]; then
+    STANDBY_ENV_VAL="1"
+  fi
   cat > "$NEXT_OVERRIDE_FILE" <<YAML
 services:
   ${TARGET_CTR}:
     image: ${TARGET_IMAGE}
+    environment:
+      ODB_STANDBY: "${STANDBY_ENV_VAL}"
 YAML
   (cd "$PROJECT_DIR" && docker compose -f docker-compose.bluegreen.yml -f "$(basename "$NEXT_OVERRIDE_FILE")" config --quiet)
 
@@ -338,10 +355,14 @@ YAML
   cp -p "$BG_COMPOSE_FILE" "${BACKUP_DIR}/docker-compose.bluegreen.yml"
   [ -f "${PROJECT_DIR}/gateway-state/replay-rules.json" ] && cp -p "${PROJECT_DIR}/gateway-state/replay-rules.json" "${BACKUP_DIR}/replay-rules.json"
 
-  echo "=== [3/5] Handoff prep (SIGUSR1) + start standby slot (${TARGET_CTR}) ==="
+  if [ "$STAGE_ONLY" = "1" ]; then
+    echo "=== [3/4] Start staged standby slot (${TARGET_CTR}, ODB_STANDBY=1, active untouched) ==="
+  else
+    echo "=== [3/5] Handoff prep (SIGUSR1) + start standby slot (${TARGET_CTR}) ==="
+  fi
   T_WARM_START="$(now_ms)"
   SENT_USR1=0
-  if docker inspect "$ACTIVE_CTR" >/dev/null 2>&1 && [ "$(docker inspect -f '{{.State.Running}}' "$ACTIVE_CTR")" = "true" ]; then
+  if [ "$STAGE_ONLY" != "1" ] && docker inspect "$ACTIVE_CTR" >/dev/null 2>&1 && [ "$(docker inspect -f '{{.State.Running}}' "$ACTIVE_CTR")" = "true" ]; then
     docker kill -s USR1 "$ACTIVE_CTR" >/dev/null 2>&1 || true
     SENT_USR1=1
     sleep 0.3
@@ -381,6 +402,40 @@ YAML
   fi
   T_WARM_END="$(now_ms)"
   WARM_MS=$((T_WARM_END - T_WARM_START))
+
+  if [ "$STAGE_ONLY" = "1" ]; then
+    echo "=== [4/4] Verify staged standby container (${TARGET_CTR}) without switching traffic ==="
+    HC_TEST="$(docker inspect -f '{{if .Config.Healthcheck}}{{len .Config.Healthcheck.Test}}{{else}}0{{end}}' "$TARGET_CTR")"
+    [ "$HC_TEST" != "0" ] || { echo "error: ${TARGET_CTR} has no Config.Healthcheck" >&2; exit 1; }
+    HEALTH_STATUS="starting"
+    for _ in $(seq 1 60); do
+      HEALTH_STATUS="$(docker inspect -f '{{.State.Health.Status}}' "$TARGET_CTR")"
+      [ "$HEALTH_STATUS" = "healthy" ] && break
+      [ "$HEALTH_STATUS" = "unhealthy" ] && { echo "error: ${TARGET_CTR} unhealthy" >&2; exit 1; }
+      sleep 1
+    done
+    [ "$HEALTH_STATUS" = "healthy" ] || { echo "error: ${TARGET_CTR} health=${HEALTH_STATUS}" >&2; exit 1; }
+    RUN_USER="$(docker inspect -f '{{.Config.User}}' "$TARGET_CTR")"
+    RUN_INIT="$(docker inspect -f '{{.HostConfig.Init}}' "$TARGET_CTR")"
+    RUN_RESTARTS="$(docker inspect -f '{{.RestartCount}}' "$TARGET_CTR")"
+    RUN_IMAGE_ID="$(docker inspect -f '{{.Image}}' "$TARGET_CTR")"
+    [ "$RUN_USER" = "1000:1000" ] || { echo "error: User=${RUN_USER}" >&2; exit 1; }
+    [ "$RUN_INIT" = "true" ] || { echo "error: Init=${RUN_INIT}" >&2; exit 1; }
+    [ "$RUN_RESTARTS" = "0" ] || { echo "error: RestartCount=${RUN_RESTARTS}" >&2; exit 1; }
+    [ "$RUN_IMAGE_ID" = "$NEW_IMAGE_ID" ] || { echo "error: running image mismatch" >&2; exit 1; }
+
+    echo ""
+    echo "=== BLUE/GREEN STAGE SUCCESS (STANDBY READY, NO TRAFFIC SWITCHED) ==="
+    echo "service:       ${SERVICE}"
+    echo "active_slot:   ${ACTIVE_SLOT} (${ACTIVE_CTR}, untouched, 100% live traffic)"
+    echo "staged_slot:   ${TARGET_SLOT} (${TARGET_CTR}, healthy warm standby)"
+    echo "staged_image:  ${TARGET_IMAGE}"
+    echo "staged_rev:    ${NEW_REV:-none}"
+    echo "timings:       pull=$(fmt_sec "$PULL_MS") warm=$(fmt_sec "$WARM_MS") downtime=0.00s"
+    echo "next_step:     Switch manually in Admin Web UI -> 蓝绿切流, or run: ./scripts/gateway-ctl.sh promote"
+    echo "cleanup_later: After verifying new version, stop old standby with: ./scripts/gateway-ctl.sh stop-standby"
+    exit 0
+  fi
 
   echo "=== [4/5] Atomic gateway switch (${ACTIVE_SLOT} -> ${TARGET_SLOT}, 0ms downtime) ==="
   T_SW_START="$(now_ms)"
@@ -485,6 +540,11 @@ EOF
     echo "rollback_cmd:  scripts/rollback-ovh.sh --service ${SERVICE}"
   fi
   exit 0
+fi
+
+if [ "$STAGE_ONLY" = "1" ]; then
+  echo "error: --stage is only supported when account-pool-balancer is running in Blue/Green gateway mode" >&2
+  exit 1
 fi
 
 # ================= Single-container fallback mode =================

@@ -4,11 +4,12 @@
 ARG BASE_IMAGE=ghcr.io/yeschoy/account-pool-balancer-base:latest
 
 FROM golang:1.26-bookworm AS build
+ARG GIT_REVISION=unknown
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /odb ./cmd/odb
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.buildRevision=${GIT_REVISION}" -o /odb ./cmd/odb
 
 FROM ${BASE_IMAGE}
 

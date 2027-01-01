@@ -770,3 +770,20 @@ tr[data-id]:hover { background: var(--surface); }
 
 #mr-log-dock .mr-log { max-height: calc(62vh - 64px); overflow: auto; margin: 0; }
 #mr-log-dock .dr-log-badge[data-zero="1"] { display: none; }
+/* ---- Blue/Green Gateway Switch Panel ---- */
+.gw-slot-card { display: flex; flex-direction: column; gap: 12px; border: 1px solid var(--line); }
+.gw-slot-card.is-active { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok-soft); }
+.gw-slot-card.is-standby { border-color: var(--warn); }
+.gw-slot-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.gw-slot-title { display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 600; }
+.gw-slot-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; background: var(--cancel); }
+.gw-slot-dot.blue { background: #2563eb; }
+.gw-slot-dot.green { background: #16a34a; }
+.gw-slot-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+.gw-kv { display: grid; grid-template-columns: 110px 1fr; gap: 6px 12px; font-size: 13px; margin: 4px 0; }
+.gw-kv dt { color: var(--muted); }
+.gw-kv dd { margin: 0; font-family: var(--mono); word-break: break-all; }
+.gw-slot-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line2); }
+.gw-cmd-list { display: flex; flex-direction: column; gap: 8px; }
+.gw-cmd-list > div { display: flex; flex-direction: column; gap: 4px; }
+.gw-cmd-list code { display: inline-block; width: fit-content; max-width: 100%; overflow-x: auto; }

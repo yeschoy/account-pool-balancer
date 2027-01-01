@@ -143,9 +143,13 @@ type Server struct {
 	metaMu        sync.Mutex
 	metaDirty     atomic.Bool
 	statsDirty    atomic.Bool
-	handoffFrozen atomic.Bool
-	metaSavedAt   time.Time // protected by metaMu
-	started       time.Time
+	handoffFrozen     atomic.Bool
+	metaSavedAt       time.Time // protected by metaMu
+	started           time.Time
+	slot              string
+	revision          string
+	gatewayControlURL string
+	gatewayTokenFile  string
 }
 
 const (
@@ -162,6 +166,11 @@ type Options struct {
 	AdminPassword          string
 	TokenHarborBufferedMB  int    // 0 uses 2048 MiB, capped at a third of GOMEMLIMIT
 	MistralCacheAuditKeyID string // optional exact downstream Key ID; 30 min / 128 requests
+	Slot                   string // optional blue/green slot identifier ("blue" or "green")
+	Revision               string // build git revision shown in gateway slot status
+	Standby                bool   // start in warm standby (no quota polling / metadata writes until promoted)
+	GatewayControlURL      string // optional internal gateway control API base URL
+	GatewayTokenFile       string // optional shared bearer token file for gateway control/internal auth
 }
 
 func New(dataDir string, opt Options) (*Server, error) {
@@ -187,7 +196,19 @@ func New(dataDir string, opt Options) (*Server, error) {
 	if soft := debug.SetMemoryLimit(-1); soft > 0 && soft/3 < bufferLimit {
 		bufferLimit = max(1<<20, soft/3)
 	}
-	s := &Server{dataDir: dataDir, cfg: store, stats: stats.New(), started: time.Now(), thBufferLimit: bufferLimit, mistralAudit: audit, mistralCacheRange: newMistralCacheRange()}
+	s := &Server{
+		dataDir:           dataDir,
+		cfg:               store,
+		stats:             stats.New(),
+		started:           time.Now(),
+		thBufferLimit:     bufferLimit,
+		mistralAudit:      audit,
+		mistralCacheRange: newMistralCacheRange(),
+		slot:              strings.TrimSpace(opt.Slot),
+		revision:          strings.TrimSpace(opt.Revision),
+		gatewayControlURL: strings.TrimSpace(opt.GatewayControlURL),
+		gatewayTokenFile:  strings.TrimSpace(opt.GatewayTokenFile),
+	}
 	s.requestContext, s.cancelRequests = context.WithCancel(context.Background())
 	s.thStopping = make(chan struct{})
 	s.quota = quota.NewPoller(store.Get, s.httpClient)
@@ -302,6 +323,12 @@ func New(dataDir string, opt Options) (*Server, error) {
 		}
 	}
 	store.OnChange = s.onConfigChange
+	if opt.Standby {
+		s.handoffFrozen.Store(true)
+		s.quota.SetPaused(true)
+		s.logs.SetHandoff(true)
+		return s, nil
+	}
 	return s, s.saveMetadata(true)
 }
 
@@ -493,6 +520,12 @@ func (s *Server) BeginHandoff() error {
 	return firstErr
 }
 
+// IsStandby reports whether this instance has paused polling and frozen shared
+// state writes (either booted with ODB_STANDBY=1 or demoted via BeginHandoff).
+func (s *Server) IsStandby() bool {
+	return s.handoffFrozen.Load()
+}
+
 // CancelHandoff reverses BeginHandoff if the incoming slot failed startup
 // before traffic was switched, resuming normal persistence and quota polling.
 func (s *Server) CancelHandoff() {
@@ -501,6 +534,51 @@ func (s *Server) CancelHandoff() {
 	s.metaMu.Unlock()
 	s.logs.SetHandoff(false)
 	s.quota.SetPaused(false)
+}
+
+// PromoteFromStandby transitions a warm standby slot into active service: it
+// reloads the latest config, persisted metadata/counters, and admin sessions
+// flushed by the outgoing active slot, then unfreezes writes and quota polling.
+func (s *Server) PromoteFromStandby() error {
+	if err := s.cfg.Reload(); err != nil {
+		return err
+	}
+	cfg := s.cfg.Get()
+	valid := map[string]bool{}
+	for _, a := range cfg.Accounts {
+		valid[a.ID] = true
+	}
+	s.metaMu.Lock()
+	var md metadata
+	if err := fsutil.ReadJSON(filepath.Join(s.dataDir, "metadata.json"), &md); err == nil {
+		if md.MistralLayouts != nil {
+			_ = s.mistralLayouts.importRecords(md.MistralLayouts)
+		}
+		s.pool.ImportState(md.Pool, valid)
+		s.pool.ImportMistralBindings(md.Pool.MistralBindings, cfg)
+		quotas := map[string]*quota.Snapshot{}
+		for id, q := range md.Quota {
+			if valid[id] {
+				if a, ok := cfg.Account(id); ok && (a.Provider == config.ProviderTokenHarbor || a.Provider == config.ProviderOllama || config.NativeGateway(a.Provider)) && (q == nil || q.CatalogSource != quota.ResponseBindingSource(cfg, a)) {
+					continue
+				}
+				quotas[id] = q
+			}
+		}
+		s.quota.Load(quotas)
+		s.stats.Import(md.Stats)
+	}
+	var cnt pool.Counters
+	if err := fsutil.ReadJSON(filepath.Join(s.dataDir, "selection-counters.json"), &cnt); err == nil {
+		_ = s.pool.ImportCounters(cnt, valid)
+	}
+	s.handoffFrozen.Store(false)
+	s.metaMu.Unlock()
+
+	s.admin.reloadFromDisk()
+	s.logs.SetHandoff(false)
+	s.quota.SetPaused(false)
+	return nil
 }
 
 // Run starts the background loops until ctx ends, then flushes state.
@@ -596,6 +674,7 @@ func (s *Server) Handler() http.Handler {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 	mux.HandleFunc("POST /open/v1/accounts/import", s.handleOpenImport)
+	s.registerInternalGateway(mux)
 	s.registerAdmin(mux)
 	return s.trackRequests(securityHeaders(mux))
 }

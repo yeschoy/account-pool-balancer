@@ -4,9 +4,20 @@
 #   permanently owns 127.0.0.1:8790 and the ai-internal aliases
 #   `account-pool-balancer` + `opendesign-balancer`. It never restarts on odb deploys.
 # - `account-pool-balancer-blue` and `account-pool-balancer-green` are identical odb
-#   backend slots sharing ./data. Only one slot serves live traffic at a time; during
-#   deploys the inactive slot starts, passes /healthz, receives traffic atomically,
-#   and the previous slot drains in-flight streams cleanly before stopping.
+#   backend slots sharing ./data. Only one slot serves live traffic at a time; a
+#   standby slot can stay warm (ODB_STANDBY=1 or demoted after switch) with quota
+#   polling and shared-file writes frozen for instant 1-click manual switching.
+
+x-odb-env: &odb-env
+  ODB_ADMIN_USERNAME: "${ODB_ADMIN_USERNAME:-werelay12580}"
+  ODB_ADMIN_PASSWORD: "${ODB_ADMIN_PASSWORD:-}"
+  TZ: "Asia/Shanghai"
+  GOMEMLIMIT: "${ODB_GOMEMLIMIT:-10GiB}"
+  ODB_TH_BUFFER_MB: "${ODB_TH_BUFFER_MB:-2048}"
+  ODB_SHUTDOWN_TIMEOUT_SEC: "${ODB_SHUTDOWN_TIMEOUT_SEC:-60}"
+  ODB_GATEWAY_CONTROL_URL: "http://account-pool-balancer:8799"
+  ODB_GATEWAY_TOKEN_FILE: "/gateway-state/control.token"
+  ODB_STANDBY: "${ODB_STANDBY:-0}"
 
 x-odb-slot: &odb-slot
   image: "${ODB_IMAGE:-ghcr.io/yeschoy/account-pool-balancer:latest}"
@@ -20,15 +31,9 @@ x-odb-slot: &odb-slot
       hard: 131072
   stop_grace_period: 65s
   user: "${ODB_UID:-1000}:${ODB_GID:-1000}"
-  environment:
-    - ODB_ADMIN_USERNAME=${ODB_ADMIN_USERNAME:-werelay12580}
-    - ODB_ADMIN_PASSWORD=${ODB_ADMIN_PASSWORD:-}
-    - TZ=Asia/Shanghai
-    - GOMEMLIMIT=${ODB_GOMEMLIMIT:-10GiB}
-    - ODB_TH_BUFFER_MB=${ODB_TH_BUFFER_MB:-2048}
-    - ODB_SHUTDOWN_TIMEOUT_SEC=${ODB_SHUTDOWN_TIMEOUT_SEC:-60}
   volumes:
     - ./data:/data
+    - ./gateway-state:/gateway-state:ro
   networks:
     - ai-internal
   healthcheck:
@@ -53,7 +58,8 @@ services:
     user: "${ODB_UID:-1000}:${ODB_GID:-1000}"
     environment:
       - APB_GW_LISTEN_ADDR=0.0.0.0:8790
-      - APB_GW_CONTROL_ADDR=127.0.0.1:8799
+      - APB_GW_CONTROL_ADDR=0.0.0.0:8799
+      - APB_GW_CONTROL_TOKEN_FILE=/state/control.token
       - APB_GW_BLUE_URL=http://account-pool-balancer-blue:8790
       - APB_GW_GREEN_URL=http://account-pool-balancer-green:8790
       - APB_GW_DEFAULT_SLOT=blue
@@ -80,10 +86,16 @@ services:
   account-pool-balancer-blue:
     <<: *odb-slot
     container_name: account-pool-balancer-blue
+    environment:
+      <<: *odb-env
+      ODB_SLOT: "blue"
 
   account-pool-balancer-green:
     <<: *odb-slot
     container_name: account-pool-balancer-green
+    environment:
+      <<: *odb-env
+      ODB_SLOT: "green"
 
 networks:
   ai-internal:

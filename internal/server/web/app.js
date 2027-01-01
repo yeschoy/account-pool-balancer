@@ -266,6 +266,7 @@ $('#btn-password').addEventListener('click', () => {
 async function showApp() {
   try { await readPoolStates(); } catch (e) { toast('读取号池开关失败：' + e.message, 'error'); return; }
   if (!poolEnabled(pool)) pool = POOLS.find(poolEnabled) || 'opendesign';
+  void probeGatewayEnabled();
   $('#auth').classList.add('hidden');
   $('#app').classList.remove('hidden');
   $('#base-url').textContent = location.origin;
@@ -292,7 +293,7 @@ const TH_PAGES = ['thoverview', 'thregister', 'thsettings'];
 const MR_PAGES = ['mregister'];
 // Deploy 号池：注册机与号池管理（deploy.js）
 const DR_PAGES = ['dreg', 'dsettings'];
-const pages = { pools: loadPools, users: () => loadUsers(), noaccess: async () => {}, overview: loadOverview, accounts: loadAccounts, keys: loadKeys, routing: loadSettings, requests: () => loadLogs('requests', true), errors: () => loadLogs('errors', true), details: () => loadLogs('details', true),
+const pages = { pools: loadPools, users: () => loadUsers(), gateway: () => loadGateway(), noaccess: async () => {}, overview: loadOverview, accounts: loadAccounts, keys: loadKeys, routing: loadSettings, requests: () => loadLogs('requests', true), errors: () => loadLogs('errors', true), details: () => loadLogs('details', true),
   thoverview: () => loadTHOverview(), thregister: () => loadTHRegistrations(), thsettings: () => loadTHSettings(),
   mregister: () => loadMistralRegistrations(),
   dreg: () => loadDeployRegistrations(), dsettings: () => loadDeploySettings(),
@@ -336,7 +337,9 @@ function go(page) {
   clearInterval(refreshTimer);
   pages[page]().catch((e) => toast(e.message));
   if (page === 'dreg') startDeployPolling();
-  if (page === 'overview' || page === 'accounts' || page === 'thoverview') {
+  if (page === 'gateway') {
+    refreshTimer = setInterval(() => { if (!document.hidden && !$('#modal').open) loadGateway().catch(() => {}); }, 5000);
+  } else if (page === 'overview' || page === 'accounts' || page === 'thoverview') {
     refreshTimer = setInterval(() => { if (!document.hidden && !$('#modal').open) pages[currentPage]().catch(() => {}); }, 15000);
   }
 }
@@ -348,6 +351,11 @@ function renderPoolTabs() {
   // actually toggles visibility.
   $$('#nav a[data-page]').forEach((a) => {
     const page = a.dataset.page;
+    if (page === 'gateway') {
+      a.classList.toggle('hidden', isViewer() || !(typeof gatewayEnabled === 'boolean' && gatewayEnabled));
+      a.removeAttribute('hidden');
+      return;
+    }
     const own = TH_PAGES.includes(page) || MR_PAGES.includes(page) || DR_PAGES.includes(page);
     const mine = (isTH && TH_PAGES.includes(page)) || (isMistralRegPool() && MR_PAGES.includes(page)) || (isDeploy() && DR_PAGES.includes(page));
     a.classList.toggle('hidden', own ? !mine : false);
@@ -3148,4 +3156,216 @@ document.addEventListener('change', (ev) => {
   } else if (t.dataset && t.dataset.mrSel) {
     if (t.checked) mrSelected.add(t.dataset.mrSel); else mrSelected.delete(t.dataset.mrSel);
   }
+});
+// ---- blue/green gateway control (admin only) ----
+let gatewayEnabled = false;
+let gatewayBusy = false;
+
+async function probeGatewayEnabled() {
+  if (isViewer()) {
+    gatewayEnabled = false;
+    $('#nav-gateway')?.classList.add('hidden');
+    return;
+  }
+  try {
+    const d = await api('GET', '/api/gateway/status');
+    gatewayEnabled = !!d.enabled;
+  } catch {
+    gatewayEnabled = false;
+  }
+  $('#nav-gateway')?.classList.toggle('hidden', !gatewayEnabled);
+}
+
+function fmtUptime(sec) {
+  const n = Math.max(0, Number(sec) || 0);
+  const d = Math.floor(n / 86400);
+  const h = Math.floor((n % 86400) / 3600);
+  const m = Math.floor((n % 3600) / 60);
+  const s = n % 60;
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function renderGatewaySlotCard(slotData, activeSlot) {
+  const slot = slotData.slot;
+  const label = slot === 'blue' ? 'Blue 槽位' : 'Green 槽位';
+  const ctr = `account-pool-balancer-${slot}`;
+  const isActive = slot === activeSlot;
+  const healthy = !!(slotData.health && slotData.health.healthy);
+  const info = slotData.info || null;
+  const cardCls = isActive ? 'is-active' : (healthy ? 'is-standby' : '');
+
+  const roleBadge = isActive
+    ? '<span class="badge ok">主槽 · LIVE</span>'
+    : (healthy ? '<span class="badge warn">热备待命 · STANDBY</span>' : '<span class="badge">离线 · OFFLINE</span>');
+  const healthBadge = healthy
+    ? '<span class="badge ok">健康 (200)</span>'
+    : `<span class="badge bad">${slotData.health?.last_status_code ? '异常 (' + esc(String(slotData.health.last_status_code)) + ')' : '不可达'}</span>`;
+
+  const rev = info && info.revision ? esc(info.revision) : '<span class="muted">—</span>';
+  const runMode = !healthy
+    ? '<span class="muted">未运行</span>'
+    : (info ? (info.standby ? 'Standby（已冻结写入与重复轮询）' : 'Active（主槽写入 + 额度轮询）') : '运行中');
+  const uptime = info ? fmtUptime(info.uptime_sec) : '—';
+  const cfgInfo = info ? `rev ${num(info.config_revision)} / ${num(info.accounts)} 账号` : '—';
+  const errLine = !healthy && slotData.health?.last_error
+    ? `<dt>探活详情</dt><dd class="error">${esc(slotData.health.last_error)}</dd>`
+    : '';
+
+  let actionBtn = '';
+  if (isActive) {
+    actionBtn = '<button type="button" class="btn small" disabled>当前正在承接 100% 实时流量</button>';
+  } else if (healthy) {
+    actionBtn = `<button type="button" class="btn primary" data-gw-switch="${esc(slot)}" ${gatewayBusy ? 'disabled' : ''}>切换流量到 ${slot.toUpperCase()}</button>`;
+  } else {
+    actionBtn = '<button type="button" class="btn small" disabled>槽位未就绪（请先预部署）</button>';
+  }
+
+  return `<div class="panel gw-slot-card ${cardCls}">
+    <div class="gw-slot-head">
+      <div class="gw-slot-title"><span class="gw-slot-dot ${esc(slot)}"></span><span>${label}</span><code class="small">${ctr}</code></div>
+      <div class="gw-slot-badges">${roleBadge}${healthBadge}</div>
+    </div>
+    <dl class="gw-kv">
+      <dt>代码版本</dt><dd>${rev}</dd>
+      <dt>运行模式</dt><dd>${runMode}</dd>
+      <dt>在途请求</dt><dd>${num(slotData.in_flight || 0)}</dd>
+      <dt>运行时长</dt><dd>${esc(uptime)}</dd>
+      <dt>配置 / 账号</dt><dd>${esc(cfgInfo)}</dd>
+      ${errLine}
+    </dl>
+    <div class="gw-slot-foot">
+      <span class="muted small">${isActive ? '新请求全部进入此槽位' : (healthy ? '切换为 0ms 无中断，旧槽位自动保留热备' : '运行 deploy-ovh.sh --stage 可在此槽位预热新版')}</span>
+      ${actionBtn}
+    </div>
+  </div>`;
+}
+
+async function loadGateway() {
+  if (isViewer()) return;
+  const banner = $('#gw-banner');
+  const summary = $('#gw-summary');
+  const slotsEl = $('#gw-slots');
+  const replayBody = $('#gw-replay-table tbody');
+  try {
+    const data = await api('GET', '/api/gateway/status');
+    gatewayEnabled = !!data.enabled;
+    $('#nav-gateway')?.classList.toggle('hidden', !gatewayEnabled);
+    if (!data.enabled) {
+      banner.classList.remove('hidden');
+      banner.innerHTML = '<p>当前实例未启用 Rust 蓝绿网关模式（未配置 <code>ODB_GATEWAY_CONTROL_URL</code>）。</p>';
+      summary.innerHTML = '';
+      slotsEl.innerHTML = '';
+      replayBody.innerHTML = '<tr><td colspan="8" class="muted">未启用网关</td></tr>';
+      return;
+    }
+    banner.classList.add('hidden');
+    const gw = data.gateway;
+    $('#gw-updated').textContent = '更新于 ' + new Date().toLocaleTimeString();
+
+    const afOn = !!gw.auto_failover;
+    summary.innerHTML = `
+      <div class="card"><div class="label">当前主槽</div><div class="value">${esc(String(gw.active_slot || '').toUpperCase())}</div><div class="sub">本请求由 ${esc((data.current_slot || gw.active_slot || '').toUpperCase())} 响应</div></div>
+      <div class="card"><div class="label">网关运行时长</div><div class="value">${esc(fmtUptime(gw.uptime_sec))}</div><div class="sub">apb-gateway 入口零重启</div></div>
+      <div class="card"><div class="label">累计切换 / 故障转移</div><div class="value">${num(gw.switch_count)} / ${num(gw.failover_count)}</div><div class="sub">阈值 ${num(gw.fail_threshold)} 次连续失败</div></div>
+      <div class="card"><div class="label">自动故障摘除</div><div class="value"><span class="badge ${afOn ? 'ok' : ''}">${afOn ? '已开启' : '已关闭'}</span></div><div class="sub"><button type="button" class="btn small" id="btn-gw-autofailover" data-enabled="${afOn ? 'false' : 'true'}">${afOn ? '关闭自动摘除' : '开启自动摘除'}</button></div></div>
+    `;
+
+    slotsEl.innerHTML = renderGatewaySlotCard(gw.blue, gw.active_slot) + renderGatewaySlotCard(gw.green, gw.active_slot);
+
+    const rules = (data.replay && Array.isArray(data.replay.rules)) ? data.replay.rules : [];
+    if (!rules.length) {
+      replayBody.innerHTML = '<tr><td colspan="8" class="muted">暂无配置流量镜像规则（纯转发模式）。</td></tr>';
+    } else {
+      replayBody.innerHTML = rules.map((r) => {
+        const m = r.metrics || {};
+        const target = r.target_url ? r.target_url : (r.target_slot || 'active');
+        const rate = `${Math.round((r.sample_rate || 0) * 100)}% / ${num(r.max_rpm || 0)} RPM`;
+        const fails = (m.status_4xx || 0) + (m.status_5xx || 0) + (m.network_errors || 0) + (m.dropped_queue || 0) + (m.dropped_rate_limit || 0) + (m.dropped_concurrency || 0) + (m.dropped_size || 0);
+        return `<tr>
+          <td><code>${esc(r.id)}</code></td>
+          <td><span class="badge ${r.enabled ? 'ok' : ''}">${r.enabled ? '启用' : '暂停'}</span></td>
+          <td><code>${esc(target)}</code>${r.rewrite_model ? `<div class="muted small">model → ${esc(r.rewrite_model)}</div>` : ''}</td>
+          <td>${esc(rate)}</td>
+          <td>${num(m.matched || 0)}</td>
+          <td>${num(m.sent || 0)}</td>
+          <td>${num(m.status_2xx || 0)}</td>
+          <td>${num(fails)}</td>
+        </tr>`;
+      }).join('');
+    }
+  } catch (e) {
+    banner.classList.remove('hidden');
+    banner.innerHTML = `<p class="error">读取网关状态失败：${esc(e.message)}</p>`;
+  }
+}
+
+$('#btn-gw-refresh')?.addEventListener('click', () => loadGateway().catch((e) => toast(e.message, 'error')));
+
+$('#gw-summary')?.addEventListener('click', async (ev) => {
+  const b = ev.target.closest('#btn-gw-autofailover');
+  if (!b) return;
+  const enabled = b.dataset.enabled === 'true';
+  try {
+    await api('POST', '/api/gateway/auto-failover', { enabled });
+    toast(enabled ? '已开启自动故障摘除' : '已关闭自动故障摘除');
+    await loadGateway();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+});
+
+$('#gw-slots')?.addEventListener('click', async (ev) => {
+  const b = ev.target.closest('[data-gw-switch]');
+  if (!b || gatewayBusy) return;
+  const target = b.dataset.gwSwitch;
+  const targetUpper = target.toUpperCase();
+  const prevUpper = target === 'blue' ? 'GREEN' : 'BLUE';
+  const ok = await modal({
+    title: `确认切换流量到 ${targetUpper} 槽位`,
+    body: `<p>即将把 <strong>100% 实时请求</strong>零中断切换到 <code>account-pool-balancer-${esc(target)}</code>：</p>
+      <ul>
+        <li>已在途的流式响应会继续在 ${prevUpper} 上自然完成，用户零报错。</li>
+        <li>${prevUpper} 槽位会自动刷盘并降级为<strong>热备待命</strong>（停止重复轮询和写入），随时可一键切回。</li>
+        <li>${targetUpper} 槽位会自动重载最新配置、额度和登录会话，当前浏览器不会退出登录。</li>
+      </ul>`,
+    buttons: [
+      { label: '取消', value: 'cancel' },
+      { label: `确认切换到 ${targetUpper}`, value: 'confirm', primary: true },
+    ],
+  });
+  if (ok !== 'confirm') return;
+  gatewayBusy = true;
+  b.disabled = true;
+  try {
+    const res = await api('POST', '/api/gateway/switch', { slot: target });
+    gatewayBusy = false;
+    toast(`已零中断切换到 ${targetUpper}（${prevUpper} 保持热备待命）`);
+    await loadGateway();
+    if (res && res.active_slot && res.active_slot !== target) {
+      toast('切换结果与目标不一致，请刷新确认', 'error');
+    }
+  } catch (e) {
+    gatewayBusy = false;
+    toast('切换失败：' + e.message, 'error');
+    await loadGateway().catch(() => {});
+  }
+});
+
+$('#btn-gw-replay-reload')?.addEventListener('click', async () => {
+  try {
+    const r = await api('POST', '/api/gateway/replay/reload', {});
+    toast(`已热重载镜像规则（共 ${num(r.rules || 0)} 条）`);
+    await loadGateway();
+  } catch (e) { toast(e.message, 'error'); }
+});
+
+$('#btn-gw-replay-reset')?.addEventListener('click', async () => {
+  try {
+    await api('POST', '/api/gateway/replay/reset-stats', {});
+    toast('已清空镜像统计计数');
+    await loadGateway();
+  } catch (e) { toast(e.message, 'error'); }
 });

@@ -184,6 +184,7 @@ async fn spawn_gateway(
         green_url: format!("http://{green}"),
         default_slot: Slot::Blue,
         state_file: None,
+        control_token: None,
         auto_failover: false,
         probe_interval: Duration::from_secs(30),
         probe_timeout: Duration::from_secs(2),
@@ -223,14 +224,14 @@ async fn spawn_gateway(
     let c_replay = Arc::clone(&replay);
     tokio::spawn(async move {
         loop {
-            let Ok((stream, _)) = ctrl_listener.accept().await else {
+            let Ok((stream, peer)) = ctrl_listener.accept().await else {
                 break;
             };
             let st = Arc::clone(&c_state);
             let rp = Arc::clone(&c_replay);
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
-                let svc = service_fn(move |req| handle_control(req, Arc::clone(&st), Arc::clone(&rp)));
+                let svc = service_fn(move |req| handle_control(req, peer, Arc::clone(&st), Arc::clone(&rp)));
                 let _ = AutoServerBuilder::new(TokioExecutor::new())
                     .serve_connection(io, svc)
                     .await;
@@ -493,4 +494,87 @@ async fn websocket_upgrade_passthrough_works() {
     let mut out = [0u8; 32];
     let n = io.read(&mut out).await.unwrap();
     assert_eq!(&out[..n], b"echo:ping-ws");
+}
+#[tokio::test]
+async fn internal_paths_blocked_and_coordinated_switch_handoff_runs() {
+    let blue_cap = Arc::new(Mutex::new(Vec::new()));
+    let green_cap = Arc::new(Mutex::new(Vec::new()));
+    let blue = spawn_mock_backend("blue", true, None, Arc::clone(&blue_cap), None).await;
+    let green = spawn_mock_backend("green", true, None, Arc::clone(&green_cap), None).await;
+
+    let gw_state = GatewayState::new(GatewayConfig {
+        blue_url: format!("http://{blue}"),
+        green_url: format!("http://{green}"),
+        default_slot: Slot::Blue,
+        state_file: None,
+        control_token: Some("test-control-token-abcdef0123456789".to_string()),
+        auto_failover: false,
+        probe_interval: Duration::from_secs(30),
+        probe_timeout: Duration::from_secs(2),
+        fail_threshold: 3,
+    });
+    let replay = ReplayEngine::new(None, ReplayConfig::default(), Arc::clone(&gw_state)).unwrap();
+
+    // Non-loopback control authorization check:
+    let non_loopback: SocketAddr = "172.18.0.5:54321".parse().unwrap();
+    let loopback: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+    assert!(gw_state.authorize_control(loopback, None));
+    assert!(!gw_state.authorize_control(non_loopback, None));
+    assert!(!gw_state.authorize_control(non_loopback, Some("Bearer wrong-token")));
+    assert!(gw_state.authorize_control(
+        non_loopback,
+        Some("Bearer test-control-token-abcdef0123456789")
+    ));
+
+    // Spawn proxy listener to verify /_internal/* is strictly blocked (404).
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let p_state = Arc::clone(&gw_state);
+    let p_replay = Arc::clone(&replay);
+    let p_client = new_proxy_client();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = proxy_listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&p_state);
+            let rp = Arc::clone(&p_replay);
+            let cli = p_client.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req| {
+                    handle_proxy(req, peer, Arc::clone(&st), Arc::clone(&rp), cli.clone())
+                });
+                let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    .serve_connection_with_upgrades(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let cli = test_client();
+    let blocked = cli
+        .request(
+            Request::builder()
+                .method("GET")
+                .uri(format!("http://{proxy_addr}/_internal/slot-info"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
+    assert!(blue_cap.lock().unwrap().is_empty(), "/_internal/* leaked to backend");
+
+    // Coordinated switch blue -> green must call standby on blue and active on green.
+    let res = gw_state.switch_to(Slot::Green, false).await.unwrap();
+    assert!(res.switched);
+    assert!(res.handoff_demoted_prev);
+    assert!(res.handoff_promoted_target);
+    assert_eq!(gw_state.active_slot(), Slot::Green);
+
+    let blue_reqs = blue_cap.lock().unwrap().clone();
+    let green_reqs = green_cap.lock().unwrap().clone();
+    assert!(blue_reqs.iter().any(|r| r.path == "/_internal/handoff" && r.body.contains("standby")));
+    assert!(green_reqs.iter().any(|r| r.path == "/_internal/handoff" && r.body.contains("active")));
 }

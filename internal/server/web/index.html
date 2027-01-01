@@ -28,6 +28,7 @@
     <nav id="nav">
       <a data-page="pools">号池管理 / 启停</a>
       <a data-page="users">子账号权限</a>
+      <a data-page="gateway" id="nav-gateway" class="hidden">蓝绿切流</a>
       <a data-page="overview" class="active">概览</a>
       <a data-page="accounts">账号</a>
       <a data-page="keys">下游密钥</a>
@@ -79,7 +80,44 @@
       <div class="panel"><h2>登录封禁 IP</h2><p class="muted small" id="bans-rule">同一 IP 在 1 小时内控制台登录失败 15 次即永久封禁，只禁止登录，不影响已登录会话和推理请求；本机、内网和容器网络地址不封禁。需管理员手动解封。</p>
       <div class="table-wrap"><table class="table" id="bans-table"><thead><tr><th>IP</th><th>封禁时间</th><th>触发时失败次数</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
     </section>
-    <section id="page-noaccess" class="page hidden">
+    <section id="page-gateway" class="page hidden">
+      <header class="page-head">
+        <h1>蓝绿切流 / 稳定网关</h1>
+        <div class="actions">
+          <span class="muted small" id="gw-updated"></span>
+          <button type="button" class="btn small" id="btn-gw-refresh">刷新</button>
+        </div>
+      </header>
+      <div id="gw-banner" class="panel hidden"></div>
+      <div id="gw-summary" class="cards"></div>
+      <div id="gw-slots" class="grid2"></div>
+      <div class="panel">
+        <div class="head-row">
+          <h2>实时流量镜像规则（Shadow Replay）</h2>
+          <div class="actions">
+            <button type="button" class="btn small" id="btn-gw-replay-reload">热重载规则</button>
+            <button type="button" class="btn small ghost" id="btn-gw-replay-reset">清空统计</button>
+          </div>
+        </div>
+        <p class="muted small">网关按 <code>/state/replay-rules.json</code> 异步复制匹配流量到目标槽位或号池；重放失败或超时完全隔离，不影响实时用户请求。</p>
+        <div class="table-wrap">
+          <table class="table" id="gw-replay-table">
+            <thead>
+              <tr><th>规则 ID</th><th>状态</th><th>目标</th><th>采样 / 限流</th><th>匹配</th><th>已发</th><th>成功</th><th>失败 / 丢弃</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel">
+        <h2>运维指令速查</h2>
+        <div class="gw-cmd-list">
+          <div><span class="muted small">1. 预部署新版本到空闲槽位（不切流，线上海量请求无感知）：</span><code>./scripts/deploy-ovh.sh --service account-pool-balancer --stage --head</code></div>
+          <div><span class="muted small">2. 在本页核对版本与健康状态后，点击上方「切换流量到此槽位」按钮，或执行：</span><code>./scripts/gateway-ctl.sh promote</code></div>
+          <div><span class="muted small">3. 确认新版本稳定不再需要热备回退时，释放空闲槽位内存：</span><code>./scripts/gateway-ctl.sh stop-standby</code></div>
+        </div>
+      </div>
+    </section>    <section id="page-noaccess" class="page hidden">
       <header class="page-head"><h1>暂无可查看内容</h1></header>
       <div class="panel"><p>当前号池没有授予你任何页面，或该号池已关闭。请切换顶部号池，或联系管理员调整权限。</p></div>
     </section>    <section id="page-overview" class="page">

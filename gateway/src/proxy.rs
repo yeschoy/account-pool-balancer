@@ -133,6 +133,10 @@ pub async fn handle_proxy(
     replay: Arc<ReplayEngine>,
     client: ProxyClient,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    let req_path = req.uri().path();
+    if req_path == "/_internal" || req_path.starts_with("/_internal/") {
+        return Ok(error_response(StatusCode::NOT_FOUND, "not found"));
+    }
     let (_slot, base_url, counter) = state.active_target();
     let guard = InFlightGuard::acquire(counter);
 

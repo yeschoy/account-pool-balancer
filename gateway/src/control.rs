@@ -1,6 +1,8 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use http::header::AUTHORIZATION;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -25,9 +27,17 @@ struct FailoverRequest {
 
 pub async fn handle_control(
     req: Request<Incoming>,
+    peer_addr: SocketAddr,
     state: Arc<GatewayState>,
     replay: Arc<ReplayEngine>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let auth_hdr = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if !state.authorize_control(peer_addr, auth_hdr) {
+        return Ok(err_resp(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 

@@ -141,6 +141,36 @@ func newAdminAuth(path string) *adminAuth {
 	return a
 }
 
+// reloadFromDisk refreshes persisted admin sessions and IP bans when a warm
+// standby slot is promoted to active, so browser sessions created on the
+// previous slot remain logged in without interruption.
+func (a *adminAuth) reloadFromDisk() {
+	if a == nil || a.path == "" {
+		return
+	}
+	var saved map[string]struct {
+		CSRF    string    `json:"csrf"`
+		Expires time.Time `json:"expires"`
+		User    string    `json:"user"`
+	}
+	if fsutil.ReadJSON(a.path, &saved) == nil {
+		a.mu.Lock()
+		now := time.Now()
+		for k, v := range saved {
+			if v.Expires.After(now) && v.CSRF != "" {
+				a.sessions[k] = &adminSession{csrf: v.CSRF, expires: v.Expires, user: v.User}
+			}
+		}
+		for k, s := range a.sessions {
+			if !s.expires.After(now) {
+				delete(a.sessions, k)
+			}
+		}
+		a.mu.Unlock()
+	}
+	a.loadBans()
+}
+
 func tokenKey(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])

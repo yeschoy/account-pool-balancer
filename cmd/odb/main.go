@@ -11,12 +11,45 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"account-pool-balancer/internal/server"
 )
+
+var buildRevision = ""
+
+func resolvedRevision() string {
+	if r := strings.TrimSpace(buildRevision); r != "" && r != "unknown" {
+		if len(r) > 12 {
+			return r[:12]
+		}
+		return r
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range info.Settings {
+			if s.Key == "vcs.revision" && s.Value != "" {
+				if len(s.Value) > 12 {
+					return s.Value[:12]
+				}
+				return s.Value
+			}
+		}
+	}
+	return "dev"
+}
+
+func envBool(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(k))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
 
 func env(k, def string) string {
 	if v := os.Getenv(k); v != "" {
@@ -41,6 +74,11 @@ func main() {
 		AdminPassword:          os.Getenv("ODB_ADMIN_PASSWORD"),
 		TokenHarborBufferedMB:  *bufferMB,
 		MistralCacheAuditKeyID: *auditKeyID,
+		Slot:                   strings.TrimSpace(os.Getenv("ODB_SLOT")),
+		Revision:               resolvedRevision(),
+		Standby:                envBool("ODB_STANDBY"),
+		GatewayControlURL:      strings.TrimSpace(os.Getenv("ODB_GATEWAY_CONTROL_URL")),
+		GatewayTokenFile:       strings.TrimSpace(os.Getenv("ODB_GATEWAY_TOKEN_FILE")),
 	})
 	if err != nil {
 		log.Fatalf("startup: %v", err)

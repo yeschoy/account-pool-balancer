@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use apb_gateway::control::handle_control;
 use apb_gateway::proxy::{handle_proxy, new_proxy_client};
 use apb_gateway::replay::ReplayEngine;
-use apb_gateway::state::{GatewayConfig, GatewayState, Slot};
+use apb_gateway::state::{GatewayConfig, GatewayState, Slot, load_or_create_control_token};
 
 fn env_str(key: &str, default: &str) -> String {
     std::env::var(key)
@@ -57,12 +57,27 @@ async fn main() {
         let s = env_str("APB_GW_REPLAY_RULES_FILE", "/state/replay-rules.json");
         if s.is_empty() { None } else { Some(PathBuf::from(s)) }
     };
+    let control_token = {
+        let s = env_str("APB_GW_CONTROL_TOKEN_FILE", "/state/control.token");
+        if s.is_empty() {
+            None
+        } else {
+            match load_or_create_control_token(&PathBuf::from(&s)) {
+                Ok(tok) => Some(tok),
+                Err(e) => {
+                    eprintln!("[gateway] warning: control token file {s} unavailable: {e}");
+                    None
+                }
+            }
+        }
+    };
 
     let gw_state = GatewayState::new(GatewayConfig {
         blue_url: blue_url.clone(),
         green_url: green_url.clone(),
         default_slot,
         state_file,
+        control_token,
         auto_failover: env_bool("APB_GW_AUTO_FAILOVER", false),
         probe_interval: Duration::from_secs(env_u64("APB_GW_PROBE_INTERVAL_SEC", 5)),
         probe_timeout: Duration::from_millis(env_u64("APB_GW_PROBE_TIMEOUT_MS", 2000)),
@@ -166,7 +181,7 @@ async fn main() {
                     }
                 }
                 accept = control_listener.accept() => {
-                    let Ok((stream, _peer)) = accept else {
+                    let Ok((stream, peer_addr)) = accept else {
                         continue;
                     };
                     let _ = stream.set_nodelay(true);
@@ -175,7 +190,7 @@ async fn main() {
                     tokio::spawn(async move {
                         let io = TokioIo::new(stream);
                         let svc = service_fn(move |req| {
-                            handle_control(req, Arc::clone(&st), Arc::clone(&rp))
+                            handle_control(req, peer_addr, Arc::clone(&st), Arc::clone(&rp))
                         });
                         let _ = AutoServerBuilder::new(TokioExecutor::new())
                             .serve_connection(io, svc)
