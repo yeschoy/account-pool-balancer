@@ -1,0 +1,51 @@
+# Base runtime image for account-pool-balancer.
+# Contains heavy OS packages, Google Chrome, Playwright Chromium, Xvfb, and
+# Python venvs for the remaining browser/TLS registration workers (Deploy and Mistral).
+# Rebuild only when OS packages, Chrome version, or Python dependencies change
+# (via .github/workflows/build-base.yml or local `docker build -f Dockerfile.base`).
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates tzdata wget curl python3 python3-venv python3-pip \
+        libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libatomic1 \
+        libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
+        libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2 \
+        libatspi2.0-0 fonts-liberation \
+        xvfb xauth \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 odb && useradd -u 1000 -g 1000 -M -s /usr/sbin/nologin odb \
+    && mkdir -p /data /home/odb && chown 1000:1000 /data /home/odb
+
+# ---- Google Chrome stable (not Playwright's bundled Chromium) ----
+# Pin version to match the registration fingerprint baseline; override with
+# --build-arg CHROME_DEB_VERSION=<ver> if Google retires an older deb.
+ARG CHROME_DEB_VERSION="157.0.8103.78-1"
+RUN (wget -q -O /tmp/chrome.deb \
+        "https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_${CHROME_DEB_VERSION}_amd64.deb" \
+      || wget -q -O /tmp/chrome.deb \
+        "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb") \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends /tmp/chrome.deb \
+    && rm -f /tmp/chrome.deb \
+    && rm -rf /var/lib/apt/lists/* \
+    && google-chrome --version
+
+# ---- Deploy registrar venv (curl_cffi + Playwright) ----
+RUN python3 -m venv /opt/deploy-signup \
+    && /opt/deploy-signup/bin/pip install --no-cache-dir curl_cffi playwright websocket-client
+
+# ---- Mistral registrar venv (requests + Playwright + PySocks) ----
+RUN python3 -m venv /opt/mistral-signup \
+    && /opt/mistral-signup/bin/pip install --no-cache-dir requests playwright PySocks
+
+# Install Playwright Chromium into shared read-only path for uid 1000 runtime.
+RUN /opt/mistral-signup/bin/playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/* \
+    && chmod -R a+rX /opt/ms-playwright
+
+LABEL org.opencontainers.image.source="https://github.com/yeschoy/account-pool-balancer" \
+      org.opencontainers.image.description="Base runtime image for account-pool-balancer (Chrome, Playwright, Xvfb, Python venvs)"

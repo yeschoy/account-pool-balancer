@@ -1,0 +1,56 @@
+{
+  "rules": [
+    {
+      "id": "pool-a-to-pool-b-sample",
+      "enabled": false,
+      "sourceKeyHashes": [
+        "REPLACE_WITH_SHA256_OF_POOL_A_CLIENT_KEY_USE_scripts_gateway-ctl_hash-key"
+      ],
+      "sourcePaths": [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/responses"
+      ],
+      "sourceModels": [
+        "deepseek-v4-1-flash-1017"
+      ],
+      "sampleRate": 0.1,
+      "maxRpm": 30,
+      "maxConcurrency": 4,
+      "maxBodyBytes": 4194304,
+      "timeoutSec": 120,
+      "target": "active",
+      "targetAuthHeader": "Authorization",
+      "targetApiKey": "REPLACE_WITH_POOL_B_DOWNSTREAM_API_KEY",
+      "modelMap": {
+        "deepseek-v4-1-flash-1017": "zai-glm-5-3"
+      },
+      "defaultTargetModel": "",
+      "stripHeaders": [
+        "X-Opencode-Session"
+      ],
+      "extraHeaders": {
+        "X-APB-Replay": "1"
+      }
+    },
+    {
+      "id": "prod-to-standby-canary",
+      "enabled": false,
+      "sourceKeyHashes": [],
+      "sourcePaths": [
+        "/v1/chat/completions"
+      ],
+      "sourceModels": [],
+      "sampleRate": 0.05,
+      "maxRpm": 60,
+      "maxConcurrency": 4,
+      "maxBodyBytes": 4194304,
+      "timeoutSec": 90,
+      "target": "standby",
+      "targetApiKey": "",
+      "extraHeaders": {
+        "X-APB-Replay": "1"
+      }
+    }
+  ]
+}

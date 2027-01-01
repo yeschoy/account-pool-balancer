@@ -45,6 +45,48 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
 记录保留。清理前核对绝对路径，不触碰线上数据；仍需保留的临时产物登记
 `_tmp_artifacts.md`。清理不得省略备份与回退保护。
 
+## 自动化构建与一键部署流程（GHCR + 脚本）
+
+日常频繁更新统一走 **GitHub Actions 构建推送 GHCR + 本地一键脚本在 OVH 拉取切换**，不再手工打包上传源码或在 OVH 现场构建：
+
+1. **基础镜像与业务镜像分层**：
+   - `Dockerfile.base`（workflow：`.github/workflows/build-base.yml`）：封装 Chrome、Playwright Chromium、Xvfb 与 `/opt/deploy-signup`、`/opt/mistral-signup` 虚拟环境，发布至 `ghcr.io/yeschoy/account-pool-balancer-base:latest`；仅在修改 `Dockerfile.base` 或手动 `workflow_dispatch` 时重建。
+   - `Dockerfile`（workflow：`.github/workflows/ci-publish.yml`）：推送到 `master` 自动运行 `go vet`、`go test -count=1 ./...`、`node --check`、前端单测与 `bash -n scripts/*.sh`；全部通过后基于基础镜像编译 Go 二进制并推送 `ghcr.io/yeschoy/account-pool-balancer:latest` 与 `:<short-sha>`（含 OCI `revision` 标签）。
+2. **一键上线（同时支持主服务与 TokenHub）**：
+   - 主服务：`./scripts/deploy-ovh.sh --service account-pool-balancer --tag <short-sha>`（或 `--head` / 默认 `latest`）
+   - TokenHub：`./scripts/deploy-ovh.sh --service tokenhub-balancer --tag <short-sha>`
+   - 预检只读演练：追加 `--dry-run`
+   - 脚本行为：停机前在 OVH 完成 `docker pull` 与目标 `deploy-image.override.yml` 语法校验；保留当前镜像为 `<service>:rollback-<ts>`；停机窗口仅做轻量原子备份（`config.json`、`.env`、`docker-compose.yml`、`deploy-image.override.yml`，不再在停机窗口打 90MB `data.tgz`），通过 `docker compose -f docker-compose.yml -f deploy-image.override.yml up -d --no-build --no-deps <service>` 切换；自动核验宿主机 `/healthz`、Docker `healthy`、`1000:1000`、`init=true`、`Config.Healthcheck`、`ai-internal` 别名以及 `new-api` 内网探活（主服务同时校验 `account-pool-balancer` 与 `opendesign-balancer` 双别名）。
+3. **一键回退**：
+   - `./scripts/rollback-ovh.sh --service account-pool-balancer`（或 `tokenhub-balancer`，自动读取 `/home/ubuntu/backups/<service>/latest-rollback.env`，也可用 `--image <tag>` 指定）
+   - 仅切换镜像并复跑完整健康与 `new-api` 探活，**绝不覆盖**上线后的实时 `data/`。
+4. **停机窗口外全量异步备份**：
+   - `./scripts/backup-ovh-data.sh --service all --keep 7`（支持单服务或 `all`，零停机打包 `data.tgz` + `gzip -t` + SHA256 校验，自动清理超出保留份数的旧 `full-*` 目录）。
+
+### 稳定入口网关（Rust `apb-gateway`）+ 蓝绿零中断切换 + 实时流量镜像
+
+主服务 `account-pool-balancer` 支持在入口前置独立 Rust 网关容器（`gateway/`、`Dockerfile.gateway`、`.github/workflows/ci-gateway.yml`、`docker-compose.bluegreen.yml`），业务容器拆为 `account-pool-balancer-blue` 与 `account-pool-balancer-green` 双槽位：
+
+- **零报错蓝绿切换**：
+  - 网关容器常年不重启，固定占有 `127.0.0.1:8790` 与 `ai-internal` 双别名（`account-pool-balancer` / `opendesign-balancer`）；控制口 `127.0.0.1:8799` 仅监听容器回环，不对外网或内网暴露。
+  - 当 OVH 目录启用 `docker-compose.bluegreen.yml` 并运行网关后，`./scripts/deploy-ovh.sh` 与 `./scripts/rollback-ovh.sh` 会自动走蓝绿模式：先向旧槽位发 `SIGUSR1` 刷盘并冻结 `metadata.json` / 暂停重复额度轮询 → 拉新镜像启动空闲槽位并通过 `/healthz`（失败自动 `SIGUSR2` 恢复旧槽，用户零感知）→ 调用网关 `/_gateway/switch` 原子切流（旧流继续吐完、新请求 0ms 进新槽）→ 验收双别名后优雅排空停止旧槽（最多等 60 秒）。
+  - `logstore` 每次启动独占递增新分片（`O_CREATE|O_EXCL`），双槽交接期共用 `./data` 不写花日志。
+- **实时流量镜像（A 号池 → B 号池 / 新版绿槽）**：
+  - 规则文件位于 OVH `/home/ubuntu/project/account-pool-balancer/gateway-state/replay-rules.json`（模板见 `deploy/gateway/replay-rules.example.json`，`0600` 权限，不入库）。
+  - 支持按源 Key SHA-256 哈希（可用 `./scripts/gateway-ctl.sh hash-key` 本地无回显计算）、路径前缀、源模型名匹配，异步复制请求并替换目标 Key / 顶层 JSON `model` / 目标槽位（`active` / `standby` / `blue` / `green` / 指定 URL），附带采样率、RPM、最大并发、最大体长保护与防循环头 `X-APB-Replay: 1`；主请求链路不受任何重放失败或超时影响。
+- **网关运维 CLI（`scripts/gateway-ctl.sh`）**：
+  - 查看状态：`./scripts/gateway-ctl.sh status`
+  - 手动切槽：`./scripts/gateway-ctl.sh switch blue|green`
+  - 自动故障摘除开关：`./scripts/gateway-ctl.sh auto-failover on|off`
+  - 查看重放规则与统计：`./scripts/gateway-ctl.sh rules`
+  - 热重载重放规则（不重启网关）：`./scripts/gateway-ctl.sh reload`
+  - 重置重放统计：`./scripts/gateway-ctl.sh reset-stats`
+- **首次从单容器迁移到蓝绿网关的一次性步骤（在 OVH `/home/ubuntu/project/account-pool-balancer`）**：
+  1. 准备目录与文件：`mkdir -p -m 700 gateway-state`，上传 `docker-compose.bluegreen.yml` 并按需放置 `gateway-state/replay-rules.json`（`0600`）。
+  2. 先拉取镜像：`docker pull ghcr.io/yeschoy/account-pool-balancer-gateway:latest` 与目标 `ghcr.io/yeschoy/account-pool-balancer:<tag>`。
+  3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
+  4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
+
 ## TokenHub 独立容器纯透传网关与缓存键加固上线（2027-01-01 17:31 UTC，9c655da）
 
 - 目标服务：独立容器 `tokenhub-balancer`（`/home/ubuntu/project/tokenhub-balancer`，宿主机 `127.0.0.1:8792 -> 8790`，内网 `http://tokenhub-balancer:8790`）；主服务 `account-pool-balancer`（`release-775b53f-20261231T134021Z`）保持原样未触碰。

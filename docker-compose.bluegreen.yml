@@ -1,0 +1,90 @@
+# Blue/Green zero-downtime deployment topology for account-pool-balancer.
+#
+# - `account-pool-balancer` is the ultra-stable Rust L7 gateway (apb-gateway) that
+#   permanently owns 127.0.0.1:8790 and the ai-internal aliases
+#   `account-pool-balancer` + `opendesign-balancer`. It never restarts on odb deploys.
+# - `account-pool-balancer-blue` and `account-pool-balancer-green` are identical odb
+#   backend slots sharing ./data. Only one slot serves live traffic at a time; during
+#   deploys the inactive slot starts, passes /healthz, receives traffic atomically,
+#   and the previous slot drains in-flight streams cleanly before stopping.
+
+x-odb-slot: &odb-slot
+  image: "${ODB_IMAGE:-ghcr.io/yeschoy/account-pool-balancer:latest}"
+  init: true
+  restart: unless-stopped
+  mem_limit: "${ODB_MEMORY_LIMIT:-12g}"
+  memswap_limit: "${ODB_MEMORY_SWAP_LIMIT:-12g}"
+  ulimits:
+    nofile:
+      soft: 131072
+      hard: 131072
+  stop_grace_period: 65s
+  user: "${ODB_UID:-1000}:${ODB_GID:-1000}"
+  environment:
+    - ODB_ADMIN_USERNAME=${ODB_ADMIN_USERNAME:-werelay12580}
+    - ODB_ADMIN_PASSWORD=${ODB_ADMIN_PASSWORD:-}
+    - TZ=Asia/Shanghai
+    - GOMEMLIMIT=${ODB_GOMEMLIMIT:-10GiB}
+    - ODB_TH_BUFFER_MB=${ODB_TH_BUFFER_MB:-2048}
+    - ODB_SHUTDOWN_TIMEOUT_SEC=${ODB_SHUTDOWN_TIMEOUT_SEC:-60}
+  volumes:
+    - ./data:/data
+  networks:
+    - ai-internal
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8790/healthz"]
+    interval: 15s
+    timeout: 5s
+    retries: 3
+
+services:
+  account-pool-balancer:
+    image: "${APB_GATEWAY_IMAGE:-ghcr.io/yeschoy/account-pool-balancer-gateway:latest}"
+    container_name: account-pool-balancer
+    init: true
+    restart: unless-stopped
+    mem_limit: "512m"
+    memswap_limit: "512m"
+    ulimits:
+      nofile:
+        soft: 131072
+        hard: 131072
+    stop_grace_period: 35s
+    user: "${ODB_UID:-1000}:${ODB_GID:-1000}"
+    environment:
+      - APB_GW_LISTEN_ADDR=0.0.0.0:8790
+      - APB_GW_CONTROL_ADDR=127.0.0.1:8799
+      - APB_GW_BLUE_URL=http://account-pool-balancer-blue:8790
+      - APB_GW_GREEN_URL=http://account-pool-balancer-green:8790
+      - APB_GW_DEFAULT_SLOT=blue
+      - APB_GW_STATE_FILE=/state/gateway-state.json
+      - APB_GW_REPLAY_RULES_FILE=/state/replay-rules.json
+      - APB_GW_AUTO_FAILOVER=${APB_GW_AUTO_FAILOVER:-false}
+      - APB_GW_PROBE_INTERVAL_SEC=${APB_GW_PROBE_INTERVAL_SEC:-5}
+      - APB_GW_FAIL_THRESHOLD=${APB_GW_FAIL_THRESHOLD:-3}
+    volumes:
+      - ./gateway-state:/state
+    ports:
+      - "127.0.0.1:8790:8790"
+    networks:
+      ai-internal:
+        aliases:
+          - account-pool-balancer
+          - opendesign-balancer
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8799/_gateway/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  account-pool-balancer-blue:
+    <<: *odb-slot
+    container_name: account-pool-balancer-blue
+
+  account-pool-balancer-green:
+    <<: *odb-slot
+    container_name: account-pool-balancer-green
+
+networks:
+  ai-internal:
+    external: true
