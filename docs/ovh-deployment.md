@@ -87,6 +87,20 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
   3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
   4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
 
+## 主服务迁移至 Rust 稳定网关 + 蓝绿零中断架构并上线（2027-01-01 21:00 UTC，daf6242）
+
+- 目标服务：主服务 `account-pool-balancer`（`/home/ubuntu/project/account-pool-balancer`）；`tokenhub-balancer`（`9c655da`）未触碰。
+- 入库：`83b6206`（彻底删除 Liner/Telnyx/50X AI/ALTapi/Perch 5 个废弃号池并保留配置兼容，补齐蓝绿双槽交接期 `logstore` 独占分片 `O_CREATE|O_EXCL`、`SIGUSR1`/`SIGUSR2` 刷盘冻结与 `SIGTERM` 优雅排空）+ `daf6242`（新增 Rust 入口网关 `apb-gateway`、实时流量镜像引擎、GHCR 三条 CI 镜像流水线、`docker-compose.bluegreen.yml` 与 OVH 部署/回退/全量备份/网关控制脚本）。GitHub Actions 全部构建推送成功：`account-pool-balancer-base:latest`、`account-pool-balancer:daf6242`（`sha256:70d39bf2…`）、`account-pool-balancer-gateway:daf6242`（`sha256:eca20e02…`）。
+- 预检：线上原单容器 `account-pool-balancer:release-775b53f-20261231T134021Z`（healthy、0 重启、1000:1000、`init=true`、`Memory=12GiB`），磁盘余 300G、可用内存 56GiB；停机前在 OVH 完成两个 GHCR 镜像拉取（耗时 ~18 秒）、上传 `docker-compose.bluegreen.yml` 与 `replay-rules.example.json`、创建 `gateway-state/`（`0700`）并校验 `docker-compose.bluegreen.yml` + `deploy-slot-blue.override.yml` 配置合法。旧镜像保留为 `account-pool-balancer:rollback-20270101T210025Z`。
+- 切换（一次性单容器→蓝绿网关迁移）：停止并移除原单容器 `account-pool-balancer` → 轻量原子备份 `data/config.json`（SHA256 前16位 `7d0814f96e6e52d5`，rev 7525）、`.env`、`docker-compose.yml`、`deploy-image.override.yml`、`docker-compose.bluegreen.yml` 至 `/home/ubuntu/backups/account-pool-balancer/20270101T210025Z-bluegreen-migration-daf6242/`（`0700`）→ 同步启动 `account-pool-balancer-blue`（`ghcr.io/yeschoy/account-pool-balancer:daf6242`）与入口网关 `account-pool-balancer`（`ghcr.io/yeschoy/account-pool-balancer-gateway:latest`）。宿主机经网关至蓝槽首次 `/healthz` 恢复停机耗时 **1.23 秒**，双容器 Docker `healthy` 确认耗时 **15.16 秒**。
+- 验收：
+  - `account-pool-balancer`（Rust 网关）：`healthy`、0 重启、1000:1000、`init=true`、`Memory=512MiB`（实占 28.87 MiB / CPU 1.71%）、`Healthcheck` 存在、`rev=daf6242`；上线 1 分钟内平稳代理 331 MB / 328 MB 实时流量（`in_flight=64`）。
+  - `account-pool-balancer-blue`（`odb` 业务槽）：`healthy`、0 重启、1000:1000、`init=true`、`Memory=12GiB`（实占 543.2 MiB）、`Healthcheck` 存在、`rev=daf624240c2d0268373d9fdd5be1b0268fcfa708`。
+  - `ai-internal` 双别名完整保留（`account-pool-balancer` + `opendesign-balancer`）；`new-api` 容器分别请求 `http://account-pool-balancer:8790/healthz` 与 `http://opendesign-balancer:8790/healthz` 均返回 `{"ok":true}`；公网 `https://ods.yeschoy.io/healthz` 返回 `HTTP 200 {"ok":true}`；`new-api` 渠道 URL 无需任何修改。
+  - `config.json` 正常平滑升级（`rev 7525 -> 7526`，移除 5 个废弃号池旧配置键及废弃条目，保留全部 543 个活跃账号与 20 个活跃 clientKey）；启动日志零错误。
+  - `./scripts/deploy-ovh.sh --service account-pool-balancer --head --dry-run` 自动识别 `mode=bluegreen zero-downtime`（`active_slot=blue -> target_slot=green`）；`./scripts/gateway-ctl.sh status` 正常返回状态。
+- 回退：后续日常版本回退直接执行 `./scripts/rollback-ovh.sh --service account-pool-balancer`（零中断切回上一个槽位/镜像）；若需撤回至单容器形态，停网关与蓝槽后切回 `docker-compose.yml` + `deploy-image.override.yml`（指向 `account-pool-balancer:rollback-20270101T210025Z`），不覆盖上线后的 `data/`。
+
 ## TokenHub 独立容器纯透传网关与缓存键加固上线（2027-01-01 17:31 UTC，9c655da）
 
 - 目标服务：独立容器 `tokenhub-balancer`（`/home/ubuntu/project/tokenhub-balancer`，宿主机 `127.0.0.1:8792 -> 8790`，内网 `http://tokenhub-balancer:8790`）；主服务 `account-pool-balancer`（`release-775b53f-20261231T134021Z`）保持原样未触碰。
