@@ -382,7 +382,7 @@ func (s *Server) tencentCloudMaaSIdentity(cfg *config.Config, scope string, h ht
 	// regardless so headerless Prompt Cache still works.
 	convFP := ""
 	if plan.ident.Fingerprint == "" {
-		if stable := tcmaasStableConversation(tcmaasRoutingHistory(body)); stable != "" {
+		if stable := tcmaasStableConversation(body); stable != "" {
 			convFP = s.fingerprint(scope, "tcmaas-conv", stable)
 			if cfg.Routing.FallbackHash {
 				plan.ident = Identity{
@@ -505,384 +505,106 @@ func normalizeVolatileTimestamps(s string) string {
 	return s
 }
 
-const tcmaasMaxLeadingItems = 12
-
-// tcmaasRoutingHistory lazily decodes only the leading messages/input slice
-// needed by tcmaasStableConversation without affecting shared routingHistory
-// behavior for other providers.
-func tcmaasRoutingHistory(body map[string]any) map[string]any {
-	var out map[string]any
-	for _, key := range []string{"messages", "input"} {
-		if raw, ok := body[key].(json.RawMessage); ok {
-			if out == nil {
-				out = make(map[string]any, len(body))
-				for k, v := range body {
-					out[k] = v
-				}
-			}
-			out[key] = tcmaasLeadingItems(raw)
-		}
-	}
-	if out != nil {
-		return out
-	}
-	return body
-}
-
-// tcmaasLeadingItems decodes messages/input items up through the first
-// assistant boundary plus the first post-assistant user turn (capped at
-// tcmaasMaxLeadingItems). Keeping all pre-assistant user messages prevents
-// agents that inject shared <environment_context> as user[0] and the real task
-// as user[1] from collapsing onto one cache key.
-func tcmaasLeadingItems(v []byte) any {
-	if len(v) == 0 {
-		return nil
-	}
-	if v[0] == '"' {
-		var s string
-		_ = json.Unmarshal(v, &s)
-		return s
-	}
-	if v[0] != '[' {
-		return nil
-	}
-	out := make([]any, 0, 6)
-	var seenAssistant, seenPostUser bool
-	i := skipSpace(v, 1)
-	for i < len(v) && v[i] != ']' && len(out) < tcmaasMaxLeadingItems {
-		e := skipValue(v, i)
-		if e < 0 {
-			break
-		}
-		var x any
-		if json.Unmarshal(v[i:e], &x) == nil {
-			out = append(out, x)
-			if m, ok := x.(map[string]any); ok {
-				role, _ := m["role"].(string)
-				typ, _ := m["type"].(string)
-				if role == "assistant" || role == "model" || typ == "function_call" || typ == "reasoning" {
-					seenAssistant = true
-				} else if seenAssistant && role == "user" {
-					if a, _ := tcmaasContentAnchor(m["content"]); a != "" {
-						seenPostUser = true
-					}
-				}
-			}
-		}
-		if seenAssistant && seenPostUser {
-			break
-		}
-		i = skipSpace(v, e)
-		if i < len(v) && v[i] == ',' {
-			i = skipSpace(v, i+1)
-		}
-	}
-	return out
-}
-
-func tcmaasExtractMultimodal(content any) string {
-	parts, ok := content.([]any)
-	if !ok {
-		return ""
-	}
-	var b strings.Builder
-	for _, raw := range parts {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		typ, _ := m["type"].(string)
-		switch typ {
-		case "image_url", "input_image":
-			b.WriteString(typ)
-			b.WriteByte(':')
-			if u, ok := m["image_url"].(string); ok {
-				b.WriteString(clip(u, 256))
-			} else if um, ok := m["image_url"].(map[string]any); ok {
-				if u, ok := um["url"].(string); ok {
-					b.WriteString(clip(u, 256))
-				}
-			} else if u, ok := m["url"].(string); ok {
-				b.WriteString(clip(u, 256))
-			} else if fid, ok := m["file_id"].(string); ok {
-				b.WriteString(fid)
-			}
-			b.WriteByte('\n')
-		case "image", "document":
-			b.WriteString(typ)
-			b.WriteByte(':')
-			if src, ok := m["source"].(map[string]any); ok {
-				if mt, ok := src["media_type"].(string); ok {
-					b.WriteString(mt)
-					b.WriteByte(':')
-				}
-				if data, ok := src["data"].(string); ok {
-					b.WriteString(clip(data, 256))
-				} else if u, ok := src["url"].(string); ok {
-					b.WriteString(clip(u, 256))
-				}
-			}
-			b.WriteByte('\n')
-		case "input_file", "file":
-			b.WriteString(typ)
-			b.WriteByte(':')
-			if fid, ok := m["file_id"].(string); ok {
-				b.WriteString(fid)
-			} else if fn, ok := m["filename"].(string); ok {
-				b.WriteString(fn)
-			}
-			b.WriteByte('\n')
-		}
-	}
-	return b.String()
-}
-
-func tcmaasToolCallsAnchor(raw any) string {
-	list, ok := raw.([]any)
-	if !ok || len(list) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	for i, it := range list {
-		if i >= 4 {
-			break
-		}
-		m, ok := it.(map[string]any)
-		if !ok {
-			continue
-		}
-		if fn, ok := m["function"].(map[string]any); ok {
-			name, _ := fn["name"].(string)
-			args, _ := fn["arguments"].(string)
-			if name != "" {
-				if b.Len() > 0 {
-					b.WriteByte(';')
-				}
-				b.WriteString("tool:")
-				b.WriteString(name)
-				if args != "" {
-					b.WriteByte(':')
-					b.WriteString(clip(args, 256))
-				}
-				continue
-			}
-		}
-		if name, _ := m["name"].(string); name != "" {
-			if b.Len() > 0 {
-				b.WriteByte(';')
-			}
-			b.WriteString("tool:")
-			b.WriteString(name)
-		}
-	}
-	return b.String()
-}
-
-// tcmaasContentAnchor returns a deterministic anchor combining text and any
-// multimodal descriptors in one message so image-only prompts or identical
-// text paired with distinct screenshots never collapse onto one cache key.
-func tcmaasContentAnchor(content any) (string, bool) {
-	text := contentText(content)
-	media := tcmaasExtractMultimodal(content)
-	switch {
-	case text != "" && media != "":
-		return text + "\n" + media, true
-	case media != "":
-		return media, true
-	default:
-		return text, false
-	}
-}
-
-var tcmaasGenericStarters = map[string]bool{
-	"hello":           true,
-	"continue":        true,
-	"start":           true,
-	"begin":           true,
-	"proceed":         true,
-	"resume":          true,
-	"go ahead":        true,
-	"keep going":      true,
-	"please continue": true,
-	"你好呀":             true,
-	"你好啊":             true,
-	"请继续":             true,
-	"继续吧":             true,
-	"开始吧":             true,
-	"帮我看看":            true,
-}
-
-// tcmaasIsGenericShortStarter flags low-entropy openers ("hi", "你好", "继续",
-// "hello", "continue", …) that cannot distinguish parallel headerless agent
-// conversations on their own. Real tasks (e.g. "Refactor pool") return false
-// so turn 1 and turn 2 stay on the exact same cache key.
-func tcmaasIsGenericShortStarter(s string) bool {
-	trimmed := strings.TrimSpace(s)
-	trimmed = strings.Trim(trimmed, "!?.。！？，,~…")
-	trimmed = strings.TrimSpace(trimmed)
-	if trimmed == "" {
-		return true
-	}
-	if len([]rune(trimmed)) <= 4 {
-		return true
-	}
-	return tcmaasGenericStarters[strings.ToLower(trimmed)]
-}
-
 // tcmaasStableConversation produces a deterministic conversation signature for
-// headerless clients:
-//   - Includes the target model so distinct models never share one conv- key.
-//   - Collects all leading system/developer prompts (with volatile date/time
-//     strings normalized for hashing only; forwarded bytes stay untouched).
-//   - Collects ALL user messages before the first assistant turn (both text
-//     and multimodal descriptors), so agents that put shared boilerplate in
-//     user[0] and the real task in user[1] get distinct keys from turn 1 while
-//     staying 100% stable across turns 1..N.
+// headerless clients by reusing the zero-map-allocation streaming scanner and
+// zero-regex timestamp normalizer from mistral_stable_conversation.go while
+// keeping TokenHub's model scoping (so switching models never shares one conv-
+// prompt_cache_key):
+//   - Scans json.RawMessage directly (bounded to 12 leading items) and stops
+//     immediately at the first assistant turn on real tasks.
+//   - Collects all leading system/developer prompts and ALL pre-assistant user
+//     messages (including bounded head+tail SHA-256 digests for >256B base64
+//     images/documents so distinct screenshots with identical PNG headers never
+//     collide).
 //   - When the last leading user message is a generic low-entropy opener
-//     (e.g. "hi", "你好", "继续") and the conversation has progressed past turn 1,
-//     incorporates the first assistant turn + first follow-up user turn so
-//     turns 2..N separate cleanly without collapsing parallel chats.
+//     ("hi", "你好", "继续", …), incorporates the clipped first assistant anchor
+//     (content / tool_calls / reasoning->function_call) and first post-assistant
+//     user turn, all streamed through volatile timestamp normalization.
 func tcmaasStableConversation(body map[string]any) string {
-	var sysParts []string
-	var userParts []string
-	var lastUserHasMedia bool
-	var firstAssistant string
-	var postAssistantUser string
+	var acc mistralConvAcc
+	acc.sysParts = acc.sysBuf[:0]
+	acc.userParts = acc.userBuf[:0]
 
 	if v, ok := body["system"]; ok {
 		if t := contentText(v); t != "" {
-			sysParts = append(sysParts, t)
+			acc.sysParts = append(acc.sysParts, t)
 		}
 	}
 	if v, ok := body["instructions"].(string); ok && v != "" {
-		sysParts = append(sysParts, v)
+		acc.sysParts = append(acc.sysParts, v)
 	}
 	if v, ok := body["systemInstruction"]; ok {
 		if t := geminiPartsText(v); t != "" {
-			sysParts = append(sysParts, t)
+			acc.sysParts = append(acc.sysParts, t)
 		}
 	}
 
-	scan := func(items []any) {
-		seenAssistant := false
-		for _, it := range items {
-			m, ok := it.(map[string]any)
-			if !ok {
-				continue
-			}
-			role, _ := m["role"].(string)
-			typ, _ := m["type"].(string)
-			if !seenAssistant {
-				switch role {
-				case "system", "developer":
-					if t := contentText(m["content"]); t != "" {
-						sysParts = append(sysParts, t)
-					}
-					continue
-				case "user":
-					if a, hasMedia := tcmaasContentAnchor(m["content"]); a != "" {
-						userParts = append(userParts, a)
-						lastUserHasMedia = hasMedia
-					}
-					continue
-				case "assistant", "model":
-					seenAssistant = true
-					if a, _ := tcmaasContentAnchor(m["content"]); a != "" {
-						firstAssistant = a
-					} else if tc := tcmaasToolCallsAnchor(m["tool_calls"]); tc != "" {
-						firstAssistant = tc
-					} else if name, _ := m["name"].(string); name != "" {
-						firstAssistant = "tool:" + name
-					}
-					continue
-				}
-				if typ == "function_call" || typ == "reasoning" {
-					seenAssistant = true
-					if name, _ := m["name"].(string); name != "" {
-						args, _ := m["arguments"].(string)
-						firstAssistant = typ + ":" + name + ":" + clip(args, 256)
-					}
-					continue
-				}
-			} else {
-				if firstAssistant == "" && (role == "assistant" || role == "model") {
-					if a, _ := tcmaasContentAnchor(m["content"]); a != "" {
-						firstAssistant = a
-					}
-				}
-				if postAssistantUser == "" && role == "user" {
-					if a, _ := tcmaasContentAnchor(m["content"]); a != "" {
-						postAssistantUser = a
-						return
-					}
-				}
-			}
-		}
+	switch msgs := body["messages"].(type) {
+	case json.RawMessage:
+		scanMistralRawItems(msgs, &acc)
+	case []any:
+		scanMistralDecodedItems(msgs, &acc)
 	}
 
-	if msgs, ok := body["messages"].([]any); ok {
-		scan(msgs)
-	}
 	switch in := body["input"].(type) {
+	case json.RawMessage:
+		raw := trimJSONSpace(in)
+		if len(raw) > 0 && raw[0] == '"' {
+			if len(acc.userParts) == 0 {
+				if s := mistralFastString(raw); s != "" {
+					acc.userParts = append(acc.userParts, s)
+				}
+			}
+		} else if len(raw) > 0 && raw[0] == '[' {
+			scanMistralRawItems(raw, &acc)
+		}
 	case string:
-		if in != "" && len(userParts) == 0 {
-			userParts = append(userParts, in)
+		if in != "" && len(acc.userParts) == 0 {
+			acc.userParts = append(acc.userParts, in)
 		}
 	case []any:
-		scan(in)
-	}
-	if contents, ok := body["contents"].([]any); ok && len(userParts) == 0 {
-		seenModel := false
-		for _, it := range contents {
-			m, ok := it.(map[string]any)
-			if !ok {
-				continue
-			}
-			role, _ := m["role"].(string)
-			if !seenModel {
-				if role == "user" {
-					if t := geminiPartsText(m["parts"]); t != "" {
-						userParts = append(userParts, t)
-					}
-				} else if role == "model" || role == "assistant" {
-					seenModel = true
-					firstAssistant = geminiPartsText(m["parts"])
-				}
-			} else if postAssistantUser == "" && role == "user" {
-				if t := geminiPartsText(m["parts"]); t != "" {
-					postAssistantUser = t
-					break
-				}
-			}
-		}
+		scanMistralDecodedItems(in, &acc)
 	}
 
-	if len(sysParts) == 0 && len(userParts) == 0 {
+	if contents, ok := body["contents"].([]any); ok && len(acc.userParts) == 0 {
+		scanMistralGeminiContents(contents, &acc)
+	}
+
+	if len(acc.sysParts) == 0 && len(acc.userParts) == 0 {
 		return ""
 	}
-	sys := normalizeVolatileTimestamps(strings.Join(sysParts, "\n\x1e\n"))
-	user := normalizeVolatileTimestamps(strings.Join(userParts, "\n\x1e\n"))
 
-	followUp := ""
-	if len(userParts) > 0 && !lastUserHasMedia && tcmaasIsGenericShortStarter(userParts[len(userParts)-1]) {
-		if firstAssistant != "" || postAssistantUser != "" {
-			followUp = firstAssistant + "\x1e" + postAssistantUser
-		}
+	var hw mistralNormHashWriter
+	hw.h = sha256.New()
+	hw.writeRaw("tcmaas-v2")
+	hw.writeSepSection()
+	hw.writeRaw("model")
+	hw.writeSepPart()
+	hw.writeEscapedRun(strings.TrimSpace(lookup(body, "model")))
+	hw.writeSepSection()
+	hw.writeRaw("sys")
+	for _, p := range acc.sysParts {
+		hw.writeSepPart()
+		hw.writeNormalized(p)
 	}
-
-	model := strings.TrimSpace(lookup(body, "model"))
-	digest := sha256.New()
-	writePart := func(p string) {
-		digest.Write([]byte(strconv.Itoa(len(p))))
-		digest.Write([]byte{':'})
-		digest.Write([]byte(p))
-		digest.Write([]byte{0})
+	hw.writeSepSection()
+	hw.writeRaw("user")
+	for _, p := range acc.userParts {
+		hw.writeSepPart()
+		hw.writeNormalized(p)
 	}
-	writePart(model)
-	writePart(sys)
-	writePart(user)
-	writePart(followUp)
-	return hex.EncodeToString(digest.Sum(nil))
+	hw.writeSepSection()
+	hw.writeRaw("follow")
+	if acc.firstAssistant != "" || acc.postAssistantUser != "" {
+		hw.writeSepPart()
+		hw.writeNormalized(acc.firstAssistant)
+		hw.writeSepPart()
+		hw.writeNormalized(acc.postAssistantUser)
+	}
+	hw.flush()
+	var sum [sha256.Size]byte
+	hw.h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:])
 }
 
 // normalizeTencentCloudCacheAlias losslessly rewrites camelCase promptCacheKey

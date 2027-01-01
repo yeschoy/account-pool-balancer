@@ -1169,3 +1169,127 @@ func TestTencentCloudMaaSRefinements(t *testing.T) {
 		}
 	}
 }
+
+func TestTencentCloudMaaSStreamingFallbackHardening(t *testing.T) {
+	e := newTCEnv(t)
+
+	// 1. Distinct Base64 PNG screenshots sharing an identical >256B PNG header
+	//    prefix and identical user text must not collide on prompt_cache_key,
+	//    and must stay stable on turn 2.
+	pngPrefix := "data:image/png;base64," + strings.Repeat("iVBORw0KGgoAAAANSUhEUgAAB4AAAAQ4", 20)
+	imgReq := func(bodyTag string, turn2 bool) string {
+		msgs := []any{
+			map[string]any{"role": "system", "content": "Visual assistant"},
+			map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "text", "text": "看这张报错截图"},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": pngPrefix + bodyTag}},
+			}},
+		}
+		if turn2 {
+			msgs = append(msgs,
+				map[string]any{"role": "assistant", "content": "看到报错了"},
+				map[string]any{"role": "user", "content": "怎么修"},
+			)
+		}
+		b, _ := json.Marshal(map[string]any{"model": "hy4-flash", "messages": msgs})
+		return string(b)
+	}
+	for _, body := range []string{imgReq("SCREENSHOT_A_BODY", false), imgReq("SCREENSHOT_A_BODY", true), imgReq("SCREENSHOT_B_BODY", false)} {
+		if r, out := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", body, nil); r.StatusCode != 200 {
+			t.Fatalf("img request failed: status=%d body=%s", r.StatusCode, out)
+		}
+	}
+	imgCalls := e.snapshot()
+	ckA1, _ := extractJSONField(t, imgCalls[0].body, "prompt_cache_key")
+	ckA2, _ := extractJSONField(t, imgCalls[1].body, "prompt_cache_key")
+	ckB1, _ := extractJSONField(t, imgCalls[2].body, "prompt_cache_key")
+	if ckA1 == "" || ckA1 != ckA2 {
+		t.Fatalf("multimodal screenshot key changed across turns: %q vs %q", ckA1, ckA2)
+	}
+	if ckA1 == ckB1 {
+		t.Fatalf("distinct screenshots with identical >256B PNG header collided on %q", ckA1)
+	}
+
+	// 2. Responses reasoning (empty name) followed by function_call separates
+	//    parallel generic-opener ("继续") sessions.
+	e.resetCalls()
+	respFn := func(fnName string) string {
+		b, _ := json.Marshal(map[string]any{
+			"model":        "hy4-flash",
+			"instructions": "Codex agent",
+			"input": []any{
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": "继续"}}},
+				map[string]any{"type": "reasoning", "summary": []any{map[string]any{"type": "summary_text", "text": "thinking"}}},
+				map[string]any{"type": "function_call", "name": fnName, "arguments": `{"path":"a.go"}`},
+			},
+		})
+		return string(b)
+	}
+	for _, body := range []string{respFn("read_file"), respFn("run_sql")} {
+		if r, out := e.doAs(t, "downstream-tc-1", "/v1/responses", body, nil); r.StatusCode != 200 {
+			t.Fatalf("responses reasoning+fn failed: status=%d body=%s", r.StatusCode, out)
+		}
+	}
+	rCalls := e.snapshot()
+	rkA, _ := extractJSONField(t, rCalls[0].body, "prompt_cache_key")
+	rkB, _ := extractJSONField(t, rCalls[1].body, "prompt_cache_key")
+	if rkA == "" || rkA == rkB {
+		t.Fatalf("Responses reasoning+function_call sessions collided on %q", rkA)
+	}
+
+	// 3. Volatile timestamps inside generic-opener followUp (firstAssistant /
+	//    postAssistantUser) normalize cleanly across turns.
+	e.resetCalls()
+	fu1 := `{"model":"hy4-flash","messages":[{"role":"system","content":"Agent"},{"role":"user","content":"你好"},{"role":"assistant","content":"你好，当前时间 2027-01-02T10:00:01Z"},{"role":"user","content":"请排查 10:00:01 的慢查询"}]}`
+	fu2 := `{"model":"hy4-flash","messages":[{"role":"system","content":"Agent"},{"role":"user","content":"你好"},{"role":"assistant","content":"你好，当前时间 2027-01-02T10:05:30Z"},{"role":"user","content":"请排查 10:05:30 的慢查询"},{"role":"assistant","content":"正在分析"},{"role":"user","content":"看看索引"}]}`
+	for _, body := range []string{fu1, fu2} {
+		if r, out := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", body, nil); r.StatusCode != 200 {
+			t.Fatalf("followUp ts request failed: status=%d body=%s", r.StatusCode, out)
+		}
+	}
+	fCalls := e.snapshot()
+	fk1, _ := extractJSONField(t, fCalls[0].body, "prompt_cache_key")
+	fk2, _ := extractJSONField(t, fCalls[1].body, "prompt_cache_key")
+	if fk1 == "" || fk1 != fk2 {
+		t.Fatalf("volatile timestamps in followUp busted key: %q vs %q", fk1, fk2)
+	}
+
+	// 4. Model scoping preserved: identical messages on different models get distinct keys.
+	e.resetCalls()
+	mA := `{"model":"hy4-flash","messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"Explain Raft leader election"}]}`
+	mB := `{"model":"deepseek-v3.2","messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"Explain Raft leader election"}]}`
+	for _, body := range []string{mA, mB} {
+		if r, out := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", body, nil); r.StatusCode != 200 {
+			t.Fatalf("model scoping request failed: status=%d body=%s", r.StatusCode, out)
+		}
+	}
+	mCalls := e.snapshot()
+	mkA, _ := extractJSONField(t, mCalls[0].body, "prompt_cache_key")
+	mkB, _ := extractJSONField(t, mCalls[1].body, "prompt_cache_key")
+	if mkA == "" || mkA == mkB {
+		t.Fatalf("distinct models collided on %q", mkA)
+	}
+
+	// 5. Raw (json.RawMessage) vs decoded ([]any) parity for tcmaasStableConversation.
+	rawCases := [][]byte{
+		[]byte(imgReq("SCREENSHOT_A_BODY", false)),
+		[]byte(respFn("read_file")),
+		[]byte(fu2),
+		[]byte(mA),
+	}
+	for i, raw := range rawCases {
+		lazy, err := parseRoutingBodyWithHistory(raw, false, false)
+		if err != nil {
+			t.Fatalf("case %d lazy parse: %v", i, err)
+		}
+		var full map[string]any
+		if err := json.Unmarshal(raw, &full); err != nil {
+			t.Fatalf("case %d full unmarshal: %v", i, err)
+		}
+		gotLazy := tcmaasStableConversation(lazy)
+		gotFull := tcmaasStableConversation(full)
+		if gotLazy == "" || gotLazy != gotFull {
+			t.Fatalf("case %d raw vs decoded mismatch: lazy=%q full=%q", i, gotLazy, gotFull)
+		}
+	}
+}
