@@ -30,6 +30,11 @@ func (s *Server) viewerGate(w http.ResponseWriter, r *http.Request, user string,
 	case "GET /api/pools", "POST /api/password":
 		h(w, r)
 		return
+	case "GET /api/gateway/status", "POST /api/gateway/switch":
+		if v.CanPage(config.ViewerPageGateway) {
+			h(w, r)
+			return
+		}
 	case "GET /api/logs/{kind}", "GET /api/viewer/accounts", "GET /api/overview", "GET /api/accounts":
 		page := r.PathValue("kind")
 		switch r.Pattern {

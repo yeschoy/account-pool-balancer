@@ -17,6 +17,7 @@ let poolStates = {};
 // read-only sub-account whose /api/pools lists only its granted pools.
 let me = { role: 'admin' };
 const isViewer = () => me.role === 'viewer';
+const viewerHasPage = (p) => !isViewer() || (me.pages || []).includes(p);
 const poolEnabled = (provider) => isViewer() ? poolStates[provider] === true : poolStates[provider] !== false;
 const POOL_LABEL = { opendesign: 'OpenDesign', river: 'River', ollama: 'Ollama', modal: 'Modal', mistral: 'Mistral', 'mistral-vip': 'Mistral VIP', tokenharbor: 'Token Harbor', modelstudio: '百炼 Model Studio', tencentcloudmaas: '腾讯云 TokenHub', deploy: 'Deploy', factory: 'Factory AI', 'opencode-zen': 'OpenCode Zen', 'opencode-go': 'OpenCode Go' };
 // the default group of each pool, and what its keys look like
@@ -266,7 +267,7 @@ $('#btn-password').addEventListener('click', () => {
 async function showApp() {
   try { await readPoolStates(); } catch (e) { toast('读取号池开关失败：' + e.message, 'error'); return; }
   if (!poolEnabled(pool)) pool = POOLS.find(poolEnabled) || 'opendesign';
-  void probeGatewayEnabled();
+  await probeGatewayEnabled();
   $('#auth').classList.add('hidden');
   $('#app').classList.remove('hidden');
   $('#base-url').textContent = location.origin;
@@ -299,13 +300,18 @@ const pages = { pools: loadPools, users: () => loadUsers(), gateway: () => loadG
   dreg: () => loadDeployRegistrations(), dsettings: () => loadDeploySettings(),
 };
 // viewerPages are the pages a sub-account may open on the current pool.
+// `gateway` is service-wide (switches the entire balancer) and stays available
+// even when no pool is enabled for the sub-account.
 function viewerPages() {
   const granted = me.pages || [];
-  const pools = granted.includes('pools') ? ['pools'] : [];
-  if (!poolEnabled(pool)) return pools;
-  return ['overview', 'accounts', 'requests', 'errors', 'pools'].filter((p) => granted.includes(p));
+  const gwReady = typeof gatewayEnabled === 'boolean' && gatewayEnabled;
+  const globalPages = [];
+  if (granted.includes('pools')) globalPages.push('pools');
+  if (granted.includes('gateway') && gwReady) globalPages.push('gateway');
+  if (!poolEnabled(pool)) return globalPages;
+  return ['overview', 'accounts', 'requests', 'errors', 'details', 'pools', ...(gwReady ? ['gateway'] : [])].filter((p) => granted.includes(p));
 }
-// goViewer is go() for a sub-account: only granted log pages, and none of the
+// goViewer is go() for a sub-account: only granted pages, and none of the
 // pool initializers, which read admin-only endpoints.
 function goViewer(page) {
   const allowed = viewerPages();
@@ -316,7 +322,9 @@ function goViewer(page) {
   $$('.page').forEach((p) => p.classList.toggle('hidden', p.id !== 'page-' + page));
   clearInterval(refreshTimer);
   pages[page]().catch((e) => toast(e.message));
-  if (page === 'overview' || page === 'accounts') {
+  if (page === 'gateway') {
+    refreshTimer = setInterval(() => { if (!document.hidden && !$('#modal').open) loadGateway().catch(() => {}); }, 5000);
+  } else if (page === 'overview' || page === 'accounts') {
     refreshTimer = setInterval(() => { if (!document.hidden && !$('#modal').open) pages[currentPage]().catch(() => {}); }, 15000);
   }
 }
@@ -352,7 +360,7 @@ function renderPoolTabs() {
   $$('#nav a[data-page]').forEach((a) => {
     const page = a.dataset.page;
     if (page === 'gateway') {
-      a.classList.toggle('hidden', isViewer() || !(typeof gatewayEnabled === 'boolean' && gatewayEnabled));
+      a.classList.toggle('hidden', !viewerHasPage('gateway') || !(typeof gatewayEnabled === 'boolean' && gatewayEnabled));
       a.removeAttribute('hidden');
       return;
     }
@@ -379,7 +387,7 @@ function renderPoolTabs() {
     $$('#nav a[data-page]').forEach((a) => a.classList.toggle('hidden', !allowed.includes(a.dataset.page)));
     $$('#nav .nav-sep').forEach((el) => el.classList.add('hidden'));
   }
-  for (const id of ['#btn-rq-clear', '#btn-er-clear', '#btn-dt-clear']) $(id).classList.toggle('hidden', viewer);
+  for (const id of ['#btn-rq-clear', '#btn-er-clear', '#btn-dt-clear', '#btn-gw-replay-reload', '#btn-gw-replay-reset']) $(id)?.classList.toggle('hidden', viewer);
   $('#who').classList.toggle('hidden', !viewer);
   $('#who').textContent = viewer ? '子账号 ' + me.username : '';
   document.title = POOL_LABEL[pool] + ' 账号池';
@@ -2423,7 +2431,7 @@ function errorRow(e) {
     <td>${statusBadge(e.status)}${e.upstreamStatus && e.upstreamStatus !== e.status ? `<div class="acc-sub">上游 ${esc(e.upstreamStatus)}</div>` : ''}</td>
     <td>${esc(e.category)}<div class="acc-sub">${esc(e.terminal)}${e.origin ? ' · ' + esc(e.origin) : ''}</div>${e.egress ? `<div class="acc-sub">${esc(e.egress)}${e.egressIp ? ' / ' + esc(e.egressIp) : ''}</div>` : ''}</td>
     <td>${e.ruleId ? `${esc(e.ruleId)}<div class="acc-sub">${esc(e.ruleAction)}${e.switched ? ' · 换号' : ''}</div>` : `<span class="muted">${esc(e.matchedBy)}</span>`}${e.retryRuleId ? `<div class="acc-sub">停止重试：${esc(e.retryRuleId)}</div>` : ''}</td>
-    <td class="small">${esc(String(e.reason).slice(0, 160))}${!isViewer() && (e.provider === 'tokenharbor' || isMistralProvider(e.provider)) ? `<div><button type="button" class="btn small er-detail" data-rid="${esc(e.requestId)}" data-attempt="${esc(e.attemptIndex ?? 0)}">详细请求</button></div>` : ''}</td></tr>`;
+    <td class="small">${esc(String(e.reason).slice(0, 160))}${viewerHasPage('details') && (e.provider === 'tokenharbor' || isMistralProvider(e.provider)) ? `<div><button type="button" class="btn small er-detail" data-rid="${esc(e.requestId)}" data-attempt="${esc(e.attemptIndex ?? 0)}">详细请求</button></div>` : ''}</td></tr>`;
 }
 async function openErrorDetails(requestId, attemptIndex) {
   const d = await api('GET', withPool('/api/logs/details?requestId=' + encodeURIComponent(requestId) + (isMistral() ? '' : '&attemptIndex=' + encodeURIComponent(attemptIndex))));
@@ -2493,7 +2501,7 @@ for (const [kind, p] of Object.entries(LOG_PREFIX)) {
 }
 
 // ---- sub-accounts (admin only) ----
-const VIEWER_PAGE_LABEL = { overview: '概览', accounts: '账号列表（只读，不含密钥/代理）', pools: '号池启停状态（只读）', requests: '请求日志', errors: '错误日志' };
+const VIEWER_PAGE_LABEL = { overview: '概览', accounts: '账号列表（只读，不含密钥/代理）', pools: '号池启停状态（只读）', requests: '请求日志', errors: '错误日志', details: '详细日志（只读）', gateway: '蓝绿切换（全局服务级）' };
 let viewerOptions = { pools: [], pages: [] };
 let viewersCache = [];
 async function loadUsers() {
@@ -2513,7 +2521,7 @@ function editUser(v) {
       <label>状态</label>${box('vu-enabled', '1', '启用（停用后立即下线）', v ? v.enabled : true)}
       <label>可查看的号池</label><div class="checks">${viewerOptions.pools.map((p) => box('vu-pool', p, POOL_LABEL[p] || p, v && v.pools.includes(p))).join('')}</div>
       <label>可查看的页面</label><div class="checks">${viewerOptions.pages.map((p) => box('vu-page', p, VIEWER_PAGE_LABEL[p] || p, v && v.pages.includes(p))).join('')}</div>
-      <span></span><span class="hint">子账号只读：看不到概览、账号、密钥、路由策略、设置和注册机，也不能删除或清空日志。权限修改即时生效。</span></div>`,
+      <span></span><span class="hint">除勾选「蓝绿切换」外均为只读；看不到下游密钥、路由策略、设置和注册机，也不能删除或清空日志。蓝绿切换为全局服务级操作（切换整套主服务，在任意号池下点入效果相同）。权限修改即时生效。</span></div>`,
     buttons: [{ label: '取消', value: 'c' }, { label: '保存', value: 'ok', primary: true, action: async () => {
       const vals = (n) => $$(`#modal-body input[name="${n}"]:checked`).map((i) => i.value);
       const body = { username: $('#vu-name').value.trim(), password: $('#vu-pass').value, enabled: vals('vu-enabled').length > 0, pools: vals('vu-pool'), pages: vals('vu-page') };
@@ -3157,12 +3165,12 @@ document.addEventListener('change', (ev) => {
     if (t.checked) mrSelected.add(t.dataset.mrSel); else mrSelected.delete(t.dataset.mrSel);
   }
 });
-// ---- blue/green gateway control (admin only) ----
+// ---- blue/green gateway control (admin + viewers granted 'gateway') ----
 let gatewayEnabled = false;
 let gatewayBusy = false;
 
 async function probeGatewayEnabled() {
-  if (isViewer()) {
+  if (!viewerHasPage('gateway')) {
     gatewayEnabled = false;
     $('#nav-gateway')?.classList.add('hidden');
     return;
@@ -3244,7 +3252,7 @@ function renderGatewaySlotCard(slotData, activeSlot) {
 }
 
 async function loadGateway() {
-  if (isViewer()) return;
+  if (!viewerHasPage('gateway')) return;
   const banner = $('#gw-banner');
   const summary = $('#gw-summary');
   const slotsEl = $('#gw-slots');
@@ -3266,11 +3274,14 @@ async function loadGateway() {
     $('#gw-updated').textContent = '更新于 ' + new Date().toLocaleTimeString();
 
     const afOn = !!gw.auto_failover;
+    const afAction = isViewer()
+      ? '<span class="muted">仅管理员可修改</span>'
+      : `<button type="button" class="btn small" id="btn-gw-autofailover" data-enabled="${afOn ? 'false' : 'true'}">${afOn ? '关闭自动摘除' : '开启自动摘除'}</button>`;
     summary.innerHTML = `
       <div class="card"><div class="label">当前主槽</div><div class="value">${esc(String(gw.active_slot || '').toUpperCase())}</div><div class="sub">本请求由 ${esc((data.current_slot || gw.active_slot || '').toUpperCase())} 响应</div></div>
       <div class="card"><div class="label">网关运行时长</div><div class="value">${esc(fmtUptime(gw.uptime_sec))}</div><div class="sub">apb-gateway 入口零重启</div></div>
       <div class="card"><div class="label">累计切换 / 故障转移</div><div class="value">${num(gw.switch_count)} / ${num(gw.failover_count)}</div><div class="sub">阈值 ${num(gw.fail_threshold)} 次连续失败</div></div>
-      <div class="card"><div class="label">自动故障摘除</div><div class="value"><span class="badge ${afOn ? 'ok' : ''}">${afOn ? '已开启' : '已关闭'}</span></div><div class="sub"><button type="button" class="btn small" id="btn-gw-autofailover" data-enabled="${afOn ? 'false' : 'true'}">${afOn ? '关闭自动摘除' : '开启自动摘除'}</button></div></div>
+      <div class="card"><div class="label">自动故障摘除</div><div class="value"><span class="badge ${afOn ? 'ok' : ''}">${afOn ? '已开启' : '已关闭'}</span></div><div class="sub">${afAction}</div></div>
     `;
 
     slotsEl.innerHTML = renderGatewaySlotCard(gw.blue, gw.active_slot) + renderGatewaySlotCard(gw.green, gw.active_slot);

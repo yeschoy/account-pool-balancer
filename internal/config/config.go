@@ -577,7 +577,8 @@ func (a Admin) EffectiveUsername() string {
 	return DefaultAdminUsername
 }
 
-// Viewer pages a sub-account can be granted. They are read-only views; no
+// Viewer pages a sub-account can be granted. Most grants are read-only views;
+// only ViewerPageGateway allows service-wide blue/green traffic switching. No
 // grant reaches routing, settings, keys, proxies or registration machines.
 // The overview and account pages are served in a reduced form to viewers.
 const (
@@ -586,9 +587,19 @@ const (
 	ViewerPagePools    = "pools"
 	ViewerPageRequests = "requests"
 	ViewerPageErrors   = "errors"
+	ViewerPageDetails  = "details"
+	ViewerPageGateway  = "gateway"
 )
 
-var ViewerPages = []string{ViewerPageOverview, ViewerPageAccounts, ViewerPagePools, ViewerPageRequests, ViewerPageErrors}
+var ViewerPages = []string{
+	ViewerPageOverview,
+	ViewerPageAccounts,
+	ViewerPagePools,
+	ViewerPageRequests,
+	ViewerPageErrors,
+	ViewerPageDetails,
+	ViewerPageGateway,
+}
 
 // ViewerPools are the pools a sub-account can be granted: every managed pool
 // that writes request/error logs (Telnyx is a registration machine only).

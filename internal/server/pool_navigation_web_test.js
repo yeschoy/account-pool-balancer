@@ -164,6 +164,24 @@ context.loadMistralCandidates = async () => {};
   vm.runInContext('poolStates = { mistral: false }; pool = "mistral";', context);
   context.go('requests');
   assert.equal(context.currentPage, 'noaccess', 'a switched-off granted pool shows no data');
+  // Sub-account granted details + gateway sees details on enabled pools and gateway globally.
+  context.loadGateway = async () => { loaded.push('loadGateway'); };
+  context.gatewayEnabled = true;
+  vm.runInContext('me = { role: "viewer", username: "ops2", pages: ["details", "gateway"] }; poolStates = { mistral: true }; pool = "mistral"; renderPoolTabs();', context);
+  assert.equal(anchors.find(el => el.dataset.page === 'details').classList.contains('hidden'), false, 'viewer granted details sees details');
+  assert.equal(anchors.find(el => el.dataset.page === 'gateway').classList.contains('hidden'), false, 'viewer granted gateway sees gateway');
+  assert.equal(node('#btn-dt-clear').classList.contains('hidden'), true, 'viewer cannot clear detail logs');
+  assert.equal(node('#btn-gw-replay-reload').classList.contains('hidden'), true, 'viewer cannot reload replay rules');
+  assert.equal(node('#btn-gw-replay-reset').classList.contains('hidden'), true, 'viewer cannot reset replay stats');
+  context.go('details');
+  assert.equal(context.currentPage, 'details', 'viewer granted details opens details');
+  context.go('gateway');
+  assert.equal(context.currentPage, 'gateway', 'viewer granted gateway opens gateway');
+  // Even with zero enabled pools, a gateway-only viewer still lands on gateway (service-wide).
+  vm.runInContext('me = { role: "viewer", username: "gwops", pages: ["gateway"] }; poolStates = {}; pool = "opendesign"; renderPoolTabs();', context);
+  context.go('overview');
+  assert.equal(context.currentPage, 'gateway', 'gateway-only viewer lands on gateway with no pools');
+  context.gatewayEnabled = false;
   vm.runInContext('me = { role: "admin" }; poolStates = {}; pool = "opendesign"; renderPoolTabs();', context);
   assert.equal(node('#btn-rq-clear').classList.contains('hidden'), false, 'admin keeps log clearing');
   assert.equal(anchors.find(el => el.dataset.page === 'users').classList.contains('hidden'), false, 'admin sees sub-account page');

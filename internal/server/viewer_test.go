@@ -74,7 +74,7 @@ func TestViewerScopedReadOnlyAccess(t *testing.T) {
 	if w := admin.do("POST", "/api/viewers", `{"username":"x2","password":"viewer-pass-1","pools":["unknown-pool"],"pages":[]}`); w.Code != 400 {
 		t.Fatalf("ungrantable pool accepted: %d", w.Code)
 	}
-	if w := admin.do("POST", "/api/viewers", `{"username":"x3","password":"viewer-pass-1","pools":[],"pages":["details"]}`); w.Code != 400 {
+	if w := admin.do("POST", "/api/viewers", `{"username":"x3","password":"viewer-pass-1","pools":[],"pages":["routing"]}`); w.Code != 400 {
 		t.Fatalf("ungrantable page accepted: %d", w.Code)
 	}
 
@@ -113,6 +113,8 @@ func TestViewerScopedReadOnlyAccess(t *testing.T) {
 		{"GET", "/api/logs/requests", 403},
 		{"GET", "/api/logs/errors?provider=mistral", 403},
 		{"GET", "/api/logs/details?provider=mistral", 403},
+		{"GET", "/api/gateway/status", 403},
+		{"POST", "/api/gateway/switch", 403},
 		{"GET", "/api/viewer/accounts?provider=river", 403},
 		{"GET", "/api/accounts?provider=mistral", 403},
 		{"GET", "/api/settings?provider=mistral", 403},
@@ -275,5 +277,102 @@ func TestViewerOverviewDropsEgressAndCacheRange(t *testing.T) {
 	}
 	if o["cacheRange"] != nil {
 		t.Errorf("cache range kept: %v", o["cacheRange"])
+	}
+}
+
+func TestViewerDetailsAndGatewayPermissions(t *testing.T) {
+	e := newMistralEnv(t)
+
+	// Wire up a fake gateway control server so /api/gateway/status and /api/gateway/switch
+	// exercise the real proxy path for granted viewers.
+	activeSlot := "blue"
+	fakeGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/_gateway/status":
+			writeJSON(w, http.StatusOK, map[string]any{"active_slot": activeSlot, "standby_slot": "green"})
+		case "/_gateway/replay/rules":
+			writeJSON(w, http.StatusOK, map[string]any{"rules": []any{}})
+		case "/_gateway/switch":
+			var req struct {
+				Slot string `json:"slot"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			prev := activeSlot
+			activeSlot = req.Slot
+			writeJSON(w, http.StatusOK, map[string]any{"previous_slot": prev, "active_slot": activeSlot, "switched": prev != activeSlot})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fakeGW.Close()
+	e.s.gatewayControlURL = fakeGW.URL
+	e.s.slot = "blue"
+
+	h := e.s.Handler()
+	admin := &consoleClient{t: t, h: h}
+	login := httptest.NewRecorder()
+	admin.csrf = e.s.admin.create(login, httptest.NewRequest("POST", "/api/login", nil)).csrf
+	admin.cookies = login.Result().Cookies()
+
+	// Create viewer with only details on mistral (no gateway).
+	w := admin.do("POST", "/api/viewers", `{"username":"ops-det","password":"viewer-pass-1","pools":["mistral"],"pages":["details"]}`)
+	if w.Code != 200 {
+		t.Fatalf("create viewer %d %s", w.Code, w.Body.String())
+	}
+	var created viewerView
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+
+	v := &consoleClient{t: t, h: h}
+	if code := v.login("ops-det", "viewer-pass-1"); code != 200 {
+		t.Fatalf("login %d", code)
+	}
+	for _, tc := range []struct {
+		method, path, body string
+		want               int
+	}{
+		{"GET", "/api/logs/details?provider=mistral&limit=10", "", 200},
+		{"GET", "/api/logs/details?provider=river&limit=10", "", 403},
+		{"GET", "/api/logs/details?limit=10", "", 403},
+		{"DELETE", "/api/logs/details", "{}", 403},
+		{"GET", "/api/gateway/status", "", 403},
+		{"POST", "/api/gateway/switch", `{"slot":"green"}`, 403},
+	} {
+		if got := v.do(tc.method, tc.path, tc.body); got.Code != tc.want {
+			t.Errorf("details-only viewer: %s %s = %d %s, want %d", tc.method, tc.path, got.Code, got.Body.String(), tc.want)
+		}
+	}
+
+	// Grant gateway (service-wide, even with 0 pools!) and revoke details.
+	if w := admin.do("PUT", "/api/viewers/"+created.ID, `{"username":"ops-det","pools":[],"pages":["gateway"],"enabled":true}`); w.Code != 200 {
+		t.Fatalf("update viewer %d %s", w.Code, w.Body.String())
+	}
+	for _, tc := range []struct {
+		method, path, body string
+		want               int
+	}{
+		{"GET", "/api/logs/details?provider=mistral", "", 403},
+		{"GET", "/api/gateway/status", "", 200},
+		{"POST", "/api/gateway/switch", `{"slot":"green"}`, 200},
+		{"POST", "/api/gateway/auto-failover", `{"enabled":true}`, 403},
+		{"POST", "/api/gateway/replay/reload", `{}`, 403},
+		{"POST", "/api/gateway/replay/reset-stats", `{}`, 403},
+	} {
+		if got := v.do(tc.method, tc.path, tc.body); got.Code != tc.want {
+			t.Errorf("gateway viewer: %s %s = %d %s, want %d", tc.method, tc.path, got.Code, got.Body.String(), tc.want)
+		}
+	}
+	if activeSlot != "green" {
+		t.Fatalf("expected activeSlot=green after viewer switch, got %q", activeSlot)
+	}
+
+	// Revoking gateway takes effect immediately without re-login.
+	if w := admin.do("PUT", "/api/viewers/"+created.ID, `{"username":"ops-det","pools":[],"pages":[],"enabled":true}`); w.Code != 200 {
+		t.Fatalf("revoke gateway %d %s", w.Code, w.Body.String())
+	}
+	if got := v.do("GET", "/api/gateway/status", ""); got.Code != 403 {
+		t.Errorf("revoked gateway status = %d, want 403", got.Code)
+	}
+	if got := v.do("POST", "/api/gateway/switch", `{"slot":"blue"}`); got.Code != 403 {
+		t.Errorf("revoked gateway switch = %d, want 403", got.Code)
 	}
 }
