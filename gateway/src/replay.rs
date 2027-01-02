@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -23,14 +23,14 @@ const DEFAULT_MAX_CONCURRENCY: usize = 4;
 const DEFAULT_TIMEOUT_SEC: u64 = 120;
 const WORKER_QUEUE_CAP: usize = 1024;
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplayConfig {
     #[serde(default)]
     pub rules: Vec<ReplayRuleConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplayRuleConfig {
     pub id: String,
@@ -39,8 +39,8 @@ pub struct ReplayRuleConfig {
     /// Pre-hashed SHA-256 hex strings of source client keys.
     #[serde(default)]
     pub source_key_hashes: Vec<String>,
-    /// Optional raw source client keys; hashed immediately in memory and never exposed in status/logs.
-    #[serde(default)]
+    /// Optional raw source client keys; hashed immediately in memory and never persisted or exposed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_keys: Vec<String>,
     /// Optional path prefixes (e.g. "/v1/chat/completions"). Empty means all /v1/ and /v1beta/ POST paths.
     #[serde(default)]
@@ -73,7 +73,7 @@ pub struct ReplayRuleConfig {
     #[serde(default = "default_auth_header")]
     pub target_auth_header: String,
     /// Prefix prepended to targetApiKey (default: "Bearer " when Authorization, "" otherwise).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_auth_prefix: Option<String>,
     /// Target pool downstream API key (optional: omit to keep original auth header, e.g. when mirroring to standby slot).
     #[serde(default)]
@@ -90,6 +90,19 @@ pub struct ReplayRuleConfig {
     /// Extra headers to set on the mirrored copy (default adds X-APB-Replay: 1).
     #[serde(default)]
     pub extra_headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayRuleUpsert {
+    #[serde(default)]
+    pub original_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub preserve_target_api_key: bool,
+    #[serde(default)]
+    pub clear_target_api_key: bool,
+    #[serde(flatten)]
+    pub rule: ReplayRuleConfig,
 }
 
 fn default_true() -> bool { true }
@@ -115,6 +128,23 @@ impl ReplayTarget {
             ReplayTarget::Standby => "standby".to_string(),
             ReplayTarget::Slot(s) => s.as_str().to_string(),
             ReplayTarget::Url(u) => u.clone(),
+        }
+    }
+
+    fn mode(&self) -> &'static str {
+        match self {
+            ReplayTarget::Active => "active",
+            ReplayTarget::Standby => "standby",
+            ReplayTarget::Slot(Slot::Blue) => "blue",
+            ReplayTarget::Slot(Slot::Green) => "green",
+            ReplayTarget::Url(_) => "url",
+        }
+    }
+
+    fn url(&self) -> String {
+        match self {
+            ReplayTarget::Url(u) => u.clone(),
+            _ => String::new(),
         }
     }
 }
@@ -234,6 +264,7 @@ pub struct RuleMetricsSnapshot {
 pub struct RuleStatusSnapshot {
     pub id: String,
     pub enabled: bool,
+    pub source_key_hashes: Vec<String>,
     pub source_key_hash_prefixes: Vec<String>,
     pub source_paths: Vec<String>,
     pub source_models: Vec<String>,
@@ -243,10 +274,16 @@ pub struct RuleStatusSnapshot {
     pub max_body_bytes: usize,
     pub timeout_sec: u64,
     pub target: String,
+    pub target_mode: String,
+    pub target_url: String,
     pub has_target_api_key: bool,
     pub target_auth_header: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_auth_prefix: Option<String>,
     pub model_map: HashMap<String, String>,
     pub default_target_model: String,
+    pub strip_headers: Vec<String>,
+    pub extra_headers: HashMap<String, String>,
     pub metrics: RuleMetricsSnapshot,
 }
 
@@ -264,47 +301,151 @@ struct CompiledRule {
     timeout: Duration,
     target: ReplayTarget,
     target_auth_header: HeaderName,
+    target_auth_prefix: Option<String>,
     target_auth_value: Option<HeaderValue>,
     model_map: HashMap<String, String>,
     default_target_model: String,
     strip_headers: HashSet<String>,
+    strip_headers_raw: Vec<String>,
     extra_headers: Vec<(HeaderName, HeaderValue)>,
+    extra_headers_raw: HashMap<String, String>,
     metrics: Arc<RuleMetrics>,
 }
 
+fn normalize_rule_config(mut cfg: ReplayRuleConfig) -> ReplayRuleConfig {
+    cfg.id = cfg.id.trim().to_string();
+
+    let mut hash_set = HashSet::new();
+    let mut hashes = Vec::new();
+    for h in cfg.source_key_hashes {
+        let clean = h.trim().to_ascii_lowercase();
+        if !clean.is_empty() && hash_set.insert(clean.clone()) {
+            hashes.push(clean);
+        }
+    }
+    for raw in cfg.source_keys {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let h = hash_key(trimmed);
+            if hash_set.insert(h.clone()) {
+                hashes.push(h);
+            }
+        }
+    }
+    hashes.sort();
+    cfg.source_key_hashes = hashes;
+    // Never persist raw source keys on disk.
+    cfg.source_keys = Vec::new();
+
+    let mut seen_paths = HashSet::new();
+    cfg.source_paths = cfg
+        .source_paths
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty() && seen_paths.insert(p.clone()))
+        .collect();
+
+    let mut seen_models = HashSet::new();
+    cfg.source_models = cfg
+        .source_models
+        .into_iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty() && seen_models.insert(m.clone()))
+        .collect();
+
+    cfg.sample_rate = if cfg.sample_rate.is_nan() {
+        0.0
+    } else {
+        cfg.sample_rate.clamp(0.0, 1.0)
+    };
+    cfg.max_concurrency = cfg.max_concurrency.clamp(1, 256);
+    cfg.max_body_bytes = if cfg.max_body_bytes == 0 {
+        DEFAULT_MAX_BODY_BYTES
+    } else {
+        cfg.max_body_bytes.min(32 * 1024 * 1024)
+    };
+    cfg.timeout_sec = if cfg.timeout_sec == 0 {
+        DEFAULT_TIMEOUT_SEC
+    } else {
+        cfg.timeout_sec.clamp(1, 600)
+    };
+
+    let target_raw = cfg.target.trim().to_string();
+    let target_lower = target_raw.to_ascii_lowercase();
+    if target_lower.starts_with("http://") {
+        cfg.target = "url".to_string();
+        cfg.target_url = target_raw.trim_end_matches('/').to_string();
+    } else if target_lower.is_empty() {
+        cfg.target = "active".to_string();
+        cfg.target_url = String::new();
+    } else {
+        cfg.target = target_lower;
+        if cfg.target == "url" {
+            cfg.target_url = cfg.target_url.trim().trim_end_matches('/').to_string();
+        } else {
+            cfg.target_url = String::new();
+        }
+    }
+
+    cfg.target_auth_header = if cfg.target_auth_header.trim().is_empty() {
+        "Authorization".to_string()
+    } else {
+        cfg.target_auth_header.trim().to_string()
+    };
+    cfg.target_api_key = cfg.target_api_key.trim().to_string();
+    cfg.default_target_model = cfg.default_target_model.trim().to_string();
+
+    cfg.model_map = cfg
+        .model_map
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let ks = k.trim().to_string();
+            let vs = v.trim().to_string();
+            if ks.is_empty() || vs.is_empty() {
+                None
+            } else {
+                Some((ks, vs))
+            }
+        })
+        .collect();
+
+    let mut seen_strip = HashSet::new();
+    cfg.strip_headers = cfg
+        .strip_headers
+        .into_iter()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty() && seen_strip.insert(h.to_ascii_lowercase()))
+        .collect();
+
+    cfg.extra_headers = cfg
+        .extra_headers
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let ks = k.trim().to_string();
+            let vs = v.trim().to_string();
+            if ks.is_empty() {
+                None
+            } else {
+                Some((ks, vs))
+            }
+        })
+        .collect();
+
+    cfg
+}
+
 impl CompiledRule {
-    fn compile(cfg: ReplayRuleConfig) -> Result<Arc<Self>, String> {
-        let id = cfg.id.trim().to_string();
+    fn compile(cfg: ReplayRuleConfig, metrics: Option<Arc<RuleMetrics>>) -> Result<Arc<Self>, String> {
+        let cfg = normalize_rule_config(cfg);
+        let id = cfg.id;
         if id.is_empty() {
             return Err("replay rule id must not be empty".to_string());
         }
-        let mut hashes = HashSet::new();
-        for h in cfg.source_key_hashes {
-            let clean = h.trim().to_ascii_lowercase();
-            if !clean.is_empty() {
-                hashes.insert(clean);
-            }
-        }
-        for raw in cfg.source_keys {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                hashes.insert(hash_key(trimmed));
-            }
-        }
-        let source_paths: Vec<String> = cfg
-            .source_paths
-            .into_iter()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
-        let source_models: HashSet<String> = cfg
-            .source_models
-            .into_iter()
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-            .collect();
+        let hashes: HashSet<String> = cfg.source_key_hashes.into_iter().collect();
+        let source_paths = cfg.source_paths;
+        let source_models: HashSet<String> = cfg.source_models.into_iter().collect();
 
-        let target = match cfg.target.trim().to_ascii_lowercase().as_str() {
+        let target = match cfg.target.as_str() {
             "" | "active" => ReplayTarget::Active,
             "standby" => ReplayTarget::Standby,
             "blue" => ReplayTarget::Slot(Slot::Blue),
@@ -316,32 +457,28 @@ impl CompiledRule {
                         "rule '{id}': targetUrl must start with http:// (got '{u}')"
                     ));
                 }
+                if u.parse::<Uri>().is_err() {
+                    return Err(format!("rule '{id}': invalid targetUrl '{u}'"));
+                }
                 ReplayTarget::Url(u)
             }
             other => {
-                if other.starts_with("http://") {
-                    ReplayTarget::Url(cfg.target.trim().trim_end_matches('/').to_string())
-                } else {
-                    return Err(format!("rule '{id}': unsupported target '{other}'"));
-                }
+                return Err(format!("rule '{id}': unsupported target '{other}'"));
             }
         };
 
-        let header_name_str = if cfg.target_auth_header.trim().is_empty() {
-            "Authorization"
-        } else {
-            cfg.target_auth_header.trim()
-        };
+        let header_name_str = cfg.target_auth_header.as_str();
         let target_auth_header = HeaderName::from_bytes(header_name_str.as_bytes())
             .map_err(|e| format!("rule '{id}': invalid targetAuthHeader '{header_name_str}': {e}"))?;
 
-        let target_auth_value = if !cfg.target_api_key.trim().is_empty() {
-            let prefix = match cfg.target_auth_prefix {
+        let target_auth_prefix = cfg.target_auth_prefix.clone();
+        let target_auth_value = if !cfg.target_api_key.is_empty() {
+            let prefix = match target_auth_prefix.as_deref() {
                 Some(p) => p,
-                None if target_auth_header == AUTHORIZATION => "Bearer ".to_string(),
-                None => String::new(),
+                None if target_auth_header == AUTHORIZATION => "Bearer ",
+                None => "",
             };
-            let full = format!("{prefix}{}", cfg.target_api_key.trim());
+            let full = format!("{prefix}{}", cfg.target_api_key);
             let val = HeaderValue::from_str(&full)
                 .map_err(|e| format!("rule '{id}': invalid targetApiKey header value: {e}"))?;
             Some(val)
@@ -349,22 +486,22 @@ impl CompiledRule {
             None
         };
 
-        let strip_headers: HashSet<String> = cfg
-            .strip_headers
-            .into_iter()
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty())
+        let strip_headers_raw = cfg.strip_headers;
+        let strip_headers: HashSet<String> = strip_headers_raw
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
             .collect();
 
+        let extra_headers_raw = cfg.extra_headers;
         let mut extra_headers = Vec::new();
         let mut has_replay_marker = false;
-        for (k, v) in cfg.extra_headers {
-            let name = HeaderName::from_bytes(k.trim().as_bytes())
+        for (k, v) in &extra_headers_raw {
+            let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|e| format!("rule '{id}': invalid extraHeader name '{k}': {e}"))?;
             if name.as_str().eq_ignore_ascii_case("x-apb-replay") {
                 has_replay_marker = true;
             }
-            let val = HeaderValue::from_str(v.trim())
+            let val = HeaderValue::from_str(v)
                 .map_err(|e| format!("rule '{id}': invalid extraHeader value for '{k}': {e}"))?;
             extra_headers.push((name, val));
         }
@@ -376,16 +513,8 @@ impl CompiledRule {
         }
 
         let max_concurrency = cfg.max_concurrency.clamp(1, 256);
-        let max_body_bytes = if cfg.max_body_bytes == 0 {
-            DEFAULT_MAX_BODY_BYTES
-        } else {
-            cfg.max_body_bytes.min(32 * 1024 * 1024)
-        };
-        let timeout = Duration::from_secs(if cfg.timeout_sec == 0 {
-            DEFAULT_TIMEOUT_SEC
-        } else {
-            cfg.timeout_sec.clamp(1, 600)
-        });
+        let max_body_bytes = cfg.max_body_bytes;
+        let timeout = Duration::from_secs(cfg.timeout_sec);
 
         Ok(Arc::new(Self {
             id,
@@ -393,7 +522,7 @@ impl CompiledRule {
             source_key_hashes: hashes,
             source_paths,
             source_models,
-            sample_rate: cfg.sample_rate.clamp(0.0, 1.0),
+            sample_rate: cfg.sample_rate,
             rpm: RpmWindow::new(cfg.max_rpm),
             max_concurrency,
             sem: Arc::new(Semaphore::new(max_concurrency)),
@@ -401,12 +530,15 @@ impl CompiledRule {
             timeout,
             target,
             target_auth_header,
+            target_auth_prefix,
             target_auth_value,
             model_map: cfg.model_map,
-            default_target_model: cfg.default_target_model.trim().to_string(),
+            default_target_model: cfg.default_target_model,
             strip_headers,
+            strip_headers_raw,
             extra_headers,
-            metrics: Arc::new(RuleMetrics::default()),
+            extra_headers_raw,
+            metrics: metrics.unwrap_or_else(|| Arc::new(RuleMetrics::default())),
         }))
     }
 
@@ -431,17 +563,15 @@ impl CompiledRule {
     }
 
     fn status_snapshot(&self) -> RuleStatusSnapshot {
-        let mut prefixes: Vec<String> = self
-            .source_key_hashes
-            .iter()
-            .map(|h| h.chars().take(12).collect())
-            .collect();
-        prefixes.sort();
+        let mut hashes: Vec<String> = self.source_key_hashes.iter().cloned().collect();
+        hashes.sort();
+        let prefixes: Vec<String> = hashes.iter().map(|h| h.chars().take(12).collect()).collect();
         let mut models: Vec<String> = self.source_models.iter().cloned().collect();
         models.sort();
         RuleStatusSnapshot {
             id: self.id.clone(),
             enabled: self.enabled,
+            source_key_hashes: hashes,
             source_key_hash_prefixes: prefixes,
             source_paths: self.source_paths.clone(),
             source_models: models,
@@ -451,10 +581,15 @@ impl CompiledRule {
             max_body_bytes: self.max_body_bytes,
             timeout_sec: self.timeout.as_secs(),
             target: self.target.label(),
+            target_mode: self.target.mode().to_string(),
+            target_url: self.target.url(),
             has_target_api_key: self.target_auth_value.is_some(),
             target_auth_header: self.target_auth_header.as_str().to_string(),
+            target_auth_prefix: self.target_auth_prefix.clone(),
             model_map: self.model_map.clone(),
             default_target_model: self.default_target_model.clone(),
+            strip_headers: self.strip_headers_raw.clone(),
+            extra_headers: self.extra_headers_raw.clone(),
             metrics: self.metrics.snapshot(),
         }
     }
@@ -483,6 +618,7 @@ struct ReplayTask {
 
 pub struct ReplayEngine {
     rules_path: Option<PathBuf>,
+    raw_rules: Mutex<Vec<ReplayRuleConfig>>,
     rules: RwLock<Arc<Vec<Arc<CompiledRule>>>>,
     tx: mpsc::Sender<ReplayTask>,
 }
@@ -493,7 +629,12 @@ impl ReplayEngine {
         initial: ReplayConfig,
         gw_state: Arc<GatewayState>,
     ) -> Result<Arc<Self>, String> {
-        let compiled = compile_rules(initial)?;
+        let normalized: Vec<ReplayRuleConfig> = initial
+            .rules
+            .into_iter()
+            .map(normalize_rule_config)
+            .collect();
+        let compiled = compile_rules(&normalized, &HashMap::new())?;
         let (tx, rx) = mpsc::channel::<ReplayTask>(WORKER_QUEUE_CAP);
 
         let mut connector = HttpConnector::new();
@@ -505,6 +646,7 @@ impl ReplayEngine {
 
         Ok(Arc::new(Self {
             rules_path,
+            raw_rules: Mutex::new(normalized),
             rules: RwLock::new(Arc::new(compiled)),
             tx,
         }))
@@ -528,11 +670,146 @@ impl ReplayEngine {
     }
 
     pub fn replace_config(&self, cfg: ReplayConfig) -> Result<usize, String> {
-        let compiled = compile_rules(cfg)?;
+        let mut raw_guard = self.raw_rules.lock().unwrap_or_else(|e| e.into_inner());
+        let normalized: Vec<ReplayRuleConfig> =
+            cfg.rules.into_iter().map(normalize_rule_config).collect();
+        let prev_metrics = self.metrics_by_id();
+        let compiled = compile_rules(&normalized, &prev_metrics)?;
         let count = compiled.len();
+        *raw_guard = normalized;
         let mut guard = self.rules.write().unwrap_or_else(|e| e.into_inner());
         *guard = Arc::new(compiled);
         Ok(count)
+    }
+
+    pub fn upsert_rule(&self, upsert: ReplayRuleUpsert) -> Result<RuleStatusSnapshot, String> {
+        let mut raw_guard = self.raw_rules.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next_raw = raw_guard.clone();
+        let orig_id = upsert
+            .original_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut incoming = upsert.rule;
+        let new_id = incoming.id.trim().to_string();
+        if new_id.is_empty() {
+            return Err("replay rule id must not be empty".to_string());
+        }
+
+        let mut metrics_map = self.metrics_by_id();
+        if let Some(orig) = orig_id {
+            let Some(pos) = next_raw.iter().position(|r| r.id == orig) else {
+                return Err(format!("replay rule '{orig}' not found"));
+            };
+            let existing = &next_raw[pos];
+            if upsert.clear_target_api_key {
+                incoming.target_api_key.clear();
+            } else if incoming.target_api_key.trim().is_empty() && upsert.preserve_target_api_key {
+                incoming.target_api_key = existing.target_api_key.clone();
+            }
+            let normalized = normalize_rule_config(incoming);
+            if let Some(m) = metrics_map.remove(orig) {
+                metrics_map.insert(normalized.id.clone(), m);
+            }
+            next_raw[pos] = normalized;
+        } else {
+            if next_raw.iter().any(|r| r.id == new_id) {
+                return Err(format!("replay rule '{new_id}' already exists"));
+            }
+            if upsert.clear_target_api_key {
+                incoming.target_api_key.clear();
+            }
+            next_raw.push(normalize_rule_config(incoming));
+        }
+
+        let compiled = compile_rules(&next_raw, &metrics_map)?;
+        if let Some(ref path) = self.rules_path {
+            persist_rules(
+                path,
+                &ReplayConfig {
+                    rules: next_raw.clone(),
+                },
+            )?;
+        }
+        let snapshot = compiled
+            .iter()
+            .find(|r| r.id == new_id)
+            .map(|r| r.status_snapshot())
+            .ok_or_else(|| format!("compiled rule '{new_id}' missing"))?;
+        *raw_guard = next_raw;
+        let mut guard = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(compiled);
+        Ok(snapshot)
+    }
+
+    pub fn toggle_rule(&self, id: &str, enabled: bool) -> Result<RuleStatusSnapshot, String> {
+        let target_id = id.trim();
+        if target_id.is_empty() {
+            return Err("replay rule id must not be empty".to_string());
+        }
+        let mut raw_guard = self.raw_rules.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next_raw = raw_guard.clone();
+        let Some(rule) = next_raw.iter_mut().find(|r| r.id == target_id) else {
+            return Err(format!("replay rule '{target_id}' not found"));
+        };
+        rule.enabled = enabled;
+        let metrics_map = self.metrics_by_id();
+        let compiled = compile_rules(&next_raw, &metrics_map)?;
+        if let Some(ref path) = self.rules_path {
+            persist_rules(
+                path,
+                &ReplayConfig {
+                    rules: next_raw.clone(),
+                },
+            )?;
+        }
+        let snapshot = compiled
+            .iter()
+            .find(|r| r.id == target_id)
+            .map(|r| r.status_snapshot())
+            .ok_or_else(|| format!("compiled rule '{target_id}' missing"))?;
+        *raw_guard = next_raw;
+        let mut guard = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(compiled);
+        Ok(snapshot)
+    }
+
+    pub fn delete_rule(&self, id: &str) -> Result<usize, String> {
+        let target_id = id.trim();
+        if target_id.is_empty() {
+            return Err("replay rule id must not be empty".to_string());
+        }
+        let mut raw_guard = self.raw_rules.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next_raw = raw_guard.clone();
+        let before = next_raw.len();
+        next_raw.retain(|r| r.id != target_id);
+        if next_raw.len() == before {
+            return Err(format!("replay rule '{target_id}' not found"));
+        }
+        let metrics_map = self.metrics_by_id();
+        let compiled = compile_rules(&next_raw, &metrics_map)?;
+        if let Some(ref path) = self.rules_path {
+            persist_rules(
+                path,
+                &ReplayConfig {
+                    rules: next_raw.clone(),
+                },
+            )?;
+        }
+        let count = compiled.len();
+        *raw_guard = next_raw;
+        let mut guard = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(compiled);
+        Ok(count)
+    }
+
+    fn metrics_by_id(&self) -> HashMap<String, Arc<RuleMetrics>> {
+        let rules = Arc::clone(&self.rules.read().unwrap_or_else(|e| e.into_inner()));
+        rules
+            .iter()
+            .map(|r| (r.id.clone(), Arc::clone(&r.metrics)))
+            .collect()
     }
 
     pub fn status_snapshots(&self) -> Vec<RuleStatusSnapshot> {
@@ -631,17 +908,56 @@ impl ReplayEngine {
     }
 }
 
-fn compile_rules(cfg: ReplayConfig) -> Result<Vec<Arc<CompiledRule>>, String> {
+fn compile_rules(
+    rules: &[ReplayRuleConfig],
+    prev_metrics: &HashMap<String, Arc<RuleMetrics>>,
+) -> Result<Vec<Arc<CompiledRule>>, String> {
     let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(cfg.rules.len());
-    for r in cfg.rules {
-        let c = CompiledRule::compile(r)?;
+    let mut out = Vec::with_capacity(rules.len());
+    for r in rules {
+        let m = prev_metrics.get(r.id.trim()).cloned();
+        let c = CompiledRule::compile(r.clone(), m)?;
         if !seen.insert(c.id.clone()) {
             return Err(format!("duplicate replay rule id '{}'", c.id));
         }
         out.push(c);
     }
     Ok(out)
+}
+
+fn persist_rules(path: &Path, cfg: &ReplayConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create replay rules dir {}: {e}", parent.display()))?;
+        }
+    }
+    let mut body =
+        serde_json::to_vec_pretty(cfg).map_err(|e| format!("marshal replay rules: {e}"))?;
+    body.push(b'\n');
+
+    let tmp = path.with_extension("json.tmp");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+        f.write_all(&body)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path)
+        .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))
 }
 
 async fn run_dispatcher(

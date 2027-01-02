@@ -28,7 +28,7 @@
     <nav id="nav">
       <a data-page="pools">号池管理 / 启停</a>
       <a data-page="users">子账号权限</a>
-      <a data-page="gateway" id="nav-gateway" class="hidden">蓝绿切流</a>
+      <a data-page="gateway" id="nav-gateway" class="hidden">蓝绿 / 流量镜像</a>
       <a data-page="overview" class="active">概览</a>
       <a data-page="accounts">账号</a>
       <a data-page="keys">下游密钥</a>
@@ -95,15 +95,16 @@
         <div class="head-row">
           <h2>实时流量镜像规则（Shadow Replay）</h2>
           <div class="actions">
+            <button type="button" class="btn primary small" id="btn-gw-replay-new">+ 新建镜像规则</button>
             <button type="button" class="btn small" id="btn-gw-replay-reload">热重载规则</button>
             <button type="button" class="btn small ghost" id="btn-gw-replay-reset">清空统计</button>
           </div>
         </div>
-        <p class="muted small">网关按 <code>/state/replay-rules.json</code> 异步复制匹配流量到目标槽位或号池；重放失败或超时完全隔离，不影响实时用户请求。</p>
+        <p class="muted small">在线增删改规则会自动持久化到网关 <code>/state/replay-rules.json</code>（0600）并立即热生效，无需重启；重放失败或超时完全隔离，不影响实时用户请求。</p>
         <div class="table-wrap">
           <table class="table" id="gw-replay-table">
             <thead>
-              <tr><th>规则 ID</th><th>状态</th><th>目标</th><th>采样 / 限流</th><th>匹配</th><th>已发</th><th>成功</th><th>失败 / 丢弃</th></tr>
+              <tr><th>规则 ID</th><th>状态</th><th>源流量匹配</th><th>目标 / 模型改写</th><th>采样 / 保护</th><th>命中 / 已发</th><th>结果 (2xx / 错 / 丢)</th><th>操作</th></tr>
             </thead>
             <tbody></tbody>
           </table>

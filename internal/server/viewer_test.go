@@ -354,6 +354,10 @@ func TestViewerDetailsAndGatewayPermissions(t *testing.T) {
 		{"GET", "/api/gateway/status", "", 200},
 		{"POST", "/api/gateway/switch", `{"slot":"green"}`, 200},
 		{"POST", "/api/gateway/auto-failover", `{"enabled":true}`, 403},
+		{"GET", "/api/gateway/replay/meta", "", 403},
+		{"POST", "/api/gateway/replay/rules", `{"id":"x"}`, 403},
+		{"POST", "/api/gateway/replay/rules/toggle", `{"id":"x","enabled":false}`, 403},
+		{"POST", "/api/gateway/replay/rules/delete", `{"id":"x"}`, 403},
 		{"POST", "/api/gateway/replay/reload", `{}`, 403},
 		{"POST", "/api/gateway/replay/reset-stats", `{}`, 403},
 	} {

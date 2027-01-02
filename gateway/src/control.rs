@@ -8,7 +8,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 
-use crate::replay::ReplayEngine;
+use crate::replay::{ReplayEngine, ReplayRuleUpsert};
 use crate::state::{GatewayState, Slot};
 
 #[derive(Deserialize)]
@@ -23,6 +23,19 @@ struct SwitchRequest {
 #[serde(rename_all = "camelCase")]
 struct FailoverRequest {
     enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToggleRuleRequest {
+    id: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteRuleRequest {
+    id: String,
 }
 
 pub async fn handle_control(
@@ -87,6 +100,57 @@ pub async fn handle_control(
         (Method::GET, "/_gateway/replay/rules") => {
             let rules = replay.status_snapshots();
             json_resp(StatusCode::OK, &serde_json::json!({"rules": rules}))
+        }
+        (Method::POST, "/_gateway/replay/rules") => {
+            let body = match collect_limited(req.into_body(), 256 * 1024).await {
+                Ok(b) => b,
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e)),
+            };
+            let parsed: ReplayRuleUpsert = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("invalid json: {e}"))),
+            };
+            match replay.upsert_rule(parsed) {
+                Ok(rule) => json_resp(
+                    StatusCode::OK,
+                    &serde_json::json!({"ok": true, "rule": rule, "rules": replay.status_snapshots()}),
+                ),
+                Err(e) => err_resp(StatusCode::BAD_REQUEST, &e),
+            }
+        }
+        (Method::POST, "/_gateway/replay/rules/toggle") => {
+            let body = match collect_limited(req.into_body(), 16 * 1024).await {
+                Ok(b) => b,
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e)),
+            };
+            let parsed: ToggleRuleRequest = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("invalid json: {e}"))),
+            };
+            match replay.toggle_rule(&parsed.id, parsed.enabled) {
+                Ok(rule) => json_resp(
+                    StatusCode::OK,
+                    &serde_json::json!({"ok": true, "rule": rule, "rules": replay.status_snapshots()}),
+                ),
+                Err(e) => err_resp(StatusCode::BAD_REQUEST, &e),
+            }
+        }
+        (Method::POST, "/_gateway/replay/rules/delete") => {
+            let body = match collect_limited(req.into_body(), 16 * 1024).await {
+                Ok(b) => b,
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e)),
+            };
+            let parsed: DeleteRuleRequest = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("invalid json: {e}"))),
+            };
+            match replay.delete_rule(&parsed.id) {
+                Ok(n) => json_resp(
+                    StatusCode::OK,
+                    &serde_json::json!({"ok": true, "count": n, "rules": replay.status_snapshots()}),
+                ),
+                Err(e) => err_resp(StatusCode::BAD_REQUEST, &e),
+            }
         }
         (Method::POST, "/_gateway/replay/reload") => match replay.reload_from_disk() {
             Ok(n) => json_resp(StatusCode::OK, &serde_json::json!({"ok": true, "rules": n})),

@@ -387,7 +387,7 @@ function renderPoolTabs() {
     $$('#nav a[data-page]').forEach((a) => a.classList.toggle('hidden', !allowed.includes(a.dataset.page)));
     $$('#nav .nav-sep').forEach((el) => el.classList.add('hidden'));
   }
-  for (const id of ['#btn-rq-clear', '#btn-er-clear', '#btn-dt-clear', '#btn-gw-replay-reload', '#btn-gw-replay-reset']) $(id)?.classList.toggle('hidden', viewer);
+  for (const id of ['#btn-rq-clear', '#btn-er-clear', '#btn-dt-clear', '#btn-gw-replay-new', '#btn-gw-replay-reload', '#btn-gw-replay-reset']) $(id)?.classList.toggle('hidden', viewer);
   $('#who').classList.toggle('hidden', !viewer);
   $('#who').textContent = viewer ? '子账号 ' + me.username : '';
   document.title = POOL_LABEL[pool] + ' 账号池';
@@ -3256,6 +3256,74 @@ function renderGatewaySlotCard(slotData, activeSlot) {
   </div>`;
 }
 
+let gatewayReplayMeta = { clientKeys: [] };
+let gatewayReplayRulesCache = [];
+const REPLAY_COMMON_PATHS = ['/v1/chat/completions', '/v1/messages', '/v1/responses'];
+
+function replayClientKeyByHashMap() {
+  const m = new Map();
+  for (const ck of (gatewayReplayMeta.clientKeys || [])) {
+    if (ck.keyHash) m.set(String(ck.keyHash).toLowerCase(), ck);
+  }
+  return m;
+}
+
+function replayPoolLabel(provider) {
+  return POOL_LABEL[provider] || provider || '未分组';
+}
+
+function renderReplaySourceSummary(r, keyByHash) {
+  const parts = [];
+  const hashes = Array.isArray(r.sourceKeyHashes) ? r.sourceKeyHashes : [];
+  const prefixes = Array.isArray(r.sourceKeyHashPrefixes) ? r.sourceKeyHashPrefixes : [];
+  if (hashes.length) {
+    const tags = hashes.map((h) => {
+      const ck = keyByHash.get(String(h).toLowerCase());
+      if (ck) {
+        return `<span class="rp-tag" title="${esc(h)}">${esc(replayPoolLabel(ck.provider))} · ${esc(ck.name || ck.keyPrefix || ck.id)}</span>`;
+      }
+      return `<span class="rp-tag" title="${esc(h)}">hash:${esc(String(h).slice(0, 12))}…</span>`;
+    });
+    parts.push(`<div class="rp-tags">${tags.join('')}</div>`);
+  } else if (prefixes.length) {
+    parts.push(`<div class="rp-tags">${prefixes.map((p) => `<span class="rp-tag">hash:${esc(p)}…</span>`).join('')}</div>`);
+  } else {
+    parts.push('<div class="muted small">源 Key：全部</div>');
+  }
+  const paths = Array.isArray(r.sourcePaths) ? r.sourcePaths : [];
+  parts.push(`<div class="muted small">路径：${paths.length ? esc(paths.join(', ')) : '全部 /v1/*, /v1beta/*'}</div>`);
+  const models = Array.isArray(r.sourceModels) ? r.sourceModels : [];
+  if (models.length) {
+    parts.push(`<div class="muted small">源模型：<code>${esc(models.join(', '))}</code></div>`);
+  }
+  return `<div class="rp-cell-stack">${parts.join('')}</div>`;
+}
+
+function renderReplayTargetSummary(r) {
+  const mode = r.targetMode || (r.targetUrl ? 'url' : (r.target || 'active'));
+  const targetLabel = mode === 'url' ? (r.targetUrl || r.target || '') : mode;
+  const authBadge = r.hasTargetApiKey
+    ? `<span class="badge ok">已配目标 Key (${esc(r.targetAuthHeader || 'Authorization')})</span>`
+    : '<span class="badge">沿用原认证头</span>';
+  const lines = [
+    `<div><code>${esc(targetLabel)}</code></div>`,
+    `<div>${authBadge}</div>`,
+  ];
+  const mm = r.modelMap && typeof r.modelMap === 'object' ? Object.entries(r.modelMap) : [];
+  if (mm.length) {
+    const preview = mm.slice(0, 3).map(([k, v]) => `${k} → ${v}`).join('；') + (mm.length > 3 ? ` 等 ${mm.length} 条` : '');
+    lines.push(`<div class="muted small">模型映射：<code>${esc(preview)}</code></div>`);
+  }
+  if (r.defaultTargetModel) {
+    lines.push(`<div class="muted small">默认目标模型：<code>${esc(r.defaultTargetModel)}</code></div>`);
+  }
+  const strips = Array.isArray(r.stripHeaders) ? r.stripHeaders : [];
+  if (strips.length) {
+    lines.push(`<div class="muted small">剥离头：<code>${esc(strips.join(', '))}</code></div>`);
+  }
+  return `<div class="rp-cell-stack">${lines.join('')}</div>`;
+}
+
 async function loadGateway() {
   if (!viewerHasPage('gateway')) return;
   const banner = $('#gw-banner');
@@ -3263,7 +3331,11 @@ async function loadGateway() {
   const slotsEl = $('#gw-slots');
   const replayBody = $('#gw-replay-table tbody');
   try {
-    const data = await api('GET', '/api/gateway/status');
+    const reqs = [api('GET', '/api/gateway/status')];
+    if (!isViewer()) reqs.push(api('GET', '/api/gateway/replay/meta').catch(() => null));
+    const [data, meta] = await Promise.all(reqs);
+    if (meta && Array.isArray(meta.clientKeys)) gatewayReplayMeta = meta;
+
     gatewayEnabled = !!data.enabled;
     $('#nav-gateway')?.classList.toggle('hidden', !gatewayEnabled);
     if (!data.enabled) {
@@ -3271,6 +3343,7 @@ async function loadGateway() {
       banner.innerHTML = '<p>当前实例未启用 Rust 蓝绿网关模式（未配置 <code>ODB_GATEWAY_CONTROL_URL</code>）。</p>';
       summary.innerHTML = '';
       slotsEl.innerHTML = '';
+      gatewayReplayRulesCache = [];
       replayBody.innerHTML = '<tr><td colspan="8" class="muted">未启用网关</td></tr>';
       return;
     }
@@ -3292,23 +3365,77 @@ async function loadGateway() {
     slotsEl.innerHTML = renderGatewaySlotCard(gw.blue, gw.active_slot) + renderGatewaySlotCard(gw.green, gw.active_slot);
 
     const rules = (data.replay && Array.isArray(data.replay.rules)) ? data.replay.rules : [];
+    gatewayReplayRulesCache = rules;
+    const keyByHash = replayClientKeyByHashMap();
+    const viewer = isViewer();
     if (!rules.length) {
-      replayBody.innerHTML = '<tr><td colspan="8" class="muted">暂无配置流量镜像规则（纯转发模式）。</td></tr>';
+      replayBody.innerHTML = '<tr><td colspan="8" class="muted">暂无配置流量镜像规则（纯转发模式）。管理员可点击右上角「+ 新建镜像规则」在线创建。</td></tr>';
     } else {
       replayBody.innerHTML = rules.map((r) => {
         const m = r.metrics || {};
-        const target = r.target_url ? r.target_url : (r.target_slot || 'active');
-        const rate = `${Math.round((r.sample_rate || 0) * 100)}% / ${num(r.max_rpm || 0)} RPM`;
-        const fails = (m.status_4xx || 0) + (m.status_5xx || 0) + (m.network_errors || 0) + (m.dropped_queue || 0) + (m.dropped_rate_limit || 0) + (m.dropped_concurrency || 0) + (m.dropped_size || 0);
+        const sampleRate = r.sampleRate ?? r.sample_rate ?? 0;
+        const maxRpm = r.maxRpm ?? r.max_rpm ?? 0;
+        const maxConc = r.maxConcurrency ?? r.max_concurrency ?? 4;
+        const maxBodyBytes = r.maxBodyBytes ?? r.max_body_bytes ?? (4 * 1024 * 1024);
+        const timeoutSec = r.timeoutSec ?? r.timeout_sec ?? 120;
+        const samplePct = Number((sampleRate * 100).toFixed(2));
+        const rpmTxt = maxRpm > 0 ? `${num(maxRpm)} RPM` : '不限 RPM';
+        const bodyMb = (maxBodyBytes / (1024 * 1024)).toFixed(maxBodyBytes % (1024 * 1024) === 0 ? 0 : 1);
+
+        const matched = m.matched ?? 0;
+        const sampled = m.sampled ?? 0;
+        const sent = m.sent ?? 0;
+        const inFlight = m.inFlight ?? m.in_flight ?? 0;
+        const s2xx = m.status2xx ?? m.status_2xx ?? 0;
+        const s4xx = m.status4xx ?? m.status_4xx ?? 0;
+        const s5xx = m.status5xx ?? m.status_5xx ?? 0;
+        const netErr = m.errors ?? m.network_errors ?? 0;
+        const dropped = (m.droppedQueue ?? m.dropped_queue ?? 0)
+          + (m.droppedRpm ?? m.dropped_rpm ?? m.dropped_rate_limit ?? 0)
+          + (m.droppedConcurrency ?? m.dropped_concurrency ?? 0)
+          + (m.droppedSize ?? m.dropped_size ?? 0);
+        const avgMs = m.avgLatencyMs ?? m.avg_latency_ms ?? 0;
+        const failTotal = s4xx + s5xx + netErr;
+        const dropDetail = [
+          (m.droppedRpm ?? m.dropped_rpm ?? 0) ? `RPM:${m.droppedRpm ?? m.dropped_rpm}` : '',
+          (m.droppedConcurrency ?? m.dropped_concurrency ?? 0) ? `并发:${m.droppedConcurrency ?? m.dropped_concurrency}` : '',
+          (m.droppedSize ?? m.dropped_size ?? 0) ? `超体长:${m.droppedSize ?? m.dropped_size}` : '',
+          (m.droppedQueue ?? m.dropped_queue ?? 0) ? `队列满:${m.droppedQueue ?? m.dropped_queue}` : '',
+        ].filter(Boolean).join(' ');
+
+        const actions = viewer
+          ? '<span class="muted small">只读</span>'
+          : `<div class="rp-actions-cell">
+              <button type="button" class="btn small" data-replay-toggle="${esc(r.id)}" data-next="${r.enabled ? 'false' : 'true'}">${r.enabled ? '暂停' : '启用'}</button>
+              <button type="button" class="btn small" data-replay-edit="${esc(r.id)}">编辑</button>
+              <button type="button" class="btn small ghost" data-replay-clone="${esc(r.id)}">复制</button>
+              <button type="button" class="btn small danger" data-replay-delete="${esc(r.id)}">删除</button>
+            </div>`;
+
         return `<tr>
           <td><code>${esc(r.id)}</code></td>
           <td><span class="badge ${r.enabled ? 'ok' : ''}">${r.enabled ? '启用' : '暂停'}</span></td>
-          <td><code>${esc(target)}</code>${r.rewrite_model ? `<div class="muted small">model → ${esc(r.rewrite_model)}</div>` : ''}</td>
-          <td>${esc(rate)}</td>
-          <td>${num(m.matched || 0)}</td>
-          <td>${num(m.sent || 0)}</td>
-          <td>${num(m.status_2xx || 0)}</td>
-          <td>${num(fails)}</td>
+          <td>${renderReplaySourceSummary(r, keyByHash)}</td>
+          <td>${renderReplayTargetSummary(r)}</td>
+          <td>
+            <div class="rp-cell-stack">
+              <div>${esc(samplePct)}% · ${esc(rpmTxt)}</div>
+              <div class="muted small">${num(maxConc)} 并发 · ≤${esc(bodyMb)}MB · ${num(timeoutSec)}s</div>
+            </div>
+          </td>
+          <td>
+            <div class="rp-cell-stack">
+              <div>匹配 ${num(matched)} / 已发 ${num(sent)}</div>
+              <div class="muted small">采样 ${num(sampled)}${inFlight ? ` · 在途 ${num(inFlight)}` : ''}</div>
+            </div>
+          </td>
+          <td>
+            <div class="rp-cell-stack">
+              <div><span class="rp-metric-ok">2xx:${num(s2xx)}</span> · <span class="${failTotal ? 'rp-metric-bad' : ''}">错:${num(failTotal)}</span> · 丢:${num(dropped)}</div>
+              <div class="muted small">${avgMs ? `均耗时 ${num(avgMs)}ms` : '暂无完成'}${s4xx || s5xx || netErr ? ` (4xx:${num(s4xx)} 5xx:${num(s5xx)} 网:${num(netErr)})` : ''}${dropDetail ? ` [${esc(dropDetail)}]` : ''}</div>
+            </div>
+          </td>
+          <td>${actions}</td>
         </tr>`;
       }).join('');
     }
@@ -3317,6 +3444,503 @@ async function loadGateway() {
     banner.innerHTML = `<p class="error">读取网关状态失败：${esc(e.message)}</p>`;
   }
 }
+
+function renderReplayModelMapRow(src = '', dst = '') {
+  return `<div class="rp-kv-row">
+    <input type="text" class="rp-mm-src" placeholder="源模型，如 kimi-k2.5" value="${esc(src)}">
+    <span class="muted">→</span>
+    <input type="text" class="rp-mm-dst" placeholder="目标模型，如 hy4-flash" value="${esc(dst)}">
+    <button type="button" class="btn small ghost rp-mm-del" title="删除此映射">×</button>
+  </div>`;
+}
+
+function renderReplayClientKeyPicker(selectedHashes) {
+  const keys = gatewayReplayMeta.clientKeys || [];
+  if (!keys.length) {
+    return '<div class="muted small">本机暂无已配置的下游密钥，可在下方直接粘贴源 Key 或 SHA-256 哈希。</div>';
+  }
+  const byProvider = new Map();
+  for (const ck of keys) {
+    const p = ck.provider || 'opendesign';
+    if (!byProvider.has(p)) byProvider.set(p, []);
+    byProvider.get(p).push(ck);
+  }
+  const parts = [];
+  for (const [provider, list] of byProvider.entries()) {
+    const items = list.map((ck) => {
+      const checked = selectedHashes.has(String(ck.keyHash || '').toLowerCase());
+      const label = ck.name || ck.keyPrefix || ck.id;
+      const suffix = ck.enabled ? '' : ' (已禁用)';
+      return `<label class="rp-key-item" title="ID: ${esc(ck.id)}&#10;Hash: ${esc(ck.keyHash)}">
+        <input type="checkbox" class="rp-src-ck" data-provider="${esc(provider)}" value="${esc(ck.id)}" ${checked ? 'checked' : ''}>
+        <span>${esc(label)}${esc(suffix)}</span>
+        ${ck.keyPrefix ? `<code>${esc(ck.keyPrefix)}</code>` : ''}
+      </label>`;
+    }).join('');
+    parts.push(`<div class="rp-key-group">
+      <div class="rp-key-group-head">
+        <span>${esc(replayPoolLabel(provider))} (${list.length})</span>
+        <button type="button" class="btn small ghost rp-select-pool" data-pool="${esc(provider)}">全选/取消本池</button>
+      </div>
+      <div class="rp-key-list">${items}</div>
+    </div>`);
+  }
+  return parts.join('');
+}
+
+async function openReplayRuleModal(existingRule = null, { isClone = false } = {}) {
+  if (!gatewayReplayMeta.clientKeys || !gatewayReplayMeta.clientKeys.length) {
+    const meta = await api('GET', '/api/gateway/replay/meta').catch(() => null);
+    if (meta && Array.isArray(meta.clientKeys)) gatewayReplayMeta = meta;
+  }
+  const isEdit = !!existingRule && !isClone;
+  const r = existingRule || {};
+  const keyByHash = replayClientKeyByHashMap();
+
+  const existingHashes = Array.isArray(r.sourceKeyHashes) ? r.sourceKeyHashes.map((h) => String(h).toLowerCase()) : [];
+  const selectedHashSet = new Set(existingHashes);
+  const externalHashes = existingHashes.filter((h) => !keyByHash.has(h));
+
+  const paths = Array.isArray(r.sourcePaths) ? r.sourcePaths : (existingRule ? [] : [...REPLAY_COMMON_PATHS]);
+  const commonPathSet = new Set(REPLAY_COMMON_PATHS);
+  const extraPaths = paths.filter((p) => !commonPathSet.has(p));
+
+  const targetMode = r.targetMode || (r.targetUrl ? 'url' : (r.target || 'url'));
+  const targetUrl = r.targetUrl || (targetMode === 'url' ? 'http://tokenhub-balancer:8790' : '');
+  const samplePct = existingRule ? Number((((r.sampleRate ?? 0.1) * 100)).toFixed(2)) : 10;
+  const maxRpm = existingRule ? (r.maxRpm ?? 30) : 30;
+  const maxConc = existingRule ? (r.maxConcurrency ?? 4) : 4;
+  const maxBodyMB = existingRule ? Math.max(1, Math.round((r.maxBodyBytes ?? (4 * 1024 * 1024)) / (1024 * 1024))) : 4;
+  const timeoutSec = existingRule ? (r.timeoutSec ?? 120) : 120;
+  const authHeader = r.targetAuthHeader || 'Authorization';
+  const authPrefix = r.targetAuthPrefix ?? '';
+  const hasTargetKey = isEdit && !!r.hasTargetApiKey;
+  const modelMapEntries = r.modelMap && typeof r.modelMap === 'object' ? Object.entries(r.modelMap) : [];
+  const extraHdrEntries = r.extraHeaders && typeof r.extraHeaders === 'object'
+    ? Object.entries(r.extraHeaders).filter(([k]) => k.toLowerCase() !== 'x-apb-replay')
+    : [];
+  const extraHdrText = extraHdrEntries.map(([k, v]) => `${k}: ${v}`).join('\n');
+
+  const targetKeyOptions = (gatewayReplayMeta.clientKeys || [])
+    .filter((ck) => ck.hasPlaintext)
+    .map((ck) => `<option value="${esc(ck.id)}">[${esc(replayPoolLabel(ck.provider))}] ${esc(ck.name || ck.id)} (${esc(ck.keyPrefix || '已保存明文')})</option>`)
+    .join('');
+
+  const initId = isClone ? `${r.id || 'rule'}-copy` : (r.id || '');
+  const initEnabled = existingRule ? (isClone ? false : !!r.enabled) : true;
+
+  const presetsHtml = isEdit ? '' : `
+    <div class="rp-presets">
+      <span class="muted small">快捷模板：</span>
+      <button type="button" class="btn small" data-rp-preset="opencode-tokenhub">OpenCode → TokenHub（独立容器）</button>
+      <button type="button" class="btn small" data-rp-preset="active-cross-pool">同实例跨号池（A → B）</button>
+      <button type="button" class="btn small" data-rp-preset="standby-canary">主槽 → 热备槽（金丝雀）</button>
+    </div>`;
+
+  const body = `
+    ${presetsHtml}
+    <div class="rp-section">
+      <div class="rp-section-title">基本信息</div>
+      <div class="rp-grid2">
+        <div class="rp-field">
+          <label for="rp-id">规则 ID *</label>
+          <input id="rp-id" type="text" placeholder="例如 opencode-to-tokenhub" value="${esc(initId)}">
+          <span class="hint">唯一标识，用于列表展示与运维 CLI 定位。</span>
+        </div>
+        <div class="rp-field">
+          <label>规则状态</label>
+          <label class="rp-inline-check"><input id="rp-enabled" type="checkbox" ${initEnabled ? 'checked' : ''}> <span>保存后立即启用流量镜像</span></label>
+          <span class="hint">可随时在表格中一键暂停/恢复，不影响主请求。</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="rp-section">
+      <div class="rp-section-title">1. 源流量匹配条件</div>
+      <div class="rp-field">
+        <label>勾选要镜像的本机下游密钥（可多选，均不勾选且下方留空则匹配全部请求）</label>
+        <div class="rp-key-groups" id="rp-key-groups">${renderReplayClientKeyPicker(selectedHashSet)}</div>
+      </div>
+      <div class="rp-grid2">
+        <div class="rp-field">
+          <label for="rp-extra-sources">额外源 Key 或 SHA-256 哈希（可选，每行一个）</label>
+          <textarea id="rp-extra-sources" rows="2" placeholder="可直接粘贴 64 位 SHA-256 哈希或明文源 Key（提交时自动哈希，不落盘明文）">${esc(externalHashes.join('\n'))}</textarea>
+        </div>
+        <div class="rp-field">
+          <label for="rp-source-models">源模型白名单（可选，逗号或换行分隔）</label>
+          <textarea id="rp-source-models" rows="2" placeholder="留空表示匹配该 Key 下的所有模型，如 kimi-k2.5">${esc((r.sourceModels || []).join('\n'))}</textarea>
+        </div>
+      </div>
+      <div class="rp-field">
+        <label>匹配路径前缀（POST 请求；全部不选且留空则默认匹配全部 /v1/* 与 /v1beta/*）</label>
+        <div class="rp-path-checks">
+          ${REPLAY_COMMON_PATHS.map((p) => `<label class="rp-inline-check"><input type="checkbox" class="rp-path-cb" value="${esc(p)}" ${paths.includes(p) ? 'checked' : ''}> <code>${esc(p)}</code></label>`).join('')}
+        </div>
+        <input id="rp-extra-paths" type="text" placeholder="其他自定义路径前缀，逗号分隔（如 /v1/embeddings）" value="${esc(extraPaths.join(', '))}">
+      </div>
+    </div>
+
+    <div class="rp-section">
+      <div class="rp-section-title">2. 重放目标与认证</div>
+      <div class="rp-grid2">
+        <div class="rp-field">
+          <label for="rp-target">目标类型</label>
+          <select id="rp-target">
+            <option value="url" ${targetMode === 'url' ? 'selected' : ''}>外部 / 独立容器地址 (url)</option>
+            <option value="active" ${targetMode === 'active' ? 'selected' : ''}>当前主槽 / 同实例跨号池 (active)</option>
+            <option value="standby" ${targetMode === 'standby' ? 'selected' : ''}>热备槽 / 金丝雀验证 (standby)</option>
+            <option value="blue" ${targetMode === 'blue' ? 'selected' : ''}>指定 Blue 槽 (blue)</option>
+            <option value="green" ${targetMode === 'green' ? 'selected' : ''}>指定 Green 槽 (green)</option>
+          </select>
+        </div>
+        <div class="rp-field ${targetMode === 'url' ? '' : 'hidden'}" id="rp-target-url-wrap">
+          <label for="rp-target-url">目标 Base URL *（仅支持内网 http://）</label>
+          <input id="rp-target-url" type="text" placeholder="http://tokenhub-balancer:8790" value="${esc(targetUrl)}">
+          <span class="hint">独立 TokenHub 容器内网地址为 <code>http://tokenhub-balancer:8790</code>。</span>
+        </div>
+      </div>
+      <div class="rp-grid2">
+        <div class="rp-field">
+          <label for="rp-target-key">目标 API Key ${hasTargetKey ? '<span class="badge ok">已配置</span>' : ''}</label>
+          <input id="rp-target-key" type="password" autocomplete="new-password" placeholder="${hasTargetKey ? '留空保持当前已保存的目标 Key 不变' : '粘贴目标服务的下游 Client Key（镜像到热备槽可留空）'}">
+          ${hasTargetKey ? '<label class="rp-inline-check"><input id="rp-clear-key" type="checkbox"> <span>清空现有目标 Key（改用原请求认证头）</span></label>' : ''}
+          <span class="hint">保存后在网关以 0600 落盘，接口与页面永不回显明文。</span>
+        </div>
+        <div class="rp-field">
+          <label for="rp-target-ck">或直接选用本机已有下游密钥（同实例跨池快捷项）</label>
+          <select id="rp-target-ck">
+            <option value="">— 不使用快捷选择（使用左侧手动输入）—</option>
+            ${targetKeyOptions}
+          </select>
+          <span class="hint">仅当目标在同一 <code>account-pool-balancer</code> 实例内时适用。</span>
+        </div>
+      </div>
+      <div class="rp-grid2">
+        <div class="rp-field">
+          <label for="rp-auth-header">目标认证头名称</label>
+          <input id="rp-auth-header" type="text" list="rp-auth-header-list" value="${esc(authHeader)}">
+          <datalist id="rp-auth-header-list"><option value="Authorization"></option><option value="x-api-key"></option><option value="x-goog-api-key"></option></datalist>
+        </div>
+        <div class="rp-field">
+          <label for="rp-auth-prefix">认证值前缀（可选，留空走默认）</label>
+          <input id="rp-auth-prefix" type="text" placeholder="Authorization 默认 Bearer ，其余默认无前缀" value="${esc(authPrefix)}">
+        </div>
+      </div>
+    </div>
+
+    <div class="rp-section">
+      <div class="rp-section-title">
+        <span>3. 模型改写与请求头</span>
+        <button type="button" class="btn small" id="rp-mm-add">+ 添加模型映射</button>
+      </div>
+      <div class="rp-field">
+        <label>源模型 → 目标模型映射（只改写顶层 JSON 的 <code>model</code> 字段）</label>
+        <div class="rp-kv-list" id="rp-model-map-rows">
+          ${modelMapEntries.length ? modelMapEntries.map(([k, v]) => renderReplayModelMapRow(k, v)).join('') : renderReplayModelMapRow('', '')}
+        </div>
+      </div>
+      <div class="rp-grid2">
+        <div class="rp-field">
+          <label for="rp-default-model">默认目标模型（未命中映射表时的兜底，可选）</label>
+          <input id="rp-default-model" type="text" placeholder="留空则保持原请求模型不变" value="${esc(r.defaultTargetModel || '')}">
+        </div>
+        <div class="rp-field">
+          <label for="rp-strip-headers">剥离请求头（逗号分隔，可选）</label>
+          <input id="rp-strip-headers" type="text" placeholder="如 X-Opencode-Session（重放到 TokenHub 测缓存请留空）" value="${esc((r.stripHeaders || []).join(', '))}">
+        </div>
+      </div>
+      <div class="rp-field">
+        <label for="rp-extra-headers">附加请求头（可选，每行 <code>Header: Value</code>；默认始终附加 <code>X-APB-Replay: 1</code> 防循环）</label>
+        <textarea id="rp-extra-headers" rows="2" placeholder="例如 X-Replay-Tag: opencode-ab">${esc(extraHdrText)}</textarea>
+      </div>
+    </div>
+
+    <div class="rp-section">
+      <div class="rp-section-title">4. 采样率与安全保护</div>
+      <div class="rp-grid3">
+        <div class="rp-field">
+          <label for="rp-sample-pct">采样率 (%)</label>
+          <input id="rp-sample-pct" type="number" min="0" max="100" step="0.5" value="${esc(samplePct)}">
+          <span class="hint">建议先设 5%–10% 观察 2xx。</span>
+        </div>
+        <div class="rp-field">
+          <label for="rp-max-rpm">最大 RPM（0 = 不限）</label>
+          <input id="rp-max-rpm" type="number" min="0" step="1" value="${esc(maxRpm)}">
+        </div>
+        <div class="rp-field">
+          <label for="rp-max-conc">最大并发 (1–256)</label>
+          <input id="rp-max-conc" type="number" min="1" max="256" step="1" value="${esc(maxConc)}">
+        </div>
+        <div class="rp-field">
+          <label for="rp-max-body-mb">最大请求体 MB (1–32)</label>
+          <input id="rp-max-body-mb" type="number" min="1" max="32" step="1" value="${esc(maxBodyMB)}">
+        </div>
+        <div class="rp-field">
+          <label for="rp-timeout-sec">超时秒数 (1–600)</label>
+          <input id="rp-timeout-sec" type="number" min="1" max="600" step="1" value="${esc(timeoutSec)}">
+        </div>
+      </div>
+    </div>
+  `;
+
+  await modal({
+    title: isEdit ? `编辑镜像规则：${r.id}` : (isClone ? `复制新建镜像规则` : '新建实时流量镜像规则'),
+    body,
+    wide: true,
+    onOpen: (dlg) => {
+      const targetSel = $('#rp-target', dlg);
+      const urlWrap = $('#rp-target-url-wrap', dlg);
+      const syncTarget = () => {
+        urlWrap?.classList.toggle('hidden', targetSel.value !== 'url');
+      };
+      targetSel?.addEventListener('change', syncTarget);
+      syncTarget();
+
+      $('#rp-mm-add', dlg)?.addEventListener('click', () => {
+        const list = $('#rp-model-map-rows', dlg);
+        list.insertAdjacentHTML('beforeend', renderReplayModelMapRow('', ''));
+      });
+      $('#rp-model-map-rows', dlg)?.addEventListener('click', (ev) => {
+        const del = ev.target.closest('.rp-mm-del');
+        if (!del) return;
+        const row = del.closest('.rp-kv-row');
+        const list = $('#rp-model-map-rows', dlg);
+        if ($$('.rp-kv-row', list).length > 1) {
+          row.remove();
+        } else {
+          $$('input', row).forEach((inp) => { inp.value = ''; });
+        }
+      });
+
+      $('#rp-key-groups', dlg)?.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('.rp-select-pool');
+        if (!btn) return;
+        const p = btn.dataset.pool;
+        const boxes = $$(`.rp-src-ck[data-provider="${CSS.escape(p)}"]`, dlg);
+        const allChecked = boxes.length > 0 && boxes.every((b) => b.checked);
+        boxes.forEach((b) => { b.checked = !allChecked; });
+      });
+
+      $('#rp-target-ck', dlg)?.addEventListener('change', (ev) => {
+        if (ev.target.value) {
+          const ck = $('#rp-clear-key', dlg);
+          if (ck) ck.checked = false;
+        }
+      });
+
+      $('.rp-presets', dlg)?.addEventListener('click', (ev) => {
+        const presetBtn = ev.target.closest('[data-rp-preset]');
+        if (!presetBtn) return;
+        const kind = presetBtn.dataset.rpPreset;
+        if (kind === 'opencode-tokenhub') {
+          $('#rp-id', dlg).value = 'opencode-to-tokenhub';
+          $('#rp-enabled', dlg).checked = true;
+          targetSel.value = 'url';
+          syncTarget();
+          $('#rp-target-url', dlg).value = 'http://tokenhub-balancer:8790';
+          $('#rp-auth-header', dlg).value = 'Authorization';
+          $('#rp-auth-prefix', dlg).value = '';
+          $('#rp-sample-pct', dlg).value = '10';
+          $('#rp-max-rpm', dlg).value = '30';
+          $('#rp-max-conc', dlg).value = '4';
+          $('#rp-max-body-mb', dlg).value = '4';
+          $('#rp-timeout-sec', dlg).value = '120';
+          $('#rp-strip-headers', dlg).value = '';
+          $$('.rp-path-cb', dlg).forEach((cb) => { cb.checked = true; });
+          $$('.rp-src-ck', dlg).forEach((cb) => {
+            cb.checked = cb.dataset.provider === 'opencode-go' || cb.dataset.provider === 'opencode-zen';
+          });
+        } else if (kind === 'active-cross-pool') {
+          $('#rp-id', dlg).value = 'pool-a-to-pool-b';
+          $('#rp-enabled', dlg).checked = true;
+          targetSel.value = 'active';
+          syncTarget();
+          $('#rp-sample-pct', dlg).value = '10';
+          $('#rp-max-rpm', dlg).value = '30';
+          $('#rp-max-conc', dlg).value = '4';
+          $$('.rp-path-cb', dlg).forEach((cb) => { cb.checked = true; });
+        } else if (kind === 'standby-canary') {
+          $('#rp-id', dlg).value = 'prod-to-standby-canary';
+          $('#rp-enabled', dlg).checked = true;
+          targetSel.value = 'standby';
+          syncTarget();
+          $('#rp-sample-pct', dlg).value = '5';
+          $('#rp-max-rpm', dlg).value = '60';
+          $('#rp-max-conc', dlg).value = '4';
+          $('#rp-timeout-sec', dlg).value = '90';
+          $('#rp-target-key', dlg).value = '';
+          $('#rp-target-ck', dlg).value = '';
+          $$('.rp-path-cb', dlg).forEach((cb) => { cb.checked = cb.value === '/v1/chat/completions'; });
+        }
+      });
+    },
+    buttons: [
+      { label: '取消', value: 'cancel' },
+      {
+        label: isEdit ? '保存并热生效' : '创建并热生效',
+        value: 'save',
+        primary: true,
+        action: async () => {
+          const dlg = $('#modal');
+          const id = $('#rp-id', dlg).value.trim();
+          if (!id) throw new Error('请填写规则 ID');
+
+          const target = $('#rp-target', dlg).value;
+          const targetUrl = $('#rp-target-url', dlg).value.trim();
+          if (target === 'url' && !targetUrl.startsWith('http://')) {
+            throw new Error('目标类型为 url 时，目标 Base URL 必须以 http:// 开头（例如 http://tokenhub-balancer:8790）');
+          }
+
+          const samplePctVal = parseFloat($('#rp-sample-pct', dlg).value);
+          if (!Number.isFinite(samplePctVal) || samplePctVal < 0 || samplePctVal > 100) {
+            throw new Error('采样率必须是 0 到 100 之间的数字');
+          }
+          const maxRpmVal = parseInt($('#rp-max-rpm', dlg).value, 10);
+          const maxConcVal = parseInt($('#rp-max-conc', dlg).value, 10);
+          const maxBodyMBVal = parseInt($('#rp-max-body-mb', dlg).value, 10);
+          const timeoutSecVal = parseInt($('#rp-timeout-sec', dlg).value, 10);
+          if (!Number.isFinite(maxRpmVal) || maxRpmVal < 0) throw new Error('最大 RPM 必须 ≥ 0');
+          if (!Number.isFinite(maxConcVal) || maxConcVal < 1 || maxConcVal > 256) throw new Error('最大并发必须在 1–256 之间');
+          if (!Number.isFinite(maxBodyMBVal) || maxBodyMBVal < 1 || maxBodyMBVal > 32) throw new Error('最大请求体必须在 1–32 MB 之间');
+          if (!Number.isFinite(timeoutSecVal) || timeoutSecVal < 1 || timeoutSecVal > 600) throw new Error('超时秒数必须在 1–600 之间');
+
+          const sourceClientKeyIds = $$('.rp-src-ck:checked', dlg).map((cb) => cb.value);
+          const extraSourceLines = $('#rp-extra-sources', dlg).value
+            .split(/[\r\n,]+/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const sourceKeyHashes = [];
+          const sourceKeys = [];
+          const hex64 = /^[0-9a-fA-F]{64}$/;
+          for (const item of extraSourceLines) {
+            if (hex64.test(item)) sourceKeyHashes.push(item.toLowerCase());
+            else sourceKeys.push(item);
+          }
+
+          const sourcePaths = [
+            ...$$('.rp-path-cb:checked', dlg).map((cb) => cb.value),
+            ...$('#rp-extra-paths', dlg).value.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean),
+          ];
+          const sourceModels = $('#rp-source-models', dlg).value
+            .split(/[\r\n,]+/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+          const modelMap = {};
+          for (const row of $$('#rp-model-map-rows .rp-kv-row', dlg)) {
+            const k = $('.rp-mm-src', row).value.trim();
+            const v = $('.rp-mm-dst', row).value.trim();
+            if (k && !v) throw new Error(`模型映射 "${k}" 缺少目标模型名`);
+            if (!k && v) throw new Error(`模型映射目标 "${v}" 缺少源模型名`);
+            if (k && v) modelMap[k] = v;
+          }
+
+          const stripHeaders = $('#rp-strip-headers', dlg).value
+            .split(/[\r\n,]+/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+          const extraHeaders = { 'X-APB-Replay': '1' };
+          for (const line of $('#rp-extra-headers', dlg).value.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            const idx = trimmed.indexOf(':');
+            if (idx <= 0) throw new Error(`附加请求头格式无效（需要 Name: Value）：${trimmed}`);
+            const k = trimmed.slice(0, idx).trim();
+            const v = trimmed.slice(idx + 1).trim();
+            if (!k) throw new Error(`附加请求头名称为空：${trimmed}`);
+            extraHeaders[k] = v;
+          }
+
+          const authPrefixVal = $('#rp-auth-prefix', dlg).value;
+          const payload = {
+            id,
+            enabled: $('#rp-enabled', dlg).checked,
+            sourceClientKeyIds,
+            sourceKeyHashes,
+            sourceKeys,
+            sourcePaths,
+            sourceModels,
+            sampleRate: Number((samplePctVal / 100).toFixed(4)),
+            maxRpm: maxRpmVal,
+            maxConcurrency: maxConcVal,
+            maxBodyBytes: maxBodyMBVal * 1024 * 1024,
+            timeoutSec: timeoutSecVal,
+            target,
+            targetUrl: target === 'url' ? targetUrl : '',
+            targetAuthHeader: $('#rp-auth-header', dlg).value.trim() || 'Authorization',
+            targetApiKey: $('#rp-target-key', dlg).value.trim(),
+            targetClientKeyId: $('#rp-target-ck', dlg).value,
+            clearTargetApiKey: !!$('#rp-clear-key', dlg)?.checked,
+            preserveTargetApiKey: isEdit,
+            modelMap,
+            defaultTargetModel: $('#rp-default-model', dlg).value.trim(),
+            stripHeaders,
+            extraHeaders,
+          };
+          if (isEdit) payload.originalId = r.id;
+          if (authPrefixVal !== '') payload.targetAuthPrefix = authPrefixVal;
+
+          await api('POST', '/api/gateway/replay/rules', payload);
+          toast(isEdit ? `已保存镜像规则 ${id} 并立即生效` : `已创建镜像规则 ${id} 并立即生效`);
+          await loadGateway();
+        },
+      },
+    ],
+  });
+}
+
+$('#btn-gw-replay-new')?.addEventListener('click', () => {
+  openReplayRuleModal(null).catch((e) => toast(e.message, 'error'));
+});
+
+$('#gw-replay-table')?.addEventListener('click', async (ev) => {
+  const tog = ev.target.closest('[data-replay-toggle]');
+  if (tog) {
+    const id = tog.dataset.replayToggle;
+    const enabled = tog.dataset.next === 'true';
+    try {
+      await api('POST', '/api/gateway/replay/rules/toggle', { id, enabled });
+      toast(enabled ? `已启用规则 ${id}` : `已暂停规则 ${id}`);
+      await loadGateway();
+    } catch (e) { toast(e.message, 'error'); }
+    return;
+  }
+  const edit = ev.target.closest('[data-replay-edit]');
+  if (edit) {
+    const id = edit.dataset.replayEdit;
+    const rule = gatewayReplayRulesCache.find((x) => x.id === id);
+    if (!rule) return;
+    openReplayRuleModal(rule, { isClone: false }).catch((e) => toast(e.message, 'error'));
+    return;
+  }
+  const clone = ev.target.closest('[data-replay-clone]');
+  if (clone) {
+    const id = clone.dataset.replayClone;
+    const rule = gatewayReplayRulesCache.find((x) => x.id === id);
+    if (!rule) return;
+    openReplayRuleModal(rule, { isClone: true }).catch((e) => toast(e.message, 'error'));
+    return;
+  }
+  const del = ev.target.closest('[data-replay-delete]');
+  if (del) {
+    const id = del.dataset.replayDelete;
+    const ok = await modal({
+      title: `确认删除镜像规则`,
+      body: `<p>确定要删除流量镜像规则 <code>${esc(id)}</code> 吗？删除后立即生效并同步写入 <code>/state/replay-rules.json</code>。</p>`,
+      buttons: [
+        { label: '取消', value: 'cancel' },
+        { label: '确认删除', value: 'confirm', danger: true },
+      ],
+    });
+    if (ok !== 'confirm') return;
+    try {
+      await api('POST', '/api/gateway/replay/rules/delete', { id });
+      toast(`已删除规则 ${id}`);
+      await loadGateway();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+});
 
 $('#btn-gw-refresh')?.addEventListener('click', () => loadGateway().catch((e) => toast(e.message, 'error')));
 

@@ -578,3 +578,243 @@ async fn internal_paths_blocked_and_coordinated_switch_handoff_runs() {
     assert!(blue_reqs.iter().any(|r| r.path == "/_internal/handoff" && r.body.contains("standby")));
     assert!(green_reqs.iter().any(|r| r.path == "/_internal/handoff" && r.body.contains("active")));
 }
+
+#[tokio::test]
+async fn replay_rule_crud_persists_atomically_and_preserves_secrets() {
+    let blue = spawn_mock_backend("blue", true, None, Arc::new(Mutex::new(Vec::new())), None).await;
+    let green = spawn_mock_backend("green", true, None, Arc::new(Mutex::new(Vec::new())), None).await;
+    let tokenhub_cap = Arc::new(Mutex::new(Vec::new()));
+    let tokenhub = spawn_mock_backend("tokenhub", true, None, Arc::clone(&tokenhub_cap), None).await;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "apb-gw-replay-crud-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let rules_file = tmp_dir.join("replay-rules.json");
+
+    let gw_state = GatewayState::new(GatewayConfig {
+        blue_url: format!("http://{blue}"),
+        green_url: format!("http://{green}"),
+        default_slot: Slot::Blue,
+        state_file: None,
+        control_token: None,
+        auto_failover: false,
+        probe_interval: Duration::from_secs(30),
+        probe_timeout: Duration::from_secs(2),
+        fail_threshold: 3,
+    });
+    let replay =
+        ReplayEngine::new(Some(rules_file.clone()), ReplayConfig::default(), Arc::clone(&gw_state))
+            .unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let ctrl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ctrl_addr = ctrl_listener.local_addr().unwrap();
+
+    let p_state = Arc::clone(&gw_state);
+    let p_replay = Arc::clone(&replay);
+    let p_client = new_proxy_client();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = proxy_listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&p_state);
+            let rp = Arc::clone(&p_replay);
+            let cli = p_client.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req| {
+                    handle_proxy(req, peer, Arc::clone(&st), Arc::clone(&rp), cli.clone())
+                });
+                let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    .serve_connection_with_upgrades(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let c_state = Arc::clone(&gw_state);
+    let c_replay = Arc::clone(&replay);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = ctrl_listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&c_state);
+            let rp = Arc::clone(&c_replay);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req| {
+                    handle_control(req, peer, Arc::clone(&st), Arc::clone(&rp))
+                });
+                let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let cli = test_client();
+
+    // 1. Create rule via control API (passing raw sourceKeys -> must be hashed before disk persist).
+    let create_payload = serde_json::json!({
+        "id": "opencode-to-tokenhub",
+        "enabled": true,
+        "sourceKeys": ["sk-opencode-live-key"],
+        "sourcePaths": ["/v1/chat/completions"],
+        "sourceModels": ["kimi-k2.5"],
+        "sampleRate": 1.0,
+        "maxRpm": 60,
+        "maxConcurrency": 4,
+        "maxBodyBytes": 4194304,
+        "timeoutSec": 30,
+        "target": "url",
+        "targetUrl": format!("http://{tokenhub}"),
+        "targetAuthHeader": "Authorization",
+        "targetApiKey": "sk-tokenhub-secret",
+        "modelMap": {"kimi-k2.5": "hy4-flash"},
+        "stripHeaders": [],
+        "extraHeaders": {"X-APB-Replay": "1"}
+    });
+    let resp = cli
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{ctrl_addr}/_gateway/replay/rules"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(serde_json::to_vec(&create_payload).unwrap())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(!body.contains("sk-opencode-live-key"), "source key leaked in response");
+    assert!(!body.contains("sk-tokenhub-secret"), "target key leaked in response");
+
+    // Disk file must exist and must NOT contain raw source key plaintext.
+    let disk = std::fs::read_to_string(&rules_file).unwrap();
+    assert!(!disk.contains("sk-opencode-live-key"), "raw source key persisted on disk");
+    assert!(disk.contains(&hash_key("sk-opencode-live-key")));
+
+    // 2. Duplicate create without originalId must be rejected.
+    let dup_resp = cli
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{ctrl_addr}/_gateway/replay/rules"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(serde_json::to_vec(&create_payload).unwrap())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Edit rule with originalId and empty targetApiKey -> preserves existing targetApiKey.
+    let edit_payload = serde_json::json!({
+        "originalId": "opencode-to-tokenhub",
+        "preserveTargetApiKey": true,
+        "id": "opencode-to-tokenhub",
+        "enabled": true,
+        "sourceKeyHashes": [hash_key("sk-opencode-live-key")],
+        "sourcePaths": ["/v1/chat/completions"],
+        "sourceModels": ["kimi-k2.5"],
+        "sampleRate": 1.0,
+        "maxRpm": 30,
+        "maxConcurrency": 4,
+        "maxBodyBytes": 4194304,
+        "timeoutSec": 30,
+        "target": "url",
+        "targetUrl": format!("http://{tokenhub}"),
+        "targetAuthHeader": "Authorization",
+        "targetApiKey": "",
+        "modelMap": {"kimi-k2.5": "hy4-pro"},
+        "stripHeaders": [],
+        "extraHeaders": {"X-APB-Replay": "1"}
+    });
+    let edit_resp = cli
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{ctrl_addr}/_gateway/replay/rules"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(serde_json::to_vec(&edit_payload).unwrap())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit_resp.status(), StatusCode::OK);
+
+    // Send live request -> must mirror to tokenhub with preserved secret and updated model!
+    let live_req = Request::builder()
+        .method("POST")
+        .uri(format!("http://{proxy_addr}/v1/chat/completions"))
+        .header(AUTHORIZATION, "Bearer sk-opencode-live-key")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(br#"{"model":"kimi-k2.5"}"#)))
+        .unwrap();
+    assert_eq!(cli.request(live_req).await.unwrap().status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mirrored = tokenhub_cap.lock().unwrap().clone();
+    assert_eq!(mirrored.len(), 1);
+    assert_eq!(mirrored[0].auth.as_deref(), Some("Bearer sk-tokenhub-secret"));
+    let parsed: serde_json::Value = serde_json::from_str(&mirrored[0].body).unwrap();
+    assert_eq!(parsed["model"], "hy4-pro");
+
+    // 4. Toggle enabled=false -> preserves metrics and stops further mirroring.
+    let tog_resp = cli
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{ctrl_addr}/_gateway/replay/rules/toggle"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"id":"opencode-to-tokenhub","enabled":false}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tog_resp.status(), StatusCode::OK);
+    assert_eq!(replay.status_snapshots()[0].metrics.sent, 1);
+    assert!(!replay.status_snapshots()[0].enabled);
+
+    let live_req2 = Request::builder()
+        .method("POST")
+        .uri(format!("http://{proxy_addr}/v1/chat/completions"))
+        .header(AUTHORIZATION, "Bearer sk-opencode-live-key")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(br#"{"model":"kimi-k2.5"}"#)))
+        .unwrap();
+    assert_eq!(cli.request(live_req2).await.unwrap().status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(tokenhub_cap.lock().unwrap().len(), 1);
+
+    // 5. Delete rule -> removed from memory and disk.
+    let del_resp = cli
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{ctrl_addr}/_gateway/replay/rules/delete"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"id":"opencode-to-tokenhub"}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    assert!(replay.status_snapshots().is_empty());
+    let disk_after = std::fs::read_to_string(&rules_file).unwrap();
+    assert!(!disk_after.contains("opencode-to-tokenhub"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

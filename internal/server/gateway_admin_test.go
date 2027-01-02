@@ -237,3 +237,163 @@ func TestGatewayAdminAPIAuthAndProxy(t *testing.T) {
 		t.Fatalf("expected switch target green, got %q", gotSwitchedSlot)
 	}
 }
+
+func TestGatewayReplayAdminCRUDAndKeyResolution(t *testing.T) {
+	var savedBody map[string]any
+	var toggledBody map[string]any
+	var deletedBody map[string]any
+
+	mockGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/_gateway/replay/rules":
+			if r.Method == http.MethodPost {
+				_ = json.NewDecoder(r.Body).Decode(&savedBody)
+				_, _ = w.Write([]byte(`{"ok":true,"rules":[]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"rules":[]}`))
+		case "/_gateway/replay/rules/toggle":
+			_ = json.NewDecoder(r.Body).Decode(&toggledBody)
+			_, _ = w.Write([]byte(`{"ok":true,"rules":[]}`))
+		case "/_gateway/replay/rules/delete":
+			_ = json.NewDecoder(r.Body).Decode(&deletedBody)
+			_, _ = w.Write([]byte(`{"ok":true,"rules":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGW.Close()
+
+	tokFile := filepath.Join(t.TempDir(), "control.token")
+	if err := os.WriteFile(tokFile, []byte("gw-tok-replay"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(t.TempDir(), Options{
+		AdminUsername:     "admin",
+		AdminPassword:     "password123",
+		Slot:              "blue",
+		Revision:          "abc1234",
+		GatewayControlURL: mockGW.URL,
+		GatewayTokenFile:  tokFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.logs.Close() })
+
+	srcRawKey := "sk-opencode-source-test-0001"
+	dstRawKey := "sk-tokenhub-target-test-0002"
+	if _, err := srv.cfg.Update(-1, func(c *config.Config) error {
+		c.ClientKeys = append(c.ClientKeys,
+			config.ClientKey{
+				ID:        "ck_src_oc",
+				Name:      "newapi-opencode",
+				Provider:  config.ProviderOpenCodeGo,
+				Group:     "opencode-go",
+				Key:       srcRawKey,
+				KeyHash:   config.HashKey(srcRawKey),
+				KeyPrefix: "sk-open",
+				Enabled:   true,
+			},
+			config.ClientKey{
+				ID:        "ck_dst_th",
+				Name:      "internal-tokenhub",
+				Provider:  config.ProviderTencentCloudMaaS,
+				Group:     "tencentcloudmaas",
+				Key:       dstRawKey,
+				KeyHash:   config.HashKey(dstRawKey),
+				KeyPrefix: "sk-toke",
+				Enabled:   true,
+			},
+		)
+		return nil
+	}); err != nil {
+		t.Fatalf("seed client keys: %v", err)
+	}
+
+	h := srv.Handler()
+	lw := httptest.NewRecorder()
+	lr := httptest.NewRequest(http.MethodPost, "/api/login", bytes.NewBufferString(`{"username":"admin","password":"password123"}`))
+	lr.RemoteAddr = "127.0.0.1:12345"
+	h.ServeHTTP(lw, lr)
+	var loginResp struct {
+		CSRF string `json:"csrf"`
+	}
+	_ = json.Unmarshal(lw.Body.Bytes(), &loginResp)
+	cookies := lw.Result().Cookies()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		if method != http.MethodGet {
+			req.Header.Set("X-CSRF-Token", loginResp.CSRF)
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. GET /api/gateway/replay/meta returns client key hashes without plaintext secrets.
+	metaW := doReq(http.MethodGet, "/api/gateway/replay/meta", "")
+	if metaW.Code != http.StatusOK {
+		t.Fatalf("meta failed: %d %s", metaW.Code, metaW.Body.String())
+	}
+	if bytes.Contains(metaW.Body.Bytes(), []byte(srcRawKey)) || bytes.Contains(metaW.Body.Bytes(), []byte(dstRawKey)) {
+		t.Fatalf("meta leaked raw client key plaintext: %s", metaW.Body.String())
+	}
+	if !bytes.Contains(metaW.Body.Bytes(), []byte(config.HashKey(srcRawKey))) {
+		t.Fatalf("meta missing expected keyHash: %s", metaW.Body.String())
+	}
+
+	// 2. POST /api/gateway/replay/rules resolves sourceClientKeyIds + sourceKeys + targetClientKeyId.
+	extraRaw := "sk-extra-pasted-source"
+	saveW := doReq(http.MethodPost, "/api/gateway/replay/rules", `{
+		"id": "opencode-to-tokenhub",
+		"enabled": true,
+		"sourceClientKeyIds": ["ck_src_oc"],
+		"sourceKeys": ["`+extraRaw+`"],
+		"sourcePaths": ["/v1/chat/completions"],
+		"sampleRate": 0.1,
+		"maxRpm": 30,
+		"maxConcurrency": 4,
+		"maxBodyBytes": 4194304,
+		"timeoutSec": 120,
+		"target": "active",
+		"targetClientKeyId": "ck_dst_th",
+		"modelMap": {"kimi-k2.5": "hy4-flash"}
+	}`)
+	if saveW.Code != http.StatusOK {
+		t.Fatalf("save rule failed: %d %s", saveW.Code, saveW.Body.String())
+	}
+	if savedBody["targetApiKey"] != dstRawKey {
+		t.Fatalf("expected resolved targetApiKey %q, got %#v", dstRawKey, savedBody["targetApiKey"])
+	}
+	gotHashes, _ := savedBody["sourceKeyHashes"].([]any)
+	wantH1, wantH2 := config.HashKey(srcRawKey), config.HashKey(extraRaw)
+	found1, found2 := false, false
+	for _, x := range gotHashes {
+		if x == wantH1 {
+			found1 = true
+		}
+		if x == wantH2 {
+			found2 = true
+		}
+	}
+	if !found1 || !found2 {
+		t.Fatalf("expected both hashed source keys (%s, %s), got %#v", wantH1, wantH2, gotHashes)
+	}
+
+	// 3. Toggle & delete proxy cleanly.
+	togW := doReq(http.MethodPost, "/api/gateway/replay/rules/toggle", `{"id":"opencode-to-tokenhub","enabled":false}`)
+	if togW.Code != http.StatusOK || toggledBody["id"] != "opencode-to-tokenhub" || toggledBody["enabled"] != false {
+		t.Fatalf("toggle failed: %d %#v", togW.Code, toggledBody)
+	}
+	delW := doReq(http.MethodPost, "/api/gateway/replay/rules/delete", `{"id":"opencode-to-tokenhub"}`)
+	if delW.Code != http.StatusOK || deletedBody["id"] != "opencode-to-tokenhub" {
+		t.Fatalf("delete failed: %d %#v", delW.Code, deletedBody)
+	}
+}
