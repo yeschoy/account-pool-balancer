@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"account-pool-balancer/internal/config"
-	"account-pool-balancer/internal/quota"
 )
 
 // PersistedMistralBinding is an ordinary, stateless routing preference, never a
@@ -21,22 +20,7 @@ type PersistedMistralBinding struct {
 }
 
 func mistralBindingSource(cfg *config.Config, a config.Account, clientKeyID string) string {
-	if !config.IsMistralFamily(a.Provider) || !a.Enabled || cfg.GroupPool(a.Group) != a.Provider {
-		return ""
-	}
-	sticky := cfg.Routing.Sticky
-	if r := cfg.MistralFor(a.Provider).Routing; r != nil {
-		sticky = r.Sticky
-	} else if a.Provider == config.ProviderMistralVIP {
-		sticky = true // the VIP pool's unsaved routing is sticky
-	}
-	if !sticky {
-		return ""
-	}
-	if key, ok := cfg.ClientKey(clientKeyID); ok && key.Enabled && key.Group == a.Group {
-		return config.HashKey("mistral-session-v1\x00" + quota.ResponseBindingSource(cfg, a) + "\x00" + a.Group + "\x00" + key.ID + "\x00" + key.KeyHash)
-	}
-	return ""
+	return cfg.MistralBindingSource(a, clientKeyID)
 }
 
 func (p *Pool) validMistralBinding(cfg *config.Config, b *binding, clientKeyID string) bool {

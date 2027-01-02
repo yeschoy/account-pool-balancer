@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"sort"
 	"strings"
 	"sync"
@@ -175,6 +176,7 @@ type Pool struct {
 	gen             uint64
 	counters        Counters
 	health          map[string]*HealthRing
+	healthMask      map[string]*[23]uint64
 	tokens          map[string]*decay
 	changed         chan struct{}
 	classes         map[string]classEntry
@@ -197,7 +199,7 @@ func New(quotaFn func(string) *quota.Snapshot) *Pool {
 		states: map[string]*AccountState{}, active: map[string]int{}, rpm: map[string]*rpmWindow{},
 		bindings: map[string]*list.Element{}, lru: list.New(), sharedLRU: list.New(), mistralLRU: list.New(), vipLRU: list.New(), goLRU: list.New(), goCapacity: config.DefaultOpenCodeGoBindingCapacity, tcmaasLRU: list.New(), tcmaasCapacity: config.DefaultTencentCloudMaaSBindingCapacity, bindingCounts: map[string]int{}, healthCache: map[string]healthTotal{}, waiters: map[string]*groupWaiters{},
 		counters: Counters{Version: 1, Accounts: map[string]*Counter{}},
-		health:   map[string]*HealthRing{}, tokens: map[string]*decay{},
+		health:   map[string]*HealthRing{}, healthMask: map[string]*[23]uint64{}, tokens: map[string]*decay{},
 		changed: make(chan struct{}), quota: quotaFn, now: time.Now, classes: map[string]classEntry{},
 	}
 }
@@ -393,6 +395,10 @@ func (p *Pool) Strike(id, key string) int {
 func (p *Pool) Succeeded(cfg *config.Config, id, model string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.succeededLocked(cfg, id, model, p.now())
+}
+
+func (p *Pool) succeededLocked(cfg *config.Config, id, model string, now time.Time) {
 	st := p.states[id]
 	if st == nil || len(st.Strikes) == 0 {
 		return
@@ -402,7 +408,7 @@ func (p *Pool) Succeeded(cfg *config.Config, id, model string) {
 	}
 	delete(st.Strikes, "plan")
 	delete(st.Strikes, "model:"+model)
-	delete(st.Strikes, p.classLocked(cfg, model, p.now()))
+	delete(st.Strikes, p.classLocked(cfg, model, now))
 	p.dirty = true
 }
 
@@ -639,10 +645,27 @@ func (p *Pool) healthLocked(id string, now time.Time) (rate float64, samples int
 	v, cached := p.healthCache[id]
 	if !cached || v.minute != minute || v.ring != r {
 		v = healthTotal{ring: r, minute: minute}
-		for _, slot := range r {
-			if slot.minute > minute-1440 {
-				v.success += int(slot.succ)
-				v.degraded += int(slot.degr)
+		cut := minute - 1440
+		if mask := p.healthMask[id]; mask != nil {
+			for wi, word := range mask {
+				for word != 0 {
+					bi := bits.TrailingZeros64(word)
+					slot := r[wi*64+bi]
+					if slot.minute > cut {
+						v.success += int(slot.succ)
+						v.degraded += int(slot.degr)
+					} else {
+						mask[wi] &^= uint64(1) << uint(bi)
+					}
+					word &= word - 1
+				}
+			}
+		} else {
+			for _, slot := range r {
+				if slot.minute > cut {
+					v.success += int(slot.succ)
+					v.degraded += int(slot.degr)
+				}
 			}
 		}
 		p.healthCache[id] = v
@@ -947,7 +970,7 @@ func (p *Pool) tryLocked(cfg *config.Config, req Request, forceOverflow bool) (*
 	if req.PinnedAccountID != "" {
 		return p.ownerLeaseLocked(cfg, req, now)
 	}
-	if l, err, handled := p.mistralHitLocked(cfg, req, now); handled {
+	if l, err, handled := p.mistralHitLocked(cfg, req, forceOverflow, now); handled {
 		return l, err
 	}
 	if req.RequireBinding {
@@ -1430,6 +1453,45 @@ func (l *Lease) Release() {
 	p := l.p
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	l.releaseLocked()
+}
+
+// Complete coalesces lease release with end-of-request accounting (optional
+// cache affinity, health sample, strike clear, and decayed token accounting)
+// into one Pool.mu acquisition.
+func (l *Lease) Complete(cfg *config.Config, model string, recordSample, sampleSuccess, markSucceeded bool, tokens int64, cacheAffinity string) {
+	p := l.p
+	var cacheAcct config.Account
+	var cacheSrc string
+	if cacheAffinity != "" {
+		if a, ok := cfg.Account(l.Account.ID); ok && cacheAffinityProvider(a.Provider) {
+			cacheAcct = a
+			cacheSrc = cacheSourceFor(cfg, a)
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if l.released {
+		return
+	}
+	l.releaseLocked()
+	now := p.now()
+	if cacheSrc != "" {
+		p.rememberCacheLocked(cfg, cacheAcct, cacheSrc, cacheAffinity, model, now)
+	}
+	if recordSample {
+		p.sampleLocked(l.Account.ID, sampleSuccess, now)
+	}
+	if markSucceeded {
+		p.succeededLocked(cfg, l.Account.ID, model, now)
+	}
+	if tokens > 0 {
+		p.addTokensLocked(l.Account.ID, tokens, now)
+	}
+}
+
+func (l *Lease) releaseLocked() {
+	p := l.p
 	if l.released {
 		return
 	}
@@ -1468,13 +1530,26 @@ func (l *Lease) Release() {
 func (p *Pool) Sample(id string, success bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.sampleLocked(id, success, p.now())
+}
+
+func (p *Pool) sampleLocked(id string, success bool, now time.Time) {
 	r := p.health[id]
 	if r == nil {
 		r = &HealthRing{}
 		p.health[id] = r
 	}
-	m := p.now().Unix() / 60
-	slot := &r[m%1440]
+	mask := p.healthMask[id]
+	if mask == nil {
+		mask = &[23]uint64{}
+		p.healthMask[id] = mask
+	}
+	m := now.Unix() / 60
+	idx := int(m % 1440)
+	if idx < 0 {
+		idx += 1440
+	}
+	slot := &r[idx]
 	if slot.minute != m {
 		*slot = healthSlot{minute: m}
 	}
@@ -1483,6 +1558,7 @@ func (p *Pool) Sample(id string, success bool) {
 	} else {
 		slot.degr++
 	}
+	mask[idx/64] |= uint64(1) << uint(idx%64)
 	if v, ok := p.healthCache[id]; ok && v.minute == m && v.ring == r {
 		if success {
 			v.success++
@@ -1500,7 +1576,10 @@ func (p *Pool) AddTokens(id string, n int64) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := p.now()
+	p.addTokensLocked(id, n, p.now())
+}
+
+func (p *Pool) addTokensLocked(id string, n int64, now time.Time) {
 	d := p.tokens[id]
 	if d == nil {
 		d = &decay{}
@@ -1580,6 +1659,7 @@ func (p *Pool) ResetHealth(id string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.health, id)
+	delete(p.healthMask, id)
 	delete(p.healthCache, id)
 	p.dirty = true
 }
@@ -1598,6 +1678,7 @@ func (p *Pool) Invalidate(id string, full bool) {
 	if full {
 		delete(p.states, id)
 		delete(p.health, id)
+		delete(p.healthMask, id)
 		delete(p.healthCache, id)
 		delete(p.tokens, id)
 		if _, ok := p.counters.Accounts[id]; ok {
@@ -1714,18 +1795,30 @@ func (p *Pool) Dirty() (states, samples bool) {
 	return p.dirty, p.samplesDirty
 }
 
+type healthExportChunk struct {
+	id    string
+	slots []healthSlot
+}
+
 // ExportState returns the persisted part and whether it changed since the
-// last call.
+// last call. Heavy map construction runs after releasing Pool.mu so periodic
+// metadata persistence never stalls hot-path admission.
 func (p *Pool) ExportState() (Export, bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.expireBindingsLocked(p.now(), 0)
+	now := p.now()
+	p.expireBindingsLocked(now, 0)
 	changed := p.dirty || p.samplesDirty
 	p.dirty, p.samplesDirty = false, false
-	e := Export{States: map[string]*AccountState{}, Health: HealthExport{}}
+	e := Export{
+		States: make(map[string]*AccountState, len(p.states)),
+		Health: make(HealthExport, len(p.health)),
+	}
+	if n := p.mistralLRU.Len() + p.vipLRU.Len(); n > 0 {
+		e.MistralBindings = make([]PersistedMistralBinding, 0, n)
+	}
 	for el := p.lru.Front(); el != nil; el = el.Next() {
 		b := el.Value.(*binding)
-		if b.confirmed && b.source != "" && p.now().Before(b.expiresAt) {
+		if b.confirmed && b.source != "" && now.Before(b.expiresAt) {
 			if b.mistral {
 				e.MistralBindings = append(e.MistralBindings, PersistedMistralBinding{Key: b.key, AccountID: b.accountID, ClientKeyID: b.clientKeyID, Source: b.source, Explicit: b.explicit, ExpiresAt: b.expiresAt})
 			} else {
@@ -1736,17 +1829,42 @@ func (p *Pool) ExportState() (Export, bool) {
 	for id, st := range p.states {
 		e.States[id] = st.clone()
 	}
-	cut := p.now().Unix()/60 - 1440
+	cut := now.Unix()/60 - 1440
+	chunks := make([]healthExportChunk, 0, len(p.health))
 	for id, r := range p.health {
-		m := map[int64][2]int32{}
-		for _, s := range r {
-			if s.minute > cut && s.succ+s.degr > 0 {
-				m[s.minute] = [2]int32{s.succ, s.degr}
+		var slots []healthSlot
+		if mask := p.healthMask[id]; mask != nil {
+			for wi, word := range mask {
+				for word != 0 {
+					bi := bits.TrailingZeros64(word)
+					s := r[wi*64+bi]
+					if s.minute > cut && s.succ+s.degr > 0 {
+						slots = append(slots, s)
+					} else {
+						mask[wi] &^= uint64(1) << uint(bi)
+					}
+					word &= word - 1
+				}
+			}
+		} else {
+			for _, s := range r {
+				if s.minute > cut && s.succ+s.degr > 0 {
+					slots = append(slots, s)
+				}
 			}
 		}
-		if len(m) > 0 {
-			e.Health[id] = m
+		if len(slots) > 0 {
+			chunks = append(chunks, healthExportChunk{id: id, slots: slots})
 		}
+	}
+	p.mu.Unlock()
+
+	for _, c := range chunks {
+		m := make(map[int64][2]int32, len(c.slots))
+		for _, s := range c.slots {
+			m[s.minute] = [2]int32{s.succ, s.degr}
+		}
+		e.Health[c.id] = m
 	}
 	return e, changed
 }
@@ -1796,10 +1914,19 @@ func (p *Pool) ImportState(e Export, valid map[string]bool) {
 			continue
 		}
 		r := &HealthRing{}
+		mask := &[23]uint64{}
 		for minute, v := range m {
-			r[minute%1440] = healthSlot{minute: minute, succ: v[0], degr: v[1]}
+			idx := int(minute % 1440)
+			if idx < 0 {
+				idx += 1440
+			}
+			r[idx] = healthSlot{minute: minute, succ: v[0], degr: v[1]}
+			if v[0]+v[1] > 0 {
+				mask[idx/64] |= uint64(1) << uint(idx%64)
+			}
 		}
 		p.health[id] = r
+		p.healthMask[id] = mask
 		delete(p.healthCache, id)
 	}
 }

@@ -540,6 +540,7 @@ type Poller struct {
 	paused      atomic.Bool
 	mu          sync.RWMutex
 	snaps       map[string]*Snapshot
+	snapView    atomic.Pointer[map[string]*Snapshot]
 	running     map[string]chan struct{}
 	cancels     map[string]context.CancelFunc
 	discarded   map[string]bool
@@ -567,8 +568,21 @@ type wsQuotaRead struct {
 }
 
 func NewPoller(cfg func() *config.Config, httpFor func(string) *http.Client) *Poller {
-	return &Poller{Cfg: cfg, HTTPFor: httpFor, snaps: map[string]*Snapshot{}, running: map[string]chan struct{}{}, pending: map[string]bool{}, urgent: map[string]bool{},
+	p := &Poller{Cfg: cfg, HTTPFor: httpFor, snaps: map[string]*Snapshot{}, running: map[string]chan struct{}{}, pending: map[string]bool{}, urgent: map[string]bool{},
 		models: map[string]time.Time{}, wsQuota: map[string]wsQuotaRead{}, wake: make(chan struct{}, 1), ollamaReads: map[string]*ollamaRead{}, cancels: map[string]context.CancelFunc{}, discarded: map[string]bool{}, wsBusy: map[string]chan struct{}{}}
+	empty := map[string]*Snapshot{}
+	p.snapView.Store(&empty)
+	return p
+}
+
+// publishSnapsLocked swaps in a fresh read-only map snapshot so hot-path View
+// callers never acquire p.mu.RLock (especially inside Pool.mu). Caller holds p.mu.
+func (p *Poller) publishSnapsLocked() {
+	cp := make(map[string]*Snapshot, len(p.snaps))
+	for id, s := range p.snaps {
+		cp[id] = s
+	}
+	p.snapView.Store(&cp)
 }
 
 // NoteModel records a requested model so each account's coverage of it is
@@ -591,13 +605,18 @@ func (p *Poller) NoteModel(model string) {
 		delete(p.models, oldest)
 	}
 	if !seen {
+		changed := false
 		for id, s := range p.snaps {
 			if a, ok := cfg.Account(id); ok && (a.Provider == config.ProviderOllama || config.IsOpenCode(a.Provider)) {
 				continue // Ollama and OpenCode have no OpenDesign model preflight.
 			}
 			if s.ModelClass(model) == "unknown" {
 				p.rescheduleLocked(id, s)
+				changed = true
 			}
+		}
+		if changed {
+			p.publishSnapsLocked()
 		}
 	}
 	p.mu.Unlock()
@@ -642,13 +661,11 @@ func (p *Poller) Load(m map[string]*Snapshot) {
 			p.snaps[id] = s
 		}
 	}
+	p.publishSnapsLocked()
 }
 
 func (p *Poller) Get(id string) *Snapshot {
-	p.mu.RLock()
-	s := p.snaps[id]
-	p.mu.RUnlock()
-	return s.clone() // immutable snapshots can be cloned outside the admission hot-path lock
+	return p.View(id).clone() // immutable snapshots can be cloned outside the admission hot-path lock
 }
 
 // View returns the stored snapshot itself, without a copy, for hot read-only
@@ -656,6 +673,9 @@ func (p *Poller) Get(id string) *Snapshot {
 // place (every change stores a new one), so it stays valid; callers must not
 // modify it.
 func (p *Poller) View(id string) *Snapshot {
+	if m := p.snapView.Load(); m != nil {
+		return (*m)[id]
+	}
 	p.mu.RLock()
 	s := p.snaps[id]
 	p.mu.RUnlock()
@@ -670,15 +690,21 @@ func (p *Poller) rescheduleLocked(id string, s *Snapshot) {
 }
 
 func (p *Poller) All() map[string]*Snapshot {
-	p.mu.RLock()
-	out := make(map[string]*Snapshot, len(p.snaps))
-	for id, s := range p.snaps {
-		out[id] = s
+	var src map[string]*Snapshot
+	if m := p.snapView.Load(); m != nil {
+		src = *m
+	} else {
+		p.mu.RLock()
+		src = make(map[string]*Snapshot, len(p.snaps))
+		for id, s := range p.snaps {
+			src[id] = s
+		}
+		p.mu.RUnlock()
 	}
-	p.mu.RUnlock()
 	// Large per-account catalogs must not block inference's quota.View while
 	// metadata/admin readers deep-copy every account.
-	for id, s := range out {
+	out := make(map[string]*Snapshot, len(src))
+	for id, s := range src {
 		out[id] = s.clone()
 	}
 	return out
@@ -696,6 +722,9 @@ func (p *Poller) Forget(id string) {
 		if r.owner == id {
 			delete(p.wsQuota, ws)
 		}
+	}
+	if existed {
+		p.publishSnapsLocked()
 	}
 	p.mu.Unlock()
 	// Consumers may read snapshots; never invoke them while holding mu.
@@ -718,10 +747,12 @@ func (p *Poller) RefreshSession(id string) {
 
 func (p *Poller) refresh(id string, force bool) {
 	p.mu.Lock()
+	changed := false
 	s := p.snaps[id]
 	if s == nil {
 		s = &Snapshot{}
 		p.snaps[id] = s
+		changed = true
 	}
 	if force || time.Since(s.LastOKAt) > 10*time.Second {
 		if force {
@@ -731,7 +762,11 @@ func (p *Poller) refresh(id string, force bool) {
 			p.pending[id] = true
 		} else {
 			p.rescheduleLocked(id, s)
+			changed = true
 		}
+	}
+	if changed {
+		p.publishSnapsLocked()
 	}
 	p.mu.Unlock()
 	select {
@@ -1024,6 +1059,7 @@ func (p *Poller) RefreshNow(ctx context.Context, a config.Account) (err error) {
 			c.CatalogAt = time.Time{}
 			c.BalanceAt = time.Time{}
 			p.snaps[a.ID] = &c
+			p.publishSnapsLocked()
 		}
 		p.mu.Unlock()
 	}
@@ -1035,6 +1071,7 @@ func (p *Poller) finish(id string) {
 	if p.pending[id] {
 		if s := p.snaps[id]; s != nil {
 			p.rescheduleLocked(id, s)
+			p.publishSnapsLocked()
 		}
 		delete(p.pending, id)
 	}
@@ -1393,6 +1430,7 @@ func (p *Poller) store(id string, s *Snapshot) { // an account deleted while it 
 		}
 	}
 	p.snaps[id] = s
+	p.publishSnapsLocked()
 	p.mu.Unlock()
 	if p.OnUpdate != nil {
 		p.OnUpdate(id)

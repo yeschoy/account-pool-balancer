@@ -1,5 +1,14 @@
 package config
 
+import "sync"
+
+type mistralSourceKey struct {
+	accountID   string
+	clientKeyID string
+	keyHash     string
+	group       string
+}
+
 // Derived indexes belong to an immutable published snapshot. They are neither
 // serialized nor shared with Clone's mutable update copy. Provider views share
 // them because their account/credential slices and upstream sources are equal.
@@ -13,6 +22,7 @@ type configIndex struct {
 	imports         map[string]int
 	sources         map[string]accountSource
 	openCodeSources map[string]openCodeSource
+	mistralSources  sync.Map // mistralSourceKey -> string
 }
 
 type accountSource struct {
@@ -111,6 +121,41 @@ func (c *Config) NativeBindingSource(a Account) string {
 		}
 	}
 	return HashKey(a.Provider + "\x00" + a.RuntimeKey + "\x00" + a.ProxyURL + "\x00" + base)
+}
+
+// MistralBindingSource returns the cached session binding source hash for a
+// Mistral-family account and downstream client key, avoiding repeated SHA-256
+// computation under Pool.mu on every sticky hit.
+func (c *Config) MistralBindingSource(a Account, clientKeyID string) string {
+	if !IsMistralFamily(a.Provider) || !a.Enabled || c.GroupPool(a.Group) != a.Provider {
+		return ""
+	}
+	sticky := c.Routing.Sticky
+	if r := c.MistralFor(a.Provider).Routing; r != nil {
+		sticky = r.Sticky
+	} else if a.Provider == ProviderMistralVIP {
+		sticky = true // the VIP pool's unsaved routing is sticky
+	}
+	if !sticky {
+		return ""
+	}
+	key, ok := c.ClientKey(clientKeyID)
+	if !ok || !key.Enabled || key.Group != a.Group {
+		return ""
+	}
+	native := c.NativeBindingSource(a)
+	if c.index != nil {
+		if v, ok := c.index.sources[a.ID]; ok && v.provider == a.Provider && v.key == a.RuntimeKey && v.proxy == a.ProxyURL && v.base == c.RuntimeBase(a) {
+			ck := mistralSourceKey{accountID: a.ID, clientKeyID: key.ID, keyHash: key.KeyHash, group: a.Group}
+			if cached, ok := c.index.mistralSources.Load(ck); ok {
+				return cached.(string)
+			}
+			h := HashKey("mistral-session-v1\x00" + native + "\x00" + a.Group + "\x00" + key.ID + "\x00" + key.KeyHash)
+			c.index.mistralSources.Store(ck, h)
+			return h
+		}
+	}
+	return HashKey("mistral-session-v1\x00" + native + "\x00" + a.Group + "\x00" + key.ID + "\x00" + key.KeyHash)
 }
 
 func computeOpenCodeSource(c *Config, a Account) openCodeSource {

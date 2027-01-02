@@ -15,6 +15,7 @@ func (p *Poller) PoolChanged(old, cfg *config.Config) {
 			delete(p.pending, id)
 		}
 	}
+	changed := false
 	for _, a := range cfg.Accounts {
 		if !cfg.PoolEnabled(a.Provider) {
 			delete(p.urgent, a.ID)
@@ -24,8 +25,12 @@ func (p *Poller) PoolChanged(old, cfg *config.Config) {
 		if old != nil && !old.PoolEnabled(a.Provider) {
 			if snap := p.snaps[a.ID]; snap != nil {
 				p.rescheduleLocked(a.ID, snap)
+				changed = true
 			}
 		}
+	}
+	if changed {
+		p.publishSnapsLocked()
 	}
 	p.mu.Unlock()
 	select {

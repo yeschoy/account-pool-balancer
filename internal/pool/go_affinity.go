@@ -36,7 +36,11 @@ func (p *Pool) RememberCache(cfg *config.Config, key, accountID, model string) {
 	src := cacheSourceFor(cfg, a)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := p.now()
+	p.rememberCacheLocked(cfg, a, src, key, model, p.now())
+}
+
+func (p *Pool) rememberCacheLocked(cfg *config.Config, a config.Account, src, key, model string, now time.Time) {
+	accountID := a.ID
 	if old := p.getBindingLocked(key, now); old != nil {
 		if prev, ok := cfg.Account(old.accountID); ok && old.cacheSource == cacheSourceFor(cfg, prev) && p.unavailableLocked(cfg, prev, model, now) == "" {
 			if old.accountID == accountID {
