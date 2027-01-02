@@ -88,6 +88,12 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
   3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
   4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
 
+## 10亿 TPM Go 锁优化蓝绿上线（2027-01-02 08:23 UTC，165f649）
+
+- 入库：`59f48f8`（pool/quota/config：quota 快照原子指针去嵌套锁、绑定源哈希缓存、wait-overflow O(1)、`Lease.Complete` 合并记账且幂等、HealthRing 位图索引 + ExportState 堆外分配）+ `29035c5`（server：requestMu 改 RWMutex、MaxIdleConns 随配置扩容、SSE chunk 免重复读内存限值、layout 锁内去 json.Marshal、SWAR JSON 校验）+ `165f649`（deploy/tuning 基线与文档）。本地 `go vet ./...` 与 `go test -race -count=1 ./...` 全过后推送；GitHub Actions `CI & Publish Image`（`53271387253`）全绿，推送 `ghcr.io/yeschoy/account-pool-balancer:165f649`（`sha256:a99e55dd9bf9…`）。
+- 部署：`./scripts/deploy-ovh.sh --service account-pool-balancer --tag 165f649` 蓝绿自动流程：pull=1.36s、warm=1.26s、网关原子切换 green→blue=0.23s、验收+排空=75.48s，**停机 0.00s**；回退镜像 `account-pool-balancer:rollback-20270102T082302Z`，备份 `/home/ubuntu/backups/account-pool-balancer/20270102T082302Z-165f649…/`。
+- 验收：`new-api` 容器双别名 `/healthz` 均 OK、`config.json` SHA256 不变（`1027b85d7acd369d`）、公网 `https://ods.yeschoy.io/healthz` 200；blue 槽 healthy、0 重启、1000:1000、12GiB（占用 530.7MiB）、init=true、启动日志无 panic/fatal/error；网关容器 healthy（2GiB 基线，占用 31.9MiB）。
+- 回退：`scripts/rollback-ovh.sh --service account-pool-balancer`（自动读取 latest-rollback.env）。
 ## 10亿 TPM 容量调优：内核 / Nginx / 网关内存（2027-01-02 16:15 UTC，配置变更无镜像部署）
 
 - 目标：支撑 10亿 TPM（≈4,750 RPM / 79 RPS，峰值 400–1,000+ 并发 SSE 长流）下的连接、缓冲与队列上限；配套 Go APB 锁优化（本仓库未提交批次）。
