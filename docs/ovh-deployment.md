@@ -88,6 +88,13 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
   3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
   4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
 
+## Mistral DeepSeek 工具调用单边 Gemini 签名 422 修复蓝绿上线（2027-01-02 13:56 UTC，25a2fd0）
+
+- 入库：`25a2fd0`（`internal/server/mistral_tool_calls.go` / `mistral_tool_calls_test.go` / `docs/mistral.md`：扩展 `deepseek-v4-1-flash-1017` Chat `assistant.tool_calls` 清理逻辑，支持单边及下划线 `extra_content.google.thought_signature` 变体）。本地 `go vet ./internal/server/...` 与 `go test -race -count=1 -run 'TestMistral' ./internal/server` 全过；GitHub Actions `CI & Publish Image`（`53306624049`）全绿（test 1m14s，publish 1m25s），推送 `ghcr.io/yeschoy/account-pool-balancer:25a2fd0`（`sha256:0c18037e76d0`）。
+- 部署：`./scripts/deploy-ovh.sh --service account-pool-balancer --tag 25a2fd0` 蓝绿自动流程：pull=1.34s、warm=0.92s、网关原子切换 blue→green=0.24s、验收+排空=75.86s，**停机 0.00s**；回退镜像 `account-pool-balancer:rollback-20270102T135625Z`，备份 `/home/ubuntu/backups/account-pool-balancer/20270102T135625Z-25a2fd0ff60e46b88cd2194321fc66e7/`。
+- 验收：`new-api` 容器双别名（`account-pool-balancer:8790/healthz` 与 `opendesign-balancer:8790/healthz`）均 OK、`config.json` SHA256 不变（`e59e8f637abaeee4`）、公网 `https://ods.yeschoy.io/healthz` 200；green 槽 healthy、0 重启、`1000:1000`、`init=true`、12GiB、`Config.Healthcheck` 存在、启动日志仅 `odb listening on :8790, data dir /data` 无错误；网关容器 healthy（2GiB）。
+- 回退：`scripts/rollback-ovh.sh --service account-pool-balancer`。
+
 ## 10亿 TPM Go 锁优化蓝绿上线（2027-01-02 08:23 UTC，165f649）
 
 - 入库：`59f48f8`（pool/quota/config：quota 快照原子指针去嵌套锁、绑定源哈希缓存、wait-overflow O(1)、`Lease.Complete` 合并记账且幂等、HealthRing 位图索引 + ExportState 堆外分配）+ `29035c5`（server：requestMu 改 RWMutex、MaxIdleConns 随配置扩容、SSE chunk 免重复读内存限值、layout 锁内去 json.Marshal、SWAR JSON 校验）+ `165f649`（deploy/tuning 基线与文档）。本地 `go vet ./...` 与 `go test -race -count=1 ./...` 全过后推送；GitHub Actions `CI & Publish Image`（`53271387253`）全绿，推送 `ghcr.io/yeschoy/account-pool-balancer:165f649`（`sha256:a99e55dd9bf9…`）。
