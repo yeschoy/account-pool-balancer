@@ -27,14 +27,114 @@ var mistralEventBufPool = sync.Pool{
 	},
 }
 
+const mistralStreamCreditMax = 16 << 10
+
 type mistralBuffer struct {
 	server    *Server
 	cfg       *config.Config
 	provider  string
 	counter   *atomic.Int64
+	stream    *mistralStreamBudget
 	bytes     int64
 	data      []byte
 	poolEvent bool
+}
+
+// mistralStreamBudget caches the effective byte limit once per SSE stream and
+// recycles a small stream-local byte credit across sequential events, avoiding
+// per-chunk global atomic CAS and runtime.SetMemoryLimit calls under high
+// streaming concurrency while preserving exact aggregate budget enforcement.
+type mistralStreamBudget struct {
+	server   *Server
+	cfg      *config.Config
+	provider string
+	counter  *atomic.Int64
+	limit    int64
+	mu       sync.Mutex
+	avail    int64
+}
+
+func (s *Server) newMistralStreamBudget(cfg *config.Config, provider string) *mistralStreamBudget {
+	return &mistralStreamBudget{
+		server:   s,
+		cfg:      cfg,
+		provider: provider,
+		counter:  s.mistralBufferCounter(provider),
+		limit:    s.mistralBufferLimitFor(cfg, provider),
+	}
+}
+
+func reserveCounter(counter *atomic.Int64, limit, n int64) bool {
+	if n < 0 {
+		return false
+	}
+	if n == 0 {
+		return true
+	}
+	for {
+		used := counter.Load()
+		if n > limit-used {
+			return false
+		}
+		if counter.CompareAndSwap(used, used+n) {
+			return true
+		}
+	}
+}
+
+func (sb *mistralStreamBudget) reserve(n int64) bool {
+	if n <= 0 {
+		return n == 0
+	}
+	sb.mu.Lock()
+	if sb.avail >= n {
+		sb.avail -= n
+		sb.mu.Unlock()
+		return true
+	}
+	take := sb.avail
+	sb.avail = 0
+	sb.mu.Unlock()
+	need := n - take
+	if reserveCounter(sb.counter, sb.limit, need) {
+		return true
+	}
+	if take > 0 {
+		sb.mu.Lock()
+		sb.avail += take
+		sb.mu.Unlock()
+	}
+	return false
+}
+
+func (sb *mistralStreamBudget) release(n int64) {
+	if n <= 0 {
+		return
+	}
+	var ret int64
+	sb.mu.Lock()
+	room := mistralStreamCreditMax - sb.avail
+	if room > 0 {
+		keep := min(n, room)
+		sb.avail += keep
+		ret = n - keep
+	} else {
+		ret = n
+	}
+	sb.mu.Unlock()
+	if ret > 0 {
+		sb.counter.Add(-ret)
+	}
+}
+
+func (sb *mistralStreamBudget) close() {
+	sb.mu.Lock()
+	rem := sb.avail
+	sb.avail = 0
+	sb.mu.Unlock()
+	if rem > 0 {
+		sb.counter.Add(-rem)
+	}
 }
 
 func (s *Server) mistralBufferCounter(provider string) *atomic.Int64 {
@@ -67,22 +167,41 @@ func (b *mistralBuffer) budgetCounter() *atomic.Int64 {
 }
 
 func (b *mistralBuffer) reserve(n int64) bool {
-	limit := b.server.mistralBufferLimitFor(b.cfg, b.provider)
-	counter := b.budgetCounter()
-	for {
-		used := counter.Load()
-		if n < 0 || n > limit-used {
+	if b.stream != nil {
+		if !b.stream.reserve(n) {
 			return false
 		}
-		if counter.CompareAndSwap(used, used+n) {
-			b.bytes += n
-			return true
-		}
+		b.bytes += n
+		return true
 	}
+	limit := b.server.mistralBufferLimitFor(b.cfg, b.provider)
+	if !reserveCounter(b.budgetCounter(), limit, n) {
+		return false
+	}
+	b.bytes += n
+	return true
 }
+
+func (b *mistralBuffer) releasePartial(n int64) {
+	if b == nil || n <= 0 || b.bytes <= 0 {
+		return
+	}
+	drop := min(n, b.bytes)
+	if b.stream != nil {
+		b.stream.release(drop)
+	} else {
+		b.budgetCounter().Add(-drop)
+	}
+	b.bytes -= drop
+}
+
 func (b *mistralBuffer) release() {
 	if b.bytes != 0 {
-		b.budgetCounter().Add(-b.bytes)
+		if b.stream != nil {
+			b.stream.release(b.bytes)
+		} else {
+			b.budgetCounter().Add(-b.bytes)
+		}
 		b.bytes = 0
 	}
 	if b.poolEvent {
@@ -114,8 +233,7 @@ func (b *mistralBuffer) append(p []byte, maxBytes int64) error {
 		copy(data, b.data)
 		old := int64(cap(b.data))
 		if old > 0 {
-			b.budgetCounter().Add(-old)
-			b.bytes -= old
+			b.releasePartial(old)
 		}
 		if b.poolEvent && cap(b.data) > 0 && cap(b.data) <= mistralEventPoolMaxCap {
 			prev := b.data[:0]
@@ -213,7 +331,10 @@ func (s *Server) readMistralEvent(rd *bufio.Reader, cfg *config.Config) ([]byte,
 	return s.readMistralEventFor(rd, cfg, config.ProviderMistral)
 }
 func (s *Server) readMistralEventFor(rd *bufio.Reader, cfg *config.Config, provider string) ([]byte, func(), error) {
-	b := &mistralBuffer{server: s, cfg: cfg, provider: provider, counter: s.mistralBufferCounter(provider), poolEvent: true}
+	return s.readMistralEventWithBudget(rd, cfg, provider, nil)
+}
+func (s *Server) readMistralEventWithBudget(rd *bufio.Reader, cfg *config.Config, provider string, stream *mistralStreamBudget) ([]byte, func(), error) {
+	b := &mistralBuffer{server: s, cfg: cfg, provider: provider, counter: s.mistralBufferCounter(provider), stream: stream, poolEvent: true}
 	bp := mistralEventBufPool.Get().(*[]byte)
 	buf := (*bp)[:0]
 	if b.reserve(int64(cap(buf))) {

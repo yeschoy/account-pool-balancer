@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,8 @@ type mistralWireField struct {
 	key            string
 	start, vs, end int
 	value          []byte
+	splice         func(*bytes.Buffer)
+	spliceSize     int
 	changed        bool
 }
 
@@ -153,23 +156,49 @@ func mistralUnquoteString(raw []byte) (string, bool) {
 
 // mistralJSONStringCanonical reports whether a validated JSON string literal
 // is already byte-identical to encoding/json.Marshal of its decoded value.
+func hasByteSWAR(w, mask uint64) uint64 {
+	x := w ^ mask
+	return (x - 0x0101010101010101) &^ x & 0x8080808080808080
+}
+
 func mistralJSONStringCanonical(raw []byte) bool {
 	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 		return false
 	}
 	inner := raw[1 : len(raw)-1]
 	hasHigh := false
-	for i := 0; i < len(inner); i++ {
+	i, n := 0, len(inner)
+	for i < n {
+		for i+8 <= n {
+			w := binary.LittleEndian.Uint64(inner[i:])
+			if w&0x8080808080808080 != 0 {
+				break
+			}
+			bad := ((w - 0x2020202020202020) & 0x8080808080808080) |
+				hasByteSWAR(w, 0x2222222222222222) | // '"'
+				hasByteSWAR(w, 0x5c5c5c5c5c5c5c5c) | // '\\'
+				hasByteSWAR(w, 0x3c3c3c3c3c3c3c3c) | // '<'
+				hasByteSWAR(w, 0x3e3e3e3e3e3e3e3e) | // '>'
+				hasByteSWAR(w, 0x2626262626262626) // '&'
+			if bad != 0 {
+				return false
+			}
+			i += 8
+		}
+		if i >= n {
+			break
+		}
 		c := inner[i]
 		if c < 0x20 || c == '\\' || c == '"' || c == '<' || c == '>' || c == '&' {
 			return false
 		}
 		if c >= utf8.RuneSelf {
 			hasHigh = true
-			if c == 0xe2 && i+2 < len(inner) && inner[i+1] == 0x80 && (inner[i+2] == 0xa8 || inner[i+2] == 0xa9) {
+			if c == 0xe2 && i+2 < n && inner[i+1] == 0x80 && (inner[i+2] == 0xa8 || inner[i+2] == 0xa9) {
 				return false
 			}
 		}
+		i++
 	}
 	return !hasHigh || utf8.Valid(inner)
 }
@@ -327,6 +356,7 @@ func (o *mistralWireObject) set(key string, value []byte) {
 	for i := range o.fields {
 		if o.fields[i].key == key {
 			o.fields[i].value, o.fields[i].changed = value, true
+			o.fields[i].splice, o.fields[i].spliceSize = nil, 0
 			found = true
 		}
 	}
@@ -348,13 +378,44 @@ func (o *mistralWireObject) changed() bool {
 	return false
 }
 
+func (o *mistralWireObject) spliceLen() int {
+	prefix, tail := o.end, o.end
+	if len(o.fields) > 0 {
+		prefix, tail = o.fields[0].start, o.fields[len(o.fields)-1].end
+	}
+	n := prefix + (len(o.body) - tail)
+	kept := false
+	for i, f := range o.fields {
+		if f.changed && f.value == nil && f.splice == nil {
+			continue
+		}
+		if kept {
+			n += f.start - o.fields[i-1].end
+		}
+		n += f.vs - f.start
+		if f.splice != nil {
+			n += f.spliceSize
+		} else {
+			n += len(f.value)
+		}
+		kept = true
+	}
+	for _, field := range o.additions {
+		if kept {
+			n++
+		}
+		n += len(field)
+		kept = true
+	}
+	return n
+}
+
 func (o *mistralWireObject) render() []byte {
 	if !o.changed() {
 		return o.body
 	}
 	var out bytes.Buffer
-	// Reserve headroom so growing a spliced body does not copy it twice.
-	out.Grow(len(o.body) + len(o.body)/8 + 256)
+	out.Grow(o.spliceLen())
 	o.writeSplice(&out)
 	return out.Bytes()
 }
@@ -367,7 +428,7 @@ func (o *mistralWireObject) writeSplice(out *bytes.Buffer) {
 	out.Write(o.body[:prefix])
 	kept := false
 	for i, f := range o.fields {
-		if f.changed && f.value == nil {
+		if f.changed && f.value == nil && f.splice == nil {
 			continue
 		}
 		if kept {
@@ -375,7 +436,11 @@ func (o *mistralWireObject) writeSplice(out *bytes.Buffer) {
 			out.Write(o.body[o.fields[i-1].end:f.start])
 		}
 		out.Write(o.body[f.start:f.vs])
-		out.Write(f.value)
+		if f.splice != nil {
+			f.splice(out)
+		} else {
+			out.Write(f.value)
+		}
 		kept = true
 	}
 	for _, field := range o.additions {
@@ -494,12 +559,14 @@ func prepareMistralRequestWithLayout(body []byte, path, cacheKey string, layouts
 			if o.fields[i].key != "messages" {
 				continue
 			}
-			messages, changed, err := mistralChatMessagesWithLayout(o.fields[i].value, deepSeek, reasoningModel, layouts, restoreScope, layoutLog)
+			sp, changed, err := mistralChatMessagesSplice(o.fields[i].value, deepSeek, reasoningModel, layouts, restoreScope, layoutLog)
 			if err != nil {
 				return nil, "", false, err
 			}
 			if changed {
-				o.fields[i].value, o.fields[i].changed = messages, true
+				// Defer writing the rewritten messages array directly into o.render()
+				// so multi-MB histories are allocated and copied once instead of twice.
+				o.fields[i].splice, o.fields[i].spliceSize, o.fields[i].changed = sp.write, sp.size, true
 			}
 		}
 	}
@@ -975,12 +1042,32 @@ func mistralChatMessages(raw []byte, deepSeek, reasoningAlias bool) ([]byte, boo
 	return mistralChatMessagesWithLayout(raw, deepSeek, reasoningAlias, nil, "", nil)
 }
 
+type mistralMessageEdit struct {
+	start, end int
+	msg        *mistralWireObject
+}
+
+type mistralMessagesSplice struct {
+	write func(*bytes.Buffer)
+	size  int
+}
+
 func mistralChatMessagesWithLayout(raw []byte, deepSeek, reasoningAlias bool, layouts *mistralLayouts, layoutScope string, layoutLog *mistralLayoutLog) ([]byte, bool, error) {
-	if len(raw) == 0 || raw[0] != '[' {
-		return raw, false, nil // native validation owns unrelated malformed messages
+	sp, changed, err := mistralChatMessagesSplice(raw, deepSeek, reasoningAlias, layouts, layoutScope, layoutLog)
+	if err != nil || !changed {
+		return raw, changed, err
 	}
 	var out bytes.Buffer
-	changed, last := false, 0
+	out.Grow(sp.size)
+	sp.write(&out)
+	return out.Bytes(), true, nil
+}
+
+func mistralChatMessagesSplice(raw []byte, deepSeek, reasoningAlias bool, layouts *mistralLayouts, layoutScope string, layoutLog *mistralLayoutLog) (*mistralMessagesSplice, bool, error) {
+	if len(raw) == 0 || raw[0] != '[' {
+		return nil, false, nil // native validation owns unrelated malformed messages
+	}
+	var edits []mistralMessageEdit
 	for i := skipSpace(raw, 1); raw[i] != ']'; {
 		end := skipValue(raw, i)
 		message := scanMistralObject(raw[i:end])
@@ -1160,14 +1247,7 @@ func mistralChatMessagesWithLayout(raw []byte, deepSeek, reasoningAlias bool, la
 				}
 			}
 			if message.changed() {
-				if !changed {
-					// Unchanged histories keep the original slice. Once changed,
-					// splice directly into the array, not a per-message copy.
-					out.Grow(len(raw) + len(raw)/8 + 1024)
-				}
-				out.Write(raw[last:i])
-				message.writeSplice(&out)
-				last, changed = end, true
+				edits = append(edits, mistralMessageEdit{start: i, end: end, msg: message})
 			}
 		}
 		i = skipSpace(raw, end)
@@ -1175,11 +1255,25 @@ func mistralChatMessagesWithLayout(raw []byte, deepSeek, reasoningAlias bool, la
 			i = skipSpace(raw, i+1)
 		}
 	}
-	if !changed {
-		return raw, false, nil
+	if len(edits) == 0 {
+		return nil, false, nil
 	}
-	out.Write(raw[last:])
-	return out.Bytes(), true, nil
+	size := len(raw)
+	for _, e := range edits {
+		size += e.msg.spliceLen() - (e.end - e.start)
+	}
+	return &mistralMessagesSplice{
+		size: size,
+		write: func(out *bytes.Buffer) {
+			last := 0
+			for _, e := range edits {
+				out.Write(raw[last:e.start])
+				e.msg.writeSplice(out)
+				last = e.end
+			}
+			out.Write(raw[last:])
+		},
+	}, true, nil
 }
 
 // Mistral's native vision form accepts a string URL. Remove only empty
@@ -1295,12 +1389,38 @@ func mistralNativeThoughtMatches(chunks []json.RawMessage, text string) bool {
 // which one a client sends depends on the source model. Only a blank value
 // loses to a real thought; two different real thoughts cannot be merged without
 // inventing one, so they are refused locally instead of forwarded.
+func isJSONHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+func mistralValidJSONString(raw []byte) bool {
+	end, ok := validJSONString(raw, 0)
+	return ok && end == len(raw)
+}
+
 func mistralLegacyThoughtFields(message *mistralWireObject) ([]byte, error) {
-	fields := []string{"reasoning", "thinking"}
-	if err := message.unique(append([]string{"reasoning_content"}, fields...)...); err != nil {
+	chosen := message.get("reasoning_content")
+	rawReasoning := message.get("reasoning")
+	rawThinking := message.get("thinking")
+	if chosen == nil && rawReasoning == nil && rawThinking == nil {
+		return nil, nil
+	}
+	if err := message.unique("reasoning_content", "reasoning", "thinking"); err != nil {
 		return nil, err
 	}
-	chosen := message.get("reasoning_content")
+	// When no competing alias is present, validate reasoning_content in place
+	// without allocating a decoded string copy of the full thought text.
+	if rawReasoning == nil && rawThinking == nil {
+		if bytes.Equal(chosen, []byte("null")) {
+			message.set("reasoning_content", nil)
+			return nil, nil
+		}
+		if !mistralValidJSONString(chosen) {
+			return nil, errors.New("Mistral assistant reasoning_content must be a string or null")
+		}
+		message.set("reasoning_content", nil)
+		return chosen, nil
+	}
 	var chosenText *string
 	if chosen != nil {
 		if json.Unmarshal(chosen, &chosenText) != nil {
@@ -1311,22 +1431,24 @@ func mistralLegacyThoughtFields(message *mistralWireObject) ([]byte, error) {
 	if chosenText == nil {
 		chosen = nil
 	}
-	for _, key := range fields {
-		raw := message.get(key)
-		if raw == nil {
+	for _, entry := range [2]struct {
+		key string
+		raw []byte
+	}{{"reasoning", rawReasoning}, {"thinking", rawThinking}} {
+		if entry.raw == nil {
 			continue
 		}
 		var text *string
-		if json.Unmarshal(raw, &text) != nil {
-			return nil, errors.New("Mistral assistant " + key + " must be a string or null")
+		if json.Unmarshal(entry.raw, &text) != nil {
+			return nil, errors.New("Mistral assistant " + entry.key + " must be a string or null")
 		}
 		if text != nil && strings.TrimSpace(*text) != "" {
 			if chosenText != nil && strings.TrimSpace(*chosenText) != "" && *chosenText != *text {
-				return nil, errors.New("Mistral assistant " + key + " conflicts with reasoning_content; neither thought was discarded")
+				return nil, errors.New("Mistral assistant " + entry.key + " conflicts with reasoning_content; neither thought was discarded")
 			}
-			chosen, chosenText = raw, text
+			chosen, chosenText = entry.raw, text
 		}
-		message.set(key, nil)
+		message.set(entry.key, nil)
 	}
 	// The canonical field is removed here too; the caller re-adds the thought
 	// as a native chunk through mistralAssistantReasoning.

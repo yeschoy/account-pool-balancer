@@ -12,12 +12,14 @@ import (
 	"errors"
 	"fmt"
 	"hash"
-	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"account-pool-balancer/internal/config"
 )
@@ -70,19 +72,21 @@ type mistralLayouts struct {
 	key      []byte
 	hmacPool sync.Pool
 	entries  map[string]*list.Element
+	costs    map[string]int
 	lru      list.List
 	bytes    int
 	changed  bool
 	maxCount int
 	maxBytes int
 	now      func() time.Time
+	count    atomic.Int32
 }
 
 func newMistralLayouts(secret []byte) *mistralLayouts {
 	h := hmac.New(sha256.New, secret)
 	h.Write([]byte("account-pool-balancer/mistral-layout/v1"))
 	key := h.Sum(nil)
-	s := &mistralLayouts{key: key, entries: map[string]*list.Element{}, maxCount: mistralLayoutEntries, maxBytes: mistralLayoutBytes, now: time.Now}
+	s := &mistralLayouts{key: key, entries: map[string]*list.Element{}, costs: map[string]int{}, maxCount: mistralLayoutEntries, maxBytes: mistralLayoutBytes, now: time.Now}
 	s.hmacPool.New = func() any { return hmac.New(sha256.New, key) }
 	return s
 }
@@ -102,6 +106,15 @@ func (s *mistralLayouts) putHMAC(h hash.Hash) {
 	}
 }
 
+func writeHashString(h hash.Hash, s string) {
+	if len(s) == 0 {
+		return
+	}
+	// hash.Hash.Write never mutates or retains its input slice; this avoids the
+	// []byte(s) allocation that io.WriteString performs on crypto/hmac.
+	_, _ = h.Write(unsafe.Slice(unsafe.StringData(s), len(s)))
+}
+
 func (s *mistralLayouts) tag(parts ...string) string {
 	h := s.getHMAC()
 	var numBuf [24]byte
@@ -109,7 +122,7 @@ func (s *mistralLayouts) tag(parts ...string) string {
 	for _, part := range parts {
 		h.Write(strconv.AppendInt(numBuf[:0], int64(len(part)), 10))
 		h.Write(colon[:])
-		_, _ = io.WriteString(h, part)
+		writeHashString(h, part)
 	}
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
@@ -128,11 +141,11 @@ func (s *mistralLayouts) scope(cfg *config.Config, ck config.ClientKey, ident Id
 
 func (s *mistralLayouts) textKey(scope, answer, thought string) string {
 	h := s.getHMAC()
-	_, _ = io.WriteString(h, answer)
+	writeHashString(h, answer)
 	var sumA [sha256.Size]byte
 	h.Sum(sumA[:0])
 	h.Reset()
-	_, _ = io.WriteString(h, thought)
+	writeHashString(h, thought)
 	var sumR [sha256.Size]byte
 	h.Sum(sumR[:0])
 	var hexA, hexR [sha256.Size * 2]byte
@@ -144,7 +157,7 @@ func (s *mistralLayouts) textKey(scope, answer, thought string) string {
 	writeStr := func(p string) {
 		h.Write(strconv.AppendInt(numBuf[:0], int64(len(p)), 10))
 		h.Write(colon[:])
-		_, _ = io.WriteString(h, p)
+		writeHashString(h, p)
 	}
 	writeBytes := func(p []byte) {
 		h.Write(strconv.AppendInt(numBuf[:0], int64(len(p)), 10))
@@ -180,25 +193,33 @@ func (s *mistralLayouts) put(r mistralLayoutRecord) {
 	r.Version, r.MAC = 1, ""
 	r.Expires = s.now().Add(mistralLayoutTTL)
 	r = cloneMistralLayout(r)
-	if mistralLayoutCost(r) > mistralLayoutRecordBytes {
+	cost := mistralLayoutCost(r)
+	if cost > mistralLayoutRecordBytes {
 		r.State, r.Blocks = "unavailable", nil
+		cost = mistralLayoutCost(r)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if el := s.entries[r.Key]; el != nil {
 		old := el.Value.(mistralLayoutRecord)
 		// Identical visible strings do not identify a layout when two native
 		// layouts differ. Never select whichever response happened last.
 		if old.State == "ambiguous" || old.State != "unavailable" && !sameMistralLayout(old, r) || old.State == "unavailable" && r.State != "" && r.State != "unavailable" {
 			r.State, r.Blocks = "ambiguous", nil
+			cost = mistralLayoutCost(r)
 		}
-		s.bytes -= mistralLayoutCost(old)
+		oldCost, ok := s.costs[r.Key]
+		if !ok {
+			oldCost = mistralLayoutCost(old)
+		}
+		s.bytes -= oldCost
 		el.Value = r
-		s.bytes += mistralLayoutCost(r)
+		s.costs[r.Key] = cost
+		s.bytes += cost
 		s.lru.MoveToFront(el)
 	} else {
 		s.entries[r.Key] = s.lru.PushFront(r)
-		s.bytes += mistralLayoutCost(r)
+		s.costs[r.Key] = cost
+		s.bytes += cost
 	}
 	s.changed = true
 	for len(s.entries) > s.maxCount || s.bytes > s.maxBytes {
@@ -208,21 +229,38 @@ func (s *mistralLayouts) put(r mistralLayoutRecord) {
 		}
 		old := el.Value.(mistralLayoutRecord)
 		delete(s.entries, old.Key)
-		s.bytes -= mistralLayoutCost(old)
+		oldCost, ok := s.costs[old.Key]
+		if !ok {
+			oldCost = mistralLayoutCost(old)
+		}
+		delete(s.costs, old.Key)
+		s.bytes -= oldCost
 		s.lru.Remove(el)
 	}
+	s.count.Store(int32(len(s.entries)))
+	s.mu.Unlock()
 }
 
 func sameMistralLayout(a, b mistralLayoutRecord) bool {
-	a.Key, a.Expires, a.MAC = "", time.Time{}, ""
-	b.Key, b.Expires, b.MAC = "", time.Time{}, ""
-	a.Blocks, b.Blocks = mistralReplayBlocks(a.Blocks), mistralReplayBlocks(b.Blocks)
-	x, _ := json.Marshal(a)
-	y, _ := json.Marshal(b)
-	return bytes.Equal(x, y)
+	if a.Version != b.Version || a.State != b.State {
+		return false
+	}
+	ab, bb := mistralReplayBlocks(a.Blocks), mistralReplayBlocks(b.Blocks)
+	if len(ab) != len(bb) {
+		return false
+	}
+	for i := range ab {
+		if ab[i].Kind != bb[i].Kind || ab[i].Bytes != bb[i].Bytes || ab[i].Closed != bb[i].Closed || ab[i].Signature != bb[i].Signature || !slices.Equal(ab[i].Parts, bb[i].Parts) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *mistralLayouts) get(key string) (mistralLayoutRecord, bool, error) {
+	if s.count.Load() == 0 {
+		return mistralLayoutRecord{}, false, nil
+	}
 	s.mu.RLock()
 	el := s.entries[key]
 	if el == nil {
@@ -341,12 +379,15 @@ func (s *mistralLayouts) importRecords(records []mistralLayoutRecord) error {
 		}
 		r = cloneMistralLayout(r)
 		r.MAC = ""
-		s.bytes += mistralLayoutCost(r)
+		cost := mistralLayoutCost(r)
+		s.bytes += cost
 		if s.bytes > s.maxBytes {
 			return errors.New("metadata.json: Mistral layout checkpoint exceeds byte budget")
 		}
 		s.entries[r.Key] = s.lru.PushFront(r)
+		s.costs[r.Key] = cost
 	}
+	s.count.Store(int32(len(s.entries)))
 	return nil
 }
 
@@ -732,12 +773,12 @@ func totalMistralLayoutBytes(blocks []mistralLayoutBlock) int {
 	n := 0
 	for _, b := range blocks {
 		if b.Kind == "text" {
-			n += b.Bytes + 32
+			n += b.Bytes + b.Bytes/8 + 32
 			continue
 		}
 		n += 48
 		for _, part := range b.Parts {
-			n += part + 32
+			n += part + part/8 + 32
 		}
 	}
 	return n

@@ -149,8 +149,9 @@ type requestLog struct {
 	mistralLayoutScope string                   // private, never serialized or sent upstream
 	CacheAudit         *mistralCacheAuditLog    `json:"cacheAudit,omitempty"`
 	cacheAudit         *mistralAuditRequest     // private ephemeral per-request fingerprint state
-	mistralCacheKey    *string                  // final decoded hint; avoids scanning full history per attempt
-	detailSelected     *bool                    // one sampling decision shared by client/upstream capture
+	mistralCacheKey     *string                  // final decoded hint; avoids scanning full history per attempt
+	mistralReleaseInput func()                   // releases prepared input buffer once response is committed
+	detailSelected      *bool                    // one sampling decision shared by client/upstream capture
 	upstreamDetails    []upstreamWireLog        // sanitized, attached only to detail logs
 	upstreamPending    []*pendingUpstreamDetail // deferred upstream wire redaction, built off request path
 	upstreamIdentities []string                 // ephemeral response secrets; never serialized
@@ -1113,6 +1114,21 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 				finish(429, "failed")
 				return
 			}
+			// Once mistralAudit.begin has read reqBody and detail logging is off,
+			// the un-prepared client slice is dead: drop it before upstream I/O so
+			// in-flight requests do not hold 2x wire bytes during TTFT.
+			if !detailEnabled && len(reqBody) > 0 {
+				inputBuffer.releasePartial(int64(cap(reqBody)))
+				inputBuffer.data = nil
+				reqBody = nil
+			}
+		}
+		if !detailEnabled && inputBuffer != nil {
+			buf := inputBuffer
+			rec.mistralReleaseInput = func() {
+				buf.release()
+				body = nil
+			}
 		}
 		rec.MistralTiming.PrepareUs = mistralElapsed(mistralPrepareStart, time.Now())
 	}
@@ -1338,6 +1354,44 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		if (rec.Provider == config.ProviderTokenHarbor || config.NativeGateway(rec.Provider)) && (res.kind == outFailed || res.result == "failed") {
 			s.thFailureDetail(cfg, rec, r, body, res, i)
 		}
+		if res.kind == outDelivered {
+			var tok int64
+			for _, p := range []*int64{res.usage.in, res.usage.out} {
+				if p != nil {
+					tok += *p
+				}
+			}
+			cacheKey := ""
+			recordSample, sampleSuccess, markSucceeded := false, false, false
+			if res.result == "success" {
+				if acct.Provider == config.ProviderOpenCodeGo || acct.Provider == config.ProviderTencentCloudMaaS {
+					cacheKey = cacheAffinity
+				}
+				recordSample, sampleSuccess, markSucceeded = true, true, true
+			} else {
+				if !res.evaluated {
+					recordSample, sampleSuccess = true, false
+				}
+				rec.ErrorCategory = res.category
+			}
+			lease.Complete(cfg, rec.Model, recordSample, sampleSuccess, markSucceeded, tok, cacheKey)
+			if res.mistralTiming != nil && res.upstreamStream {
+				res.mistralTiming.log.LastEventReadUs = mistralElapsed(start, res.upstreamLast)
+			}
+			att := attemptLog{Account: acct.ID, AccountName: acct.Name, Status: res.status, Ms: res.ms, Egress: "direct", EgressIP: res.egressIP, Terminal: res.terminal,
+				MistralTiming: res.mistralTiming.snapshot()}
+			if acct.ProxyURL != "" {
+				att.Egress = "proxy"
+			}
+			if res.upstreamStatus != 0 {
+				us := res.upstreamStatus
+				att.UpstreamStatus = &us
+			}
+			rec.UpstreamRequestID = upstreamRequestID(res.header, acct.Provider)
+			rec.Attempts = append(rec.Attempts, att)
+			finish(res.status, res.result)
+			return
+		}
 		lease.Release()
 		if res.mistralTiming != nil && res.upstreamStream {
 			res.mistralTiming.log.LastEventReadUs = mistralElapsed(start, res.upstreamLast)
@@ -1351,32 +1405,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			us := res.upstreamStatus
 			att.UpstreamStatus = &us
 		}
-		switch res.kind {
-		case outDelivered:
-			rec.UpstreamRequestID = upstreamRequestID(res.header, acct.Provider)
-			rec.Attempts = append(rec.Attempts, att)
-			if res.result == "success" {
-				if acct.Provider == config.ProviderOpenCodeGo || acct.Provider == config.ProviderTencentCloudMaaS {
-					s.pool.RememberCache(cfg, cacheAffinity, acct.ID, rec.Model)
-				}
-				s.pool.Sample(acct.ID, true)
-				s.pool.Succeeded(cfg, acct.ID, rec.Model)
-			} else {
-				if !res.evaluated {
-					s.pool.Sample(acct.ID, false)
-				}
-				rec.ErrorCategory = res.category
-			}
-			var tok int64
-			for _, p := range []*int64{res.usage.in, res.usage.out} {
-				if p != nil {
-					tok += *p
-				}
-			}
-			s.pool.AddTokens(acct.ID, tok)
-			finish(res.status, res.result)
-			return
-		case outCancelled:
+		if res.kind == outCancelled {
 			rec.Attempts = append(rec.Attempts, att)
 			res.status = 499
 			finish(499, "client_cancelled")
@@ -2395,7 +2424,14 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, cfg *config.Con
 			timer.Reset(time.Duration(cfg.Routing.RequestSec) * time.Second)
 			return s.relayGeminiArray(w, r, cfg, resp, res, cancel, &timedOut, attemptNo, start)
 		}
-		return s.relayStream(w, r, cfg, lease, resp, res, cancel, timer, &timedOut, attemptNo, start, isResponses, group, body, privateIdentities, audit)
+		req, reqBodyReader = nil, nil
+		streamBody := body
+		if config.IsMistralFamily(acct.Provider) {
+			// Mistral never reads body after headers commit; drop stack references so
+			// GC can reclaim the prepared payload as soon as the stream commits.
+			body, streamBody = nil, nil
+		}
+		return s.relayStream(w, r, cfg, lease, resp, res, cancel, timer, &timedOut, attemptNo, start, isResponses, group, streamBody, privateIdentities, audit)
 	}
 
 	var b []byte
@@ -2772,6 +2808,10 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 	done := make(chan struct{})
 	readerDone := make(chan struct{})
 	mistral := config.IsMistralFamily(lease.Account.Provider)
+	var streamBudget *mistralStreamBudget
+	if mistral {
+		streamBudget = s.newMistralStreamBudget(cfg, lease.Account.Provider)
+	}
 	defer func() {
 		close(done)
 		cancel()
@@ -2783,6 +2823,9 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 				m.release()
 			}
 		}
+		if streamBudget != nil {
+			streamBudget.close()
+		}
 	}()
 	go func() {
 		defer close(readerDone)
@@ -2791,7 +2834,7 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 			var err error
 			var release func()
 			if mistral {
-				ev, release, err = s.readMistralEventFor(rd, cfg, lease.Account.Provider)
+				ev, release, err = s.readMistralEventWithBudget(rd, cfg, lease.Account.Provider, streamBudget)
 			} else {
 				ev, err = readEvent(rd)
 			}
@@ -2886,6 +2929,13 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cfg *config
 	h.Set("X-Attempts", strconv.Itoa(attemptNo))
 	setUpstreamRequestID(h, resp.Header, lease.Account.Provider)
 	w.WriteHeader(http.StatusOK)
+	if mistral && res.goRecord != nil && res.goRecord.mistralReleaseInput != nil {
+		// Response is committed so no retry can replay the request body; release
+		// the prepared input byte budget immediately instead of holding MBs for
+		// the entire SSE stream lifetime.
+		res.goRecord.mistralReleaseInput()
+		res.goRecord.mistralReleaseInput = nil
+	}
 	rc := http.NewResponseController(w)
 	ttft := time.Since(start).Milliseconds()
 	res.ttft = &ttft

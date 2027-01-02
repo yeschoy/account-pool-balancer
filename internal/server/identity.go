@@ -399,9 +399,6 @@ func parseRoutingBody(b []byte, strictModel bool) (map[string]any, error) {
 
 func parseRoutingBodyWithHistory(b []byte, strictModel, history bool) (map[string]any, error) {
 	errBad := errors.New("not an unambiguous JSON object")
-	if strictModel && !json.Valid(b) {
-		return nil, errBad
-	}
 	seenModel := false
 	i := skipSpace(b, 0)
 	if i >= len(b) || b[i] != '{' {
@@ -413,9 +410,18 @@ func parseRoutingBodyWithHistory(b []byte, strictModel, history bool) (map[strin
 		if b[i] != '"' {
 			return nil, errBad
 		}
-		ke := skipString(b, i)
-		if ke < 0 {
-			return nil, errBad
+		var ke int
+		if strictModel {
+			var ok bool
+			ke, ok = validJSONString(b, i)
+			if !ok {
+				return nil, errBad
+			}
+		} else {
+			ke = skipString(b, i)
+			if ke < 0 {
+				return nil, errBad
+			}
 		}
 		var key string
 		if json.Unmarshal(b[i:ke], &key) != nil {
@@ -432,16 +438,25 @@ func parseRoutingBodyWithHistory(b []byte, strictModel, history bool) (map[strin
 			return nil, errBad
 		}
 		vs := skipSpace(b, i+1)
-		ve := skipValue(b, vs)
-		if ve < 0 {
-			return nil, errBad
+		var ve int
+		if strictModel {
+			var ok bool
+			ve, ok = validJSONValue(b, vs, 1)
+			if !ok {
+				return nil, errBad
+			}
+		} else {
+			ve = skipValue(b, vs)
+			if ve < 0 {
+				return nil, errBad
+			}
 		}
 		switch {
 		case key == "metadata" && !history:
 			// Mistral identity uses only these scalar fields. Do not inflate an
 			// arbitrary metadata tree; the native wire object is still forwarded.
 			if vs < ve && b[vs] == '{' {
-				if !strictModel && !json.Valid(b[vs:ve]) {
+				if !strictModel && !fastJSONValid(b[vs:ve]) {
 					return nil, errBad
 				}
 				meta := map[string]any{}
@@ -478,11 +493,14 @@ func parseRoutingBodyWithHistory(b []byte, strictModel, history bool) (map[strin
 		i = skipSpace(b, ve)
 		if i < len(b) && b[i] == ',' {
 			i = skipSpace(b, i+1)
+			if strictModel && (i >= len(b) || b[i] == '}') {
+				return nil, errBad
+			}
 		} else if i >= len(b) || b[i] != '}' {
 			return nil, errBad
 		}
 	}
-	if i >= len(b) {
+	if i >= len(b) || (strictModel && skipSpace(b, i+1) != len(b)) {
 		return nil, errBad
 	}
 	return obj, nil

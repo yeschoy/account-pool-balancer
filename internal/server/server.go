@@ -63,7 +63,7 @@ type Server struct {
 	poolWork       map[string]context.Context
 	poolWorkCancel map[string]context.CancelFunc
 
-	requestMu      sync.Mutex
+	requestMu      sync.RWMutex
 	draining       bool
 	requests       sync.WaitGroup
 	requestContext context.Context
@@ -633,11 +633,15 @@ func (s *Server) transportFor(proxyURL string, cfg config.Routing, key string) *
 	if t, ok := s.transports.Load(key); ok {
 		return t.(*http.Transport)
 	}
+	maxPerHost := cfg.DirectMaxConns
+	if proxyURL != "" {
+		maxPerHost = cfg.ProxyMaxConns
+	}
 	t := &http.Transport{
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          1024,
-		MaxIdleConnsPerHost:   cfg.DirectMaxConns,
-		MaxConnsPerHost:       cfg.DirectMaxConns,
+		MaxIdleConns:          max(1024, maxPerHost),
+		MaxIdleConnsPerHost:   maxPerHost,
+		MaxConnsPerHost:       maxPerHost,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: time.Second,
@@ -653,7 +657,6 @@ func (s *Server) transportFor(proxyURL string, cfg config.Routing, key string) *
 		} else {
 			t.Proxy = http.ProxyURL(u)
 		}
-		t.MaxIdleConnsPerHost, t.MaxConnsPerHost = cfg.ProxyMaxConns, cfg.ProxyMaxConns
 	}
 	s.transports.Store(key, t)
 	return t
@@ -681,14 +684,14 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) trackRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.requestMu.Lock()
+		s.requestMu.RLock()
 		if s.draining {
-			s.requestMu.Unlock()
+			s.requestMu.RUnlock()
 			writeLocalError(w, "openai", http.StatusServiceUnavailable, "api_error", "server_draining", "server is shutting down", 1)
 			return
 		}
 		s.requests.Add(1)
-		s.requestMu.Unlock()
+		s.requestMu.RUnlock()
 		defer s.requests.Done()
 		ctx, cancel := context.WithCancel(r.Context())
 		stop := context.AfterFunc(s.requestContext, cancel)
@@ -716,8 +719,8 @@ func (s *Server) stopTokenHarbor() {
 }
 
 func (s *Server) drainRequests() {
-	// The admission lock makes Add/Wait safe: no new handler can register once
-	// draining becomes visible. Callers already running retain their snapshot.
+	// Exclusive lock guarantees every in-flight RLock has finished requests.Add(1)
+	// before requests.Wait() begins, without serializing concurrent requests.
 	s.requestMu.Lock()
 	s.draining = true
 	s.requestMu.Unlock()
