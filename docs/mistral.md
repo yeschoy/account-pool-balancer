@@ -232,6 +232,11 @@ Claude结构支持 `_session_UUID`，以及包含会话字段的JSON**字符串*
 
 Mistral Responses 为**无状态预览接口**：每次在 `input` 携带完整历史，`previous_response_id` 必须省略或 null，`store` 必须省略、false 或 null。不建立服务器端 Responses 续传绑定。
 
+Responses `input` 兼容（2027-01-02，针对线上 Codex 跨模型续传触发的两类上游 400）：
+- `type="reasoning"` 项携带非 null 字符串 `encrypted_content` 时（上游 400 `Reasoning items with encrypted_content are not supported; replay reasoning as plaintext content.`）：若同项保留了非空 `content` 或非空 `summary`，仅移除 `encrypted_content`；若仅含不可解密的 `encrypted_content` 而无可读 `content`/`summary`，则省略该密文思考项。不含 `encrypted_content` 或其为 `null` 的原生项逐字节保留。
+- `type="custom_tool_call"` / `type="custom_tool_call_output"` 项（上游 400 `Input items of type 'custom_tool_call' are not supported.`）：转换为原生 `function_call` / `function_call_output`，保留 `id`/`call_id`/`name`/`output`；自由文本 `input` 包装为有效 JSON 对象字符串 `{"input": ...}`（不转义 `<`/`>`/`&`），本身已是合法 JSON 对象字符串时原样作为 `arguments`。
+- 仅作用于 Mistral `/v1/responses`，不改 `tools`、Chat、其他路径或其他号池；适配范围内歧义重复键本地 400、零账号尝试。
+
 Responses SSE识别`event:`和根`data.type`中的终态，首帧即`response.completed` / `response.incomplete`也立即结束，不等待上游关闭连接。合法空output、纯工具调用和incomplete协议终态不因没有文本误判为断流（incomplete仍不表示模型已完整生成）。已输出后遇到`response.failed` / error立即按失败结束；EOF/读错误而没有终态时记录失败，并追加一个明确error事件，不伪造completed/[DONE]/usage，也不重放请求或归咎账号Key。尚未输出任何有效事件的空流返回502 `upstream_response_incomplete`；已提交的HTTP200不会假装改成502。其他池和Mistral Chat保持原有结束策略。
 
 ### 模型与思考兼容范围

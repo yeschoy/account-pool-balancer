@@ -112,6 +112,14 @@ func mistralInternKey(b []byte) string {
 		return "arguments"
 	case "function":
 		return "function"
+	case "call_id":
+		return "call_id"
+	case "output":
+		return "output"
+	case "summary":
+		return "summary"
+	case "encrypted_content":
+		return "encrypted_content"
 	case "cached_tokens":
 		return "cached_tokens"
 	case "prompt_tokens_details":
@@ -566,6 +574,23 @@ func prepareMistralRequestWithLayout(body []byte, path, cacheKey string, layouts
 			if changed {
 				// Defer writing the rewritten messages array directly into o.render()
 				// so multi-MB histories are allocated and copied once instead of twice.
+				o.fields[i].splice, o.fields[i].spliceSize, o.fields[i].changed = sp.write, sp.size, true
+			}
+		}
+	}
+	if path == "/v1/responses" {
+		for i := range o.fields {
+			if o.fields[i].key != "input" {
+				continue
+			}
+			sp, changed, err := mistralResponsesInputSplice(o.fields[i].value)
+			if err != nil {
+				return nil, "", false, err
+			}
+			if changed {
+				if err := o.unique("input"); err != nil {
+					return nil, "", false, err
+				}
 				o.fields[i].splice, o.fields[i].spliceSize, o.fields[i].changed = sp.write, sp.size, true
 			}
 		}
