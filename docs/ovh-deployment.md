@@ -87,6 +87,14 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
   3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
   4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
 
+## OpenCode Go 封号识别隔离与 3h→10h 补号预测上线主服务（2027-01-02 03:46 UTC，633393b）
+
+- 目标服务：主服务 `account-pool-balancer`（蓝绿零中断切换：`blue -> green`，入口网关 `account-pool-balancer` 未重启）。
+- 入库：`633393b`（基于 `3207f2e`）：新增 `internal/opencode/ban.go` 显式识别 OpenCode 封号/停用信号并经由 `discovery`/`usage`/额度轮询/代理评估/账号测试贯通；OpenCode Go 封号账号走 `opencode-go-account-banned` 硬隔离、轮询退避 ≥30m、瞬时错误不清除封号状态、手工 `/recover` 清除并在前端展示 `已封号` 与封号详情；Go 概览补号预测由 5h@80% 改为近 3h 用量按 `×10/3` 预估 10h 并对比 `Σmin(5h, 周, 月)` 剩余容量（90% 水位，$18/号，剔除已封号账号）。本地 `go vet`、全量 `go test -count=1 ./...`、修改包 `-race`、`node --check`、16 组前端单测与 `bash -n scripts/*.sh` 全过；GitHub Actions `CI & Publish Image`（`53209275862`，`test` 1m6s + `publish` 1m43s）推送 `ghcr.io/yeschoy/account-pool-balancer:633393b`（`sha256:2c5c23e1d1ac…`）。
+- 切换：执行 `./scripts/deploy-ovh.sh --service account-pool-balancer --tag 633393b` 完成蓝绿切换（`pull=1.52s`、`warm=1.41s`、`switch=0.24s`、`verify_and_drain=25.14s`、**停机 `0.00s`**）；回退镜像保留为 `account-pool-balancer:rollback-20270102T034550Z`，轻量原子备份存 `/home/ubuntu/backups/account-pool-balancer/20270102T034550Z-633393b8053e10a03aaeaaaa391c9617`。
+- 验收：`account-pool-balancer-green`（`633393b`，`healthy`、0 重启、1000:1000、`init=true`、启动日志干净）与网关 `account-pool-balancer`（`healthy`、0 重启、保留 `account-pool-balancer` + `opendesign-balancer` 双别名）均正常；`new-api` 探活 `http://account-pool-balancer:8790/healthz` 与 `http://opendesign-balancer:8790/healthz` 均通过；公网 `https://ods.yeschoy.io/healthz` 200；`config.json` SHA256 不变（`41f9f9828daa5177`）；线上页面与 `/assets/app.js?v=9580c6fc3a` 命中 `最近 3 小时用量与 10 小时补号预测`、`bannedAccounts`、`已封号`、`projected10hUsd`。
+- 回退：`./scripts/rollback-ovh.sh --service account-pool-balancer`。
+
 ## TokenHub 兜底缓存键对齐 Mistral 流式扫描与防碰撞修复上线主服务（2027-01-01 21:43 UTC，bae0921）
 
 - 目标服务：主服务 `account-pool-balancer`（蓝绿零中断切换：`green -> blue`，入口网关 `account-pool-balancer` 未重启）。
