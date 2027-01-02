@@ -88,6 +88,12 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
   3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
   4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
 
+## 近期花销（3h/5h/10h/24h）单卡化与三窗口卡片排版修复蓝绿上线（2027-01-02 17:46 UTC，3b12c69）
+
+- 入库：`3b12c69`（`internal/server/go_overview.go` / `go_overview_test.go` / `go_overview_web_test.js`、`internal/server/web/{index.html,app.css,app.js}`：移除下方整宽「近期用量与峰值」大表与重复的「近 3h 用量」卡，收拢为顶部网格单个「近期花销（3h / 5h / 10h / 24h）」卡片且仅展示花销；后端单次 `WindowsForAt` 同步计算 Go 10h/24h 按用量比例折算花销 `demand10hUsd`/`demand24hUsd`；修复淡化三窗口卡左侧标签换行）。本地 `go vet`、`go test -race -count=1 -run 'TestGoOverview' ./internal/server`、`node --check`、17 组前端单测与浏览器截图全过；GitHub Actions `CI & Publish Image`（`53333790240`）全绿（test 1m7s，publish 1m48s），推送 `ghcr.io/yeschoy/account-pool-balancer:3b12c69`（`sha256:7b97d00ea4fd4197b4e482d0b8afabae76cd5917d273f190310b6fca3053deab`）。
+- 部署：`./scripts/deploy-ovh.sh --service account-pool-balancer --tag 3b12c69` 蓝绿自动流程：pull=1.57s、warm=1.26s、网关原子切换 blue→green=0.54s、验收+排空=75.15s，**停机 0.00s**；回退镜像 `account-pool-balancer:rollback-20270102T174624Z`（旧版 `d0ce2df`，`sha256:90c7effcc656`），备份 `/home/ubuntu/backups/account-pool-balancer/20270102T174624Z-3b12c6914281cf3a9fa65a159990e918/`。
+- 验收：`account-pool-balancer-green` 运行 `3b12c69`、`healthy`、`Config.Healthcheck=true`、0 重启、`oom=false`、`1000:1000`、`init=true`、12GiB、启动日志仅 `odb listening on :8790, data dir /data`；网关 `account-pool-balancer` `healthy`（2GiB）、`active_slot=green`、`ai-internal` 保留双别名；`new-api` 双别名探活与公网 `https://ods.yeschoy.io/healthz` 均 200；`config.json` SHA256 不变（`236b795da42c1077`）；新版 `/assets/app.js?v=172b273df2` 已生效。
+- 回退：`./scripts/rollback-ovh.sh --service account-pool-balancer`。
 ## Go 10 小时补号预测面板展示逻辑重构蓝绿上线（2027-01-02 17:25 UTC，d0ce2df）
 
 - 入库：`d0ce2df`（`internal/server/web/{index.html,app.css,app.js}`、`internal/server/go_overview_web_test.js`：将 4 盒 19 行堆叠改为「3 卡顶部结论条（10h 补号建议 / 未来 10h 需求与可用进度条 / 当前余量预计续航）+ 2 卡聚焦拆解（账号额度拆解 / 7×24h 长期持续参考）」，去重近 3h/5h/24h 请求数并清晰隔离 10h 实时补号与 7×24h 周限参考）。本地 `node --check`、17 组前端单测、`go vet ./internal/server/...` 与浏览器截图验收全过；GitHub Actions `CI & Publish Image`（`53331338519`）全绿（test 1m18s，publish 1m33s），推送 `ghcr.io/yeschoy/account-pool-balancer:d0ce2df`（`sha256:90c7effcc6565f0fd3f0c720fad5fe99a703f289e6cd82aed5c2378b8f5b0254`）。
