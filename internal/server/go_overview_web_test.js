@@ -36,6 +36,8 @@ const sample = {
       weekly: { key: 'weekly', unitUsd: 50, totalUsd: 1050, usedUsd: 48.5, remainingUsd: 1001.5, usedPercent: 4.6, accounts: 21 },
       monthly: { key: 'monthly', unitUsd: 100, totalUsd: 2100, usedUsd: 47, remainingUsd: 2053, usedPercent: 2.2, accounts: 21 },
       freshAccounts: 21,
+      effectiveAccounts: 18,
+      effectiveRemainingUsd: 355.5,
       unknownAccounts: 0,
       excludedAccounts: 0,
     },
@@ -56,16 +58,20 @@ const sample = {
 };
 
 const cards = context.goBudgetCards(sample);
-assert.equal(cards.length, 3);
-assert.equal(cards[0][0], '总 5h 限额剩余');
-assert.equal(cards[0][1], '$406.00');
-assert.match(cards[0][2], /共 \$420\.00.*已用 \$14\.00 \(3\.3%\).*21 个账号.*\$20\/号/);
-assert.equal(cards[1][0], '总周限剩余');
-assert.equal(cards[1][1], '$1,001.50');
-assert.match(cards[1][2], /共 \$1,050\.00.*已用 \$48\.50 \(4\.6%\).*\$50\/号/);
-assert.equal(cards[2][0], '总月限剩余');
-assert.equal(cards[2][1], '$2,053.00');
-assert.match(cards[2][2], /共 \$2,100\.00.*已用 \$47\.00 \(2\.2%\).*\$100\/号/);
+assert.equal(cards.length, 2);
+assert.equal(cards[0][0], '当前可用额度');
+assert.equal(cards[0][1], '$355.50');
+assert.match(cards[0][2], /逐号 min\(5h, 周, 月\) 求和.*有效 18 \/ 21 号/);
+assert.equal(cards[1][0], '5h / 周 / 月总额剩余');
+assert.match(cards[1][1], /\$406\.00.*\$1,001\.50.*\$2,053\.00/);
+assert.match(cards[1][2], /21 个账号.*\$20 \/ \$50 \/ \$100/);
+assert.equal(cards[1][3]?.cls, 'card-muted');
+assert.match(cards[1][3]?.bodyHtml || '', /5h 剩余.*\$406\.00/);
+assert.match(cards[1][3]?.bodyHtml || '', /周限剩余.*\$1,001\.50/);
+assert.match(cards[1][3]?.bodyHtml || '', /月限剩余.*\$2,053\.00/);
+assert.doesNotMatch(cards[1][3]?.bodyHtml || '', /style=/i);
+assert.match(css, /\.card-muted\b/);
+assert.match(css, /\.card-muted-rows\b/);
 
 // Empty/unknown budget should show 未知 instead of $0.00
 const emptyCards = context.goBudgetCards({
@@ -79,9 +85,41 @@ const emptyCards = context.goBudgetCards({
     },
   },
 });
+assert.equal(emptyCards.length, 2);
+assert.equal(emptyCards[0][0], '当前可用额度');
 assert.equal(emptyCards[0][1], '未知');
 assert.match(emptyCards[0][2], /未知 2/);
 assert.match(emptyCards[0][2], /停用\/隔离 1 不计/);
+assert.equal(emptyCards[1][1], '未知');
+assert.match(emptyCards[1][3]?.bodyHtml || '', /未知/);
+
+// 3h / 5h / 10h / 24h usage & peak RPM / TPM card and table rows
+const winSample = {
+  stats: {
+    windows: {
+      '3h': { windowMinutes: 180, activeMinutes: 120, peakRpm: 420, peakRpmMinute: 29980000, peakTpm: 35000000, peakTpmMinute: 29980010, bucket: { r: 71323, s: 71200, f: 100, c: 23, p: 5000000000, o: 80000000, k: 4500000000, cu: 85.69 } },
+      '5h': { windowMinutes: 300, activeMinutes: 200, peakRpm: 500, peakRpmMinute: 29980005, peakTpm: 42000000, peakTpmMinute: 29980012, bucket: { r: 117350, s: 117000, f: 300, c: 50, p: 8200000000, o: 120000000, k: 7300000000, cu: 143.6 } },
+      '10h': { windowMinutes: 600, activeMinutes: 500, peakRpm: 540, peakRpmMinute: 29979900, peakTpm: 48600000, peakTpmMinute: 29979910, bucket: { r: 240000, s: 238000, f: 1800, c: 200, p: 18000000000, o: 300000000, k: 16000000000, cu: 310.5 } },
+      '24h': { windowMinutes: 1440, activeMinutes: 1200, peakRpm: 612, peakRpmMinute: 29979600, peakTpm: 61200000, peakTpmMinute: 29979615, bucket: { r: 599259, s: 549000, f: 49000, c: 1259, p: 46530624945, o: 725244993, k: 41547795622, cc: 8714.77 } },
+    },
+  },
+  go: { prediction: { demandSource: 'rolling-quota', demand3hUsd: 85.69, demand5hUsd: 143.6 } },
+};
+const pCard = context.peakRateCard(winSample);
+assert.equal(pCard.length, 1);
+assert.equal(pCard[0][0], '24h 峰值 RPM / TPM');
+assert.equal(pCard[0][1], '612 / 61.20M');
+assert.match(pCard[0][2], /峰 RPM 612.*峰 TPM 61\.20M.*近 3h 峰 420 \/ 35\.00M/);
+
+const winRows = context.windowUsageRowsHtml(winSample, true);
+assert.match(winRows, /近 3h/);
+assert.match(winRows, /近 5h/);
+assert.match(winRows, /近 10h/);
+assert.match(winRows, /近 24h/);
+assert.match(winRows, /61\.20M/);
+assert.match(winRows, /上游折算 \$85\.69/);
+assert.match(winRows, /上游 5h \$143\.60/);
+assert.doesNotMatch(winRows, /style=/i);
 
 // Quota windows HTML renders 3 summary bars + detail and obeys CSP (no inline style=)
 const html = context.goQuotaWindows(sample.go);

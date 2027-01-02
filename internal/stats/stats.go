@@ -256,13 +256,22 @@ func (s *Stats) Record(x Sample) {
 }
 
 type Summary struct {
-	Total     Bucket            `json:"total"`
-	Hourly    []Bucket          `json:"hourly"` // 24 entries, oldest first; Minute is the hour's first minute
-	Accounts  map[string]Bucket `json:"accounts"`
-	Models    map[string]Bucket `json:"models"`
-	Proxies   map[string]Bucket `json:"proxies"`
-	LastHour  Bucket            `json:"lastHour"`
-	Generated time.Time         `json:"generated"`
+	Total     Bucket                   `json:"total"`
+	Hourly    []Bucket                 `json:"hourly"` // 24 entries, oldest first; Minute is the hour's first minute
+	Accounts  map[string]Bucket        `json:"accounts"`
+	Models    map[string]Bucket        `json:"models"`
+	Proxies   map[string]Bucket        `json:"proxies"`
+	LastHour  Bucket                   `json:"lastHour"`
+	Windows   map[string]WindowSummary `json:"windows,omitempty"`
+	Generated time.Time                `json:"generated"`
+}
+
+func (b Bucket) totalTokens() int64 {
+	p := b.Prompt
+	if p == 0 && b.Input > 0 {
+		p = b.Input
+	}
+	return p + b.Output
 }
 
 func sumRing(r *ring, cut int64) Bucket { r.prune(cut); return r.total }
@@ -300,6 +309,11 @@ func (s *Stats) SummaryFor(provider string) Summary {
 	for i := range out.Hourly {
 		out.Hourly[i].Minute = hourStart + int64(i)*60
 	}
+	w3h := WindowSummary{WindowMinutes: 180}
+	w5h := WindowSummary{WindowMinutes: 300}
+	w10h := WindowSummary{WindowMinutes: 600}
+	w24h := WindowSummary{WindowMinutes: 1440}
+	cut3h, cut5h, cut10h := m-180, m-300, m-600
 	for _, b := range sc.global.slots {
 		if b.Minute <= cut || b.Requests == 0 {
 			continue
@@ -311,6 +325,24 @@ func (s *Stats) SummaryFor(provider string) Summary {
 		if h := (b.Minute - hourStart) / 60; h >= 0 && h < 24 {
 			out.Hourly[h].add(*b)
 		}
+		if b.Minute <= m {
+			w24h.observe(*b)
+			if b.Minute > cut10h {
+				w10h.observe(*b)
+				if b.Minute > cut5h {
+					w5h.observe(*b)
+					if b.Minute > cut3h {
+						w3h.observe(*b)
+					}
+				}
+			}
+		}
+	}
+	out.Windows = map[string]WindowSummary{
+		"3h":  w3h,
+		"5h":  w5h,
+		"10h": w10h,
+		"24h": w24h,
 	}
 	out.Accounts = sumMap(sc.account, cut)
 	out.Models = sumMap(sc.model, cut)
@@ -324,6 +356,68 @@ type WindowSummary struct {
 	Bucket        Bucket `json:"bucket"`
 	ActiveMinutes int    `json:"activeMinutes"`
 	WindowMinutes int    `json:"windowMinutes"`
+	PeakRPM       int64  `json:"peakRpm"`
+	PeakRPMMinute int64  `json:"peakRpmMinute,omitempty"`
+	PeakTPM       int64  `json:"peakTpm"`
+	PeakTPMMinute int64  `json:"peakTpmMinute,omitempty"`
+}
+
+func (w *WindowSummary) observe(b Bucket) {
+	w.Bucket.add(b)
+	w.ActiveMinutes++
+	if b.Requests > w.PeakRPM || (b.Requests == w.PeakRPM && b.Requests > 0 && b.Minute > w.PeakRPMMinute) {
+		w.PeakRPM = b.Requests
+		w.PeakRPMMinute = b.Minute
+	}
+	if tpm := b.totalTokens(); tpm > w.PeakTPM || (tpm == w.PeakTPM && tpm > 0 && b.Minute > w.PeakTPMMinute) {
+		w.PeakTPM = tpm
+		w.PeakTPMMinute = b.Minute
+	}
+}
+
+// WindowsForAt aggregates multiple rolling windows in one lock acquisition and
+// one pass over the provider's minute buckets (bounded to <= 1440 entries).
+func (s *Stats) WindowsForAt(provider string, windowMinutes []int, now time.Time) []WindowSummary {
+	out := make([]WindowSummary, len(windowMinutes))
+	cuts := make([]int64, len(windowMinutes))
+	m := now.Unix() / 60
+	maxWin := 0
+	for i, wm := range windowMinutes {
+		if wm <= 0 {
+			continue
+		}
+		if wm > 1440 {
+			wm = 1440
+		}
+		out[i].WindowMinutes = wm
+		cuts[i] = m - int64(wm)
+		if wm > maxWin {
+			maxWin = wm
+		}
+	}
+	if maxWin == 0 {
+		return out
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sc := s.all
+	if provider != "" {
+		if sc = s.prov[provider]; sc == nil {
+			return out
+		}
+	}
+	minCut := m - int64(maxWin)
+	for _, b := range sc.global.slots {
+		if b.Minute <= minCut || b.Minute > m || b.Requests == 0 {
+			continue
+		}
+		for i := range out {
+			if out[i].WindowMinutes > 0 && b.Minute > cuts[i] {
+				out[i].observe(*b)
+			}
+		}
+	}
+	return out
 }
 
 // WindowForAt returns the aggregated counters for provider ("" = all) over the
@@ -332,28 +426,7 @@ func (s *Stats) WindowForAt(provider string, windowMinutes int, now time.Time) W
 	if windowMinutes <= 0 {
 		return WindowSummary{}
 	}
-	if windowMinutes > 1440 {
-		windowMinutes = 1440
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	sc := s.all
-	if provider != "" {
-		if sc = s.prov[provider]; sc == nil {
-			return WindowSummary{WindowMinutes: windowMinutes}
-		}
-	}
-	m := now.Unix() / 60
-	cut := m - int64(windowMinutes)
-	out := WindowSummary{WindowMinutes: windowMinutes}
-	for _, b := range sc.global.slots {
-		if b.Minute <= cut || b.Minute > m || b.Requests == 0 {
-			continue
-		}
-		out.Bucket.add(*b)
-		out.ActiveMinutes++
-	}
-	return out
+	return s.WindowsForAt(provider, []int{windowMinutes}, now)[0]
 }
 
 type Export struct {

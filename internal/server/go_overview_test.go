@@ -69,6 +69,10 @@ func TestGoOverviewBudgetSummary(t *testing.T) {
 	if b.Monthly.Accounts != 3 || b.Monthly.UnitUSD != 100 || b.Monthly.TotalUSD != 300 || b.Monthly.UsedUSD != 45 || b.Monthly.RemainingUSD != 255 || b.Monthly.UsedPercent != 15.0 {
 		t.Fatalf("monthly mismatch: %+v", b.Monthly)
 	}
+	// Effective remaining: g1 min(15,40,90)=15, g2 min(0,25,70)=0, g3 min(20,50,95)=20 -> $35, 3 non-weekly/monthly-exhausted accounts
+	if b.EffectiveRemainingUSD != 35 || b.EffectiveAccounts != 3 {
+		t.Fatalf("effective budget mismatch: %+v", b)
+	}
 }
 
 func TestGoOverviewEndpointIncludesBudget(t *testing.T) {

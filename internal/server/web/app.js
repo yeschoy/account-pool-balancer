@@ -476,24 +476,152 @@ function goUsd(v) {
   if (!Number.isFinite(n)) return '—';
   return '$' + n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
+function fmtCompact(v) {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n)) return '—';
+  const a = Math.abs(n);
+  if (a >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+  if (a >= 1e6) return (n / 1e6).toFixed(a >= 1e8 ? 1 : 2) + 'M';
+  if (a >= 1e4) return (n / 1e3).toFixed(1) + 'K';
+  return num(n);
+}
+function fmtMinute(unixMin) {
+  const m = Number(unixMin || 0);
+  if (!Number.isFinite(m) || m <= 0) return '';
+  const tz = typeof TZ !== 'undefined' ? TZ : {};
+  return new Date(m * 60000).toLocaleString('zh-CN', { ...tz, hour: '2-digit', minute: '2-digit' });
+}
 function goBudgetCards(o) {
   const b = o.go?.budget; if (!b) return [];
+  const p = o.go?.prediction || {};
+  const r5 = o.go?.recent5h || {};
   const extras = [
     b.unknownAccounts ? `未知 ${num(b.unknownAccounts)}` : '',
     b.excludedAccounts ? `停用/隔离 ${num(b.excludedAccounts)} 不计` : '',
   ].filter(Boolean).join(' · ');
-  return GO_BUDGET_META.map(([key, title, _short, fallbackUnit]) => {
+  const freshAccs = b.freshAccounts || Math.max(b.rolling?.accounts || 0, b.weekly?.accounts || 0, b.monthly?.accounts || 0);
+  const hasFresh = freshAccs > 0;
+  let effUsd = b.effectiveRemainingUsd;
+  if (!Number.isFinite(Number(effUsd))) effUsd = p.effectiveRemainingUsd;
+  if (!Number.isFinite(Number(effUsd))) effUsd = r5.effectiveRemainingUsd;
+  if (!Number.isFinite(Number(effUsd))) {
+    const present = GO_BUDGET_META.map(([k]) => b[k]).filter((w) => w && w.accounts > 0).map((w) => Number(w.remainingUsd || 0));
+    effUsd = present.length ? Math.min(...present) : 0;
+  }
+  const effAccs = b.effectiveAccounts ?? p.effectiveAccounts ?? freshAccs;
+  const availCard = hasFresh
+    ? ['当前可用额度', goUsd(effUsd), `逐号 min(5h, 周, 月) 求和 · 有效 ${num(effAccs)} / ${num(freshAccs)} 号${extras ? ' · ' + extras : ''}`]
+    : ['当前可用额度', '未知', `逐号 min(5h, 周, 月) 求和 · 暂无新鲜额度数据${extras ? ' · ' + extras : ''}`];
+
+  const rows = GO_BUDGET_META.map(([key, _title, short]) => {
     const w = b[key] || {};
-    const unit = w.unitUsd || fallbackUnit;
+    const label = key === 'rolling' ? '5h 剩余' : `${short}剩余`;
     if (!w.accounts) {
-      return [title + '剩余', '未知', `按单号 $${num(unit)} 估算 · 暂无新鲜额度数据${extras ? ' · ' + extras : ''}`];
+      return {
+        plain: `${short} 未知`,
+        html: `<div class="card-muted-row"><span>${esc(label)}</span><b>未知</b></div>`,
+      };
     }
-    return [
-      title + '剩余',
-      goUsd(w.remainingUsd),
-      `共 ${goUsd(w.totalUsd)} · 已用 ${goUsd(w.usedUsd)} (${Number(w.usedPercent || 0).toFixed(1)}%) · ${num(w.accounts)} 个账号（$${num(unit)}/号${extras ? ' · ' + extras : ''}）`,
-    ];
+    const pctStr = `${Number(w.usedPercent || 0).toFixed(1)}%`;
+    return {
+      plain: `${short} ${goUsd(w.remainingUsd)}`,
+      html: `<div class="card-muted-row"><span>${esc(label)}</span><span><b>${esc(goUsd(w.remainingUsd))}</b><span class="card-muted-pct">/ ${esc(goUsd(w.totalUsd))} · ${pctStr}</span></span></div>`,
+    };
   });
+  const combinedVal = hasFresh ? rows.map((r) => r.plain).join(' · ') : '未知';
+  const combinedSub = hasFresh
+    ? `${num(freshAccs)} 个账号（$20 / $50 / $100${extras ? ' · ' + extras : ''}）`
+    : `按单号 $20 / $50 / $100 估算 · 暂无新鲜额度数据${extras ? ' · ' + extras : ''}`;
+  const combinedCard = [
+    '5h / 周 / 月总额剩余',
+    combinedVal,
+    combinedSub,
+    { cls: 'card-muted', bodyHtml: `<div class="card-muted-rows">${rows.map((r) => r.html).join('')}</div>` },
+  ];
+  return [availCard, combinedCard];
+}
+const USAGE_WINDOWS_META = [
+  ['3h', '近 3h'],
+  ['5h', '近 5h'],
+  ['10h', '近 10h'],
+  ['24h', '近 24h'],
+];
+function peakRateCard(o) {
+  const wins = o?.stats?.windows;
+  if (!wins || !wins['24h']) return [];
+  const w24 = wins['24h'];
+  const w3 = wins['3h'] || {};
+  const rpm = Number(w24.peakRpm || 0);
+  const tpm = Number(w24.peakTpm || 0);
+  if (!rpm && !tpm) {
+    return [['24h 峰值 RPM / TPM', '—', '按自然分钟统计 24h 内单分钟最高请求数与 Token 数']];
+  }
+  const rpmAt = w24.peakRpmMinute ? `（${fmtMinute(w24.peakRpmMinute)}）` : '';
+  const tpmAt = w24.peakTpmMinute ? `（${fmtMinute(w24.peakTpmMinute)}）` : '';
+  const sub = [
+    `峰 RPM ${num(rpm)}${rpmAt}`,
+    `峰 TPM ${fmtCompact(tpm)}${tpmAt}`,
+    (w3.peakRpm || w3.peakTpm) ? `近 3h 峰 ${num(w3.peakRpm || 0)} / ${fmtCompact(w3.peakTpm || 0)}` : '',
+  ].filter(Boolean).join(' · ');
+  return [['24h 峰值 RPM / TPM', `${num(rpm)} / ${fmtCompact(tpm)}`, sub]];
+}
+function windowUsageRowsHtml(o, isGo) {
+  const wins = o?.stats?.windows;
+  if (!wins) return '';
+  const p = o?.go?.prediction || {};
+  const costFn = typeof costSum === 'function' ? costSum : (b) => {
+    const parts = [];
+    if (b?.cc) parts.push('¥' + Number(b.cc).toFixed(2));
+    if (b?.cu) parts.push('$' + Number(b.cu).toFixed(2));
+    return parts.join(' + ') || '—';
+  };
+  return USAGE_WINDOWS_META.map(([key, label]) => {
+    const w = wins[key] || {};
+    const b = w.bucket || {};
+    const r = Number(b.r || 0);
+    const done = r - Number(b.c || 0);
+    const okRate = done > 0 ? pct(Number(b.s || 0) / done) : '—';
+    const prompt = Number(b.p || 0) || Number(b.i || 0);
+    const outTok = Number(b.o || 0);
+    const totalTok = prompt + outTok;
+    const cached = Number(b.k || 0);
+    const tokCell = totalTok > 0
+      ? `<b title="${esc(num(totalTok))}">${esc(fmtCompact(totalTok))}</b><div class="acc-sub">提示 ${esc(fmtCompact(prompt))} / 输出 ${esc(fmtCompact(outTok))}</div>`
+      : '—';
+    const cacheCell = cached > 0
+      ? `<span title="${esc(num(cached))}">${esc(fmtCompact(cached))}</span>`
+      : '—';
+    let costExtra = '';
+    if (isGo && p.demandSource === 'rolling-quota') {
+      if (key === '3h' && p.demand3hUsd > 0) costExtra = `<div class="acc-sub">上游折算 ${esc(goUsd(p.demand3hUsd))}</div>`;
+      else if (key === '5h' && p.demand5hUsd > 0) costExtra = `<div class="acc-sub">上游 5h ${esc(goUsd(p.demand5hUsd))}</div>`;
+    }
+    const rpm = Number(w.peakRpm || 0);
+    const tpm = Number(w.peakTpm || 0);
+    const rpmCell = rpm > 0
+      ? `<b>${esc(num(rpm))}</b><div class="acc-sub">${esc(fmtMinute(w.peakRpmMinute) || '—')}</div>`
+      : '—';
+    const tpmCell = tpm > 0
+      ? `<b title="${esc(num(tpm))}">${esc(fmtCompact(tpm))}</b><div class="acc-sub">${esc(fmtMinute(w.peakTpmMinute) || '—')}</div>`
+      : '—';
+    return `<tr><td><b>${esc(label)}</b></td><td class="num">${esc(num(r))}<div class="acc-sub">成功率 ${esc(okRate)}</div></td><td class="num">${tokCell}</td><td class="num">${cacheCell}</td><td class="num">${esc(costFn(b))}${costExtra}</td><td class="num">${rpmCell}</td><td class="num">${tpmCell}</td></tr>`;
+  }).join('');
+}
+function renderWindowUsage(o) {
+  const panel = $('#ov-windows-usage-panel');
+  if (!panel) return;
+  const hasWins = Boolean(o?.stats?.windows);
+  panel.classList.toggle('hidden', !hasWins);
+  if (!hasWins) return;
+  const isGo = pool === 'opencode-go';
+  const sub = $('#ov-windows-usage-sub');
+  if (sub) {
+    sub.textContent = isGo
+      ? '按自然分钟统计（峰值 RPM / TPM 为对应窗口单分钟最大值；费用为价格表估算，非 Go 实际账单）'
+      : '按自然分钟统计（峰值 RPM / TPM 为对应窗口单分钟最大值）';
+  }
+  const tbody = $('#ov-windows-usage tbody');
+  if (tbody) tbody.innerHTML = windowUsageRowsHtml(o, isGo);
 }
 function goOverviewCards(o) {
   const g = o.go; if (!g) return [];
@@ -684,6 +812,7 @@ async function loadOverview() {
     ...(isMistral() ? mistralOverviewCards(o) : []),
     ...(isMistralVIP() ? cacheRangeCards(o.cacheRange) : []),
     ['24h 请求', num(st.r), `成功率 ${okRate === null ? '—' : pct(okRate)} · 近 1h ${num(o.stats.lastHour.r)}`],
+    ...peakRateCard(o),
     ['24h ' + (pool === 'opencode-go' ? '价格表估算' : '费用'), costSum(st), pool === 'opencode-go' ? '不是 Go 订阅账单或额外扣费金额' : (`近 1h ${costSum(o.stats.lastHour)} · `) + (isTokenHarbor() ? '按手动价格估算；未配价/含缓存写入的不计，不是上游账单' : isMistral() ? '按本池价格表估算（设置 → 模型价格），未配价格的不计，非上游账单' : '按模型价格估算，未配价格的不计')],
     ['24h ' + (pool === 'opencode-go' ? '缓存 Token 读取占比' : '缓存命中率'), hitRate(st) === null ? '—' : pct(hitRate(st)), `已测缓存 ${num(st.ck || 0)} / 提示 ${num(st.cp || 0)} token · 样本 ${num(st.ckr || 0)} 次` + (pool === 'opencode-go' ? `；24h 写入 ${st.cwkr ? num(st.cw || 0) : '未知'}` : isTokenHarbor() ? `；24h 写入 ${num(st.kw || 0)}` : '')],
     lifetimeCacheCard(o.cacheLifetime),
@@ -695,7 +824,11 @@ async function loadOverview() {
     ['会话绑定', num(o.bindings), `${o.bindingLimit ? (o.bindingIndependent ? (isMistral() ? 'Mistral独立 ' : pool === 'opencode-go' ? 'Go独立 ' : isTencentCloudMaaS() ? 'TokenHub独立 ' : '独立 ') + num(o.bindings) : '共享 ' + num(o.sharedBindings ?? o.globalBindings)) + ' / ' + num(o.bindingLimit) + ' · LRU淘汰 · ' : ''}策略 ${o.strategy}`],
     ...(isMistral() && o.mistralBufferLimitBytes ? [['本地字节预算', (o.mistralBufferedBytes / 1048576).toFixed(1) + ' / ' + (o.mistralBufferLimitBytes / 1048576).toFixed(0) + ' MiB', `日志排队 ${(Number(o.logQueuedBytes || 0) / 1048576).toFixed(1)} MiB · ${num(o.logQueueLength || 0)} 条 · 累计丢弃 ${num(o.logsDropped || 0)}；不等于进程RSS`]] : []),
   ];
-  $('#ov-cards').innerHTML = cards.map(([l, v, s]) => `<div class="card"><div class="label">${esc(l)}</div><div class="value">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join('');
+  $('#ov-cards').innerHTML = cards.map(([l, v, s, opts]) => {
+    const cls = opts?.cls ? `card ${opts.cls}` : 'card';
+    const valHtml = opts?.bodyHtml ? opts.bodyHtml : `<div class="value">${esc(v)}</div>`;
+    return `<div class="${cls}"><div class="label">${esc(l)}</div>${valHtml}<div class="sub">${esc(s)}</div></div>`;
+  }).join('');
   const models = Object.entries(o.stats.models || {}).sort((a, b) => b[1].r - a[1].r);
   const lifeModels = o.cacheLifetime?.models || {};
   // Models idle for 24h still show their cumulative cache rate.
@@ -730,6 +863,7 @@ async function loadOverview() {
   }).join('') : `<p class="muted">${isMistral() ? '已接入 Studio / Vibe 套餐额度与组织订阅；额度按用量百分比估算，不是钱包余额。读取失败或过期时标为未知并保留历史值。' : pool === 'tokenharbor' ? 'Token Harbor 余额未知；只同步模型目录。默认按会话/缓存标识固定 Key，缓存是否命中仍由上游决定。429 遵守 Retry-After；免费账号/IP 限额可能共享，不能把每把 Key 当成独立账号额度。' : pool === 'river' ? 'River 没有额度接口，额度用完靠上游 402 / 429 错误推断冷却。' : pool === 'ollama' ? '暂无余额数据：Ollama 的 key 直接读 /api/balance，30 秒内不会重复读（该接口每个用户每分钟限 10 次）。' : pool === 'modal' ? 'Modal 没有额度接口：Shared Endpoint 按 token 从工作区余额计费，只能在 Modal 控制台看；本服务只在遇到 402 时冷却账号。' : '暂无额度数据（需要账号配置 vela_ctrl_ 控制密钥）。'}</p>`;
   applyWidths($('#ov-windows'));
   $('#ov-status').innerHTML = Object.entries(o.status).map(([k, v]) => `<span class="badge ${statusClass(k)}">${esc(statusLabel(k))} ${v}</span>`).join('') || '<span class="muted">无账号</span>';
+  renderWindowUsage(o);
   renderGoForecast(o);
   renderFactoryAccountUsage(o);
   renderCacheRange(o);

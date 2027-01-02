@@ -34,12 +34,14 @@ type goWindowBudget struct {
 }
 
 type goBudgetSummary struct {
-	Rolling          goWindowBudget `json:"rolling"`
-	Weekly           goWindowBudget `json:"weekly"`
-	Monthly          goWindowBudget `json:"monthly"`
-	FreshAccounts    int            `json:"freshAccounts"`
-	UnknownAccounts  int            `json:"unknownAccounts"`
-	ExcludedAccounts int            `json:"excludedAccounts"`
+	Rolling               goWindowBudget `json:"rolling"`
+	Weekly                goWindowBudget `json:"weekly"`
+	Monthly               goWindowBudget `json:"monthly"`
+	FreshAccounts         int            `json:"freshAccounts"`
+	EffectiveAccounts     int            `json:"effectiveAccounts"`
+	EffectiveRemainingUSD float64        `json:"effectiveRemainingUsd"`
+	UnknownAccounts       int            `json:"unknownAccounts"`
+	ExcludedAccounts      int            `json:"excludedAccounts"`
 }
 
 type goRecent5hUsage struct {
@@ -341,13 +343,13 @@ func (s *Server) goOverviewAt(cfg *config.Config, views []accountView, now time.
 	finalizeGoWindowBudget(&out.Budget.Weekly)
 	finalizeGoWindowBudget(&out.Budget.Monthly)
 	effectiveRemaining = goRound2(effectiveRemaining)
+	out.Budget.EffectiveAccounts = effectiveAccounts
+	out.Budget.EffectiveRemainingUSD = effectiveRemaining
 
 	var win3h, win5h, win1h, win24h stats.WindowSummary
 	if s.stats != nil {
-		win3h = s.stats.WindowForAt(config.ProviderOpenCodeGo, goWindow3hMinutes, now)
-		win5h = s.stats.WindowForAt(config.ProviderOpenCodeGo, goWindow5hMinutes, now)
-		win1h = s.stats.WindowForAt(config.ProviderOpenCodeGo, goWindow1hMinutes, now)
-		win24h = s.stats.WindowForAt(config.ProviderOpenCodeGo, goWindow24hMinutes, now)
+		wins := s.stats.WindowsForAt(config.ProviderOpenCodeGo, []int{goWindow3hMinutes, goWindow5hMinutes, goWindow1hMinutes, goWindow24hMinutes}, now)
+		win3h, win5h, win1h, win24h = wins[0], wins[1], wins[2], wins[3]
 	}
 	b3 := win3h.Bucket
 	b5 := win5h.Bucket
