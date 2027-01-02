@@ -87,6 +87,15 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
   3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
   4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
 
+## Mistral 额度轮询防尾饥饿、同工作区复用对齐与 chat-key 注入上线（2027-01-02 07:01 UTC，89cbc19）
+
+- 目标服务：主服务 `account-pool-balancer`（蓝绿零中断切换：`green -> blue`，入口网关 `account-pool-balancer` 未重启）。
+- 线上配置热更新（先于发版）：备份 `data/config.json` 至 `/home/ubuntu/backups/account-pool-balancer/config-pre-mistral-chatkey-20270102T064829Z.json`（`0600`），原子切换 `mistral.chatMetadata.mode: all-keys -> chat-key`（`revision 7531 -> 7532`）并发送 `SIGHUP` 热重载，使 Studio（`API`）Key 消耗各自 `$15/$30` `api_budget`、仅 Vibe（`CHAT`）Key 注入 `metadata.call_source: "vibe_code"` 消耗 `$300` `vibe_budget`。
+- 入库：`89cbc19`（基于 `c321d01`）：修复 `internal/quota/poller.go` 周期轮询不跳过已禁用 Mistral 账号、Mistral/Mistral-VIP 共享 `inFlight` 并发槽且未按 `NextAt` 排序导致尾部新导入账号长期饥饿的问题；修复 `internal/quota/mistral_workspace.go` 与 `internal/quota/mistral.go` 同工作区复用时仅提前返回却未将兄弟 Key 的最新 `Budget`/`VibeBudget`/`At` 同步到 `CHAT`（Vibe）Key（同时保留各 Key 自身 `KeyType`/`Plan`/`Source`）的问题。新增回归单测，本地 `gofmt`、`go vet ./...`、`go test -race -count=1 ./internal/quota` 与 `TestMistral`（`./internal/server` `./internal/pool`）全过；GitHub Actions `CI & Publish Image`（`53263072574`，`test` 1m1s + `publish` 1m20s）推送 `ghcr.io/yeschoy/account-pool-balancer:89cbc19`（`sha256:f1385e27a974…`）。
+- 切换：执行 `./scripts/deploy-ovh.sh --service account-pool-balancer --tag 89cbc19` 完成蓝绿切换（`pull=1.37s`、`warm=1.26s`、`switch=0.24s`、`verify_and_drain=75.52s`、**停机 `0.00s`**）；回退镜像保留为 `account-pool-balancer:rollback-20270102T065947Z`，轻量原子备份存 `/home/ubuntu/backups/account-pool-balancer/20270102T065947Z-89cbc19aeccc7f8ee7156ba20bb084fe`。
+- 验收：`account-pool-balancer-blue`（`89cbc19`，`healthy`、0 重启、启动日志零错误）与网关 `account-pool-balancer`（`healthy`）均正常；`new-api` 探活 `http://account-pool-balancer:8790/healthz` 与 `http://opendesign-balancer:8790/healthz` 均通过，公网 `https://ods.yeschoy.io/healthz` 200；`config.json` SHA256 不变（`d2be67679cef1fe5`）。上线 3 分钟内线上 `mistral` 池新鲜度从 `14 / 143`（`USD 701.25`，`129` 未知）全面恢复为 **`143 / 143`（`0` 未知、`CHAT=73`、`API=70`、73 个独立工作区，单 Key 按类型有效剩余 `USD 21,734.26`，工作区去重 API `USD 1,366.54` + Vibe `USD 20,457.73`）**；`mistral-vip` 配置 `quota.enabled=false` 保持不变。
+- 回退：镜像回退 `./scripts/rollback-ovh.sh --service account-pool-balancer`；`chat-key` 配置回退恢复 `config-pre-mistral-chatkey-20270102T064829Z.json`。
+
 ## Mistral 兜底会话指纹加固、独立绑定容量与 new-api DeepSeek 渠道亲和上线（2027-01-02 04:45 UTC，d91b2c3）
 
 - 目标服务：主服务 `account-pool-balancer`（蓝绿零中断切换，入口网关 `account-pool-balancer` 未重启）+ `new-api` 渠道亲和规则热更新（未重启）。
