@@ -87,6 +87,17 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
   3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
   4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
 
+## Mistral 兜底会话指纹加固、独立绑定容量与 new-api DeepSeek 渠道亲和上线（2027-01-02 04:45 UTC，d91b2c3）
+
+- 目标服务：主服务 `account-pool-balancer`（蓝绿零中断切换，入口网关 `account-pool-balancer` 未重启）+ `new-api` 渠道亲和规则热更新（未重启）。
+- 入库：`d91b2c3`（基于 `f21c9d1`）：在 `internal/server/mistral_stable_conversation.go`（及共享扫描器的 `internal/server/tencentcloudmaas.go`）中仅采集首条非空 `system/developer` 提示词、在首条非样板 `user` 消息处停止扫描（仅对 `<environment_context>`/`AGENTS.md`/`<system-reminder>` 等共享 Agent 样板继续扫描至多 `mistralMaxPreambleUsers=3` 条，并对次级 user 与短开场白跟进轮截断至 4096B）；同时在短会话（`<= 4096B`）快速路径中增加零分配易变时间戳归一化（无时间戳时与旧 `[2]string` JSON 字节一致），扩展 `matchVolatileTimestamp` 支持斜杠日期（如 `2027/01/02 14:23:05`、`2027/1/2 9:05`）并避开 URL 路径段。本地 `go vet ./...`、`go test -race -count=1 -run 'TestMistral|TestTencentCloudMaaS|TestEnsureMistral' ./internal/server` 与全量 `go test -count=1 ./internal/server` 全过；GitHub Actions `CI & Publish Image`（`53249223338`，`test` 52s + `publish` 1m39s）推送 `ghcr.io/yeschoy/account-pool-balancer:d91b2c3`（`sha256:7e65dcab4d1a…`）。
+- 切换与线上配置调优：
+  - 先通过 `./scripts/deploy-ovh.sh --service account-pool-balancer --tag d91b2c3` 零中断发布至 `blue`（`pull=1.37s`、`warm=2.06s`、`verify_and_drain=65.97s`、停机 `0.00s`）；
+  - 备份 `data/config.json` 至 `/home/ubuntu/backups/account-pool-balancer/config-pre-mistral-tuning-20270102T044313Z.json`（`0600`），原子更新 `mistral.bindingCapacity: 0 -> 32768`（独立 LRU，避免与共享 4096 槽位互相淘汰）、`mistral.routing.fallbackTtlSec: 600 -> 3600`（`revision 7529 -> 7530`），随后执行 `--force` 蓝绿切换 `blue -> green` 使新容量与 TTL 完整生效（`pull=0.78s`、`warm=1.28s`、`switch=0.81s`、`verify_and_drain=69.89s`、**停机 `0.00s`**）；回退镜像保留为 `account-pool-balancer:rollback-20270102T044111Z`（旧版 `633393b`）与 `account-pool-balancer:rollback-20270102T044448Z`。
+  - `new-api`：备份 `options['channel_affinity_setting.rules']` 至 `/home/ubuntu/backups/new-api/channel_affinity_rules-20270102T044313Z.json`（`0600`），新增第 5 条规则 `deepseek chat completions cache`（匹配 `^deepseek-.*$` 的 `/v1/(chat/completions|messages|responses)/?$`，`session_mode: "prefer"`，提取 `prompt_cache_key` / `X-Session-Id` / `Session-Id` / `X-Affinity` / `session_id` 等并透传对应会话头），并通过 `system_tasks`（`id=11474`，`sync_options -> succeeded`）触发热重载生效。
+- 验收：`account-pool-balancer-green`（`d91b2c3`，`healthy`、0 重启、1000:1000、`init=true`、`config_revision=7530`、启动日志干净）与入口网关 `account-pool-balancer`（`healthy`、保留 `account-pool-balancer` + `opendesign-balancer` 双别名）均正常；`new-api` 探活双别名均通过，公网 `https://ods.yeschoy.io/healthz` 200；无残留临时产物。
+- 回退：镜像回退 `./scripts/rollback-ovh.sh --service account-pool-balancer`（或指定 `--image account-pool-balancer:rollback-20270102T044111Z` 回到 `633393b`）；配置回退分别恢复上述 `config-pre-mistral-tuning-*.json` 与 `channel_affinity_rules-*.json` 备份。
+
 ## OpenCode Go 封号识别隔离与 3h→10h 补号预测上线主服务（2027-01-02 03:46 UTC，633393b）
 
 - 目标服务：主服务 `account-pool-balancer`（蓝绿零中断切换：`blue -> green`，入口网关 `account-pool-balancer` 未重启）。
