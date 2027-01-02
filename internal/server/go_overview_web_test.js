@@ -66,9 +66,9 @@ assert.equal(cards[1][0], '5h / 周 / 月总额剩余');
 assert.match(cards[1][1], /\$406\.00.*\$1,001\.50.*\$2,053\.00/);
 assert.match(cards[1][2], /21 个账号.*\$20 \/ \$50 \/ \$100/);
 assert.equal(cards[1][3]?.cls, 'card-muted');
-assert.match(cards[1][3]?.bodyHtml || '', /5h 剩余.*\$406\.00/);
-assert.match(cards[1][3]?.bodyHtml || '', /周限剩余.*\$1,001\.50/);
-assert.match(cards[1][3]?.bodyHtml || '', /月限剩余.*\$2,053\.00/);
+assert.match(cards[1][3]?.bodyHtml || '', />5h<.*\$406\.00/);
+assert.match(cards[1][3]?.bodyHtml || '', />周限<.*\$1,001\.50/);
+assert.match(cards[1][3]?.bodyHtml || '', />月限<.*\$2,053\.00/);
 assert.doesNotMatch(cards[1][3]?.bodyHtml || '', /style=/i);
 assert.match(css, /\.card-muted\b/);
 assert.match(css, /\.card-muted-rows\b/);
@@ -111,15 +111,24 @@ assert.equal(pCard[0][0], '24h 峰值 RPM / TPM');
 assert.equal(pCard[0][1], '612 / 61.20M');
 assert.match(pCard[0][2], /峰 RPM 612.*峰 TPM 61\.20M.*近 3h 峰 420 \/ 35\.00M/);
 
-const winRows = context.windowUsageRowsHtml(winSample, true);
-assert.match(winRows, /近 3h/);
-assert.match(winRows, /近 5h/);
-assert.match(winRows, /近 10h/);
-assert.match(winRows, /近 24h/);
-assert.match(winRows, /61\.20M/);
-assert.match(winRows, /上游折算 \$85\.69/);
-assert.match(winRows, /上游 5h \$143\.60/);
-assert.doesNotMatch(winRows, /style=/i);
+const goSpendCards = context.windowSpendCard({
+  stats: winSample.stats,
+  go: { prediction: { demandSource: 'rolling-quota', demand3hUsd: 85.69, demand5hUsd: 143.6, demand10hUsd: 290.45, demand24hUsd: 695.1 } },
+}, true);
+assert.equal(goSpendCards.length, 1);
+assert.equal(goSpendCards[0][0], '近期花销（3h / 5h / 10h / 24h）');
+assert.match(goSpendCards[0][3]?.bodyHtml || '', /近 3h.*\$85\.69/);
+assert.match(goSpendCards[0][3]?.bodyHtml || '', /近 5h.*\$143\.60/);
+assert.match(goSpendCards[0][3]?.bodyHtml || '', /近 10h.*\$290\.45/);
+assert.match(goSpendCards[0][3]?.bodyHtml || '', /近 24h.*\$695\.10/);
+assert.doesNotMatch(goSpendCards[0][3]?.bodyHtml || '', /style=/i);
+
+const genericSpendCards = context.windowSpendCard(winSample, false);
+assert.equal(genericSpendCards.length, 1);
+assert.match(genericSpendCards[0][3]?.bodyHtml || '', /近 3h.*\$85\.69/);
+assert.match(genericSpendCards[0][3]?.bodyHtml || '', /近 10h.*\$310\.50/);
+assert.match(genericSpendCards[0][3]?.bodyHtml || '', /近 24h.*¥8714\.77/);
+assert.match(css, /\.card-kv-rows\b/);
 
 // Quota windows HTML renders 3 summary bars + detail and obeys CSP (no inline style=)
 const html = context.goQuotaWindows(sample.go);
@@ -207,13 +216,10 @@ const forecastSample = {
 };
 
 const fCards = context.goForecastCards(forecastSample);
-assert.equal(fCards.length, 2);
-assert.equal(fCards[0][0], '近 3h 用量');
-assert.equal(fCards[0][1], '$36.00');
-assert.match(fCards[0][2], /上游 5h 额度折算近 3h.*预估 10h \$120\.00.*近 3h 请求 210 次/);
-assert.equal(fCards[1][0], '补号预测（10h）');
-assert.equal(fCards[1][1], '建议补 4 个');
-assert.match(fCards[1][2], /当前可用 \$60\.00.*预估 10h \$120\.00.*缺口 \$60\.00.*\$18\/号（@90%）需补 4 号（极限 3 号）.*5\.0 小时/);
+assert.equal(fCards.length, 1);
+assert.equal(fCards[0][0], '补号预测（10h）');
+assert.equal(fCards[0][1], '建议补 4 个');
+assert.match(fCards[0][2], /当前可用 \$60\.00.*预估 10h \$120\.00.*缺口 \$60\.00.*\$18\/号（@90%）需补 4 号（极限 3 号）.*5\.0 小时/);
 
 const fHtml = context.goForecastPanelHtml(forecastSample.go);
 assert.match(fHtml, /10h 补号建议/);
@@ -283,8 +289,8 @@ const unkForecast = context.goForecastCards({
     prediction: { status: 'unknown', unknownAccounts: 4, rollingRecommendedTotal: 3, targetUtilization: 0.9 },
   },
 });
-assert.equal(unkForecast[1][1], '未知');
-assert.match(unkForecast[1][2], /未知 4 个.*按预估 10h 用量 @90% 约需总计 3 号/);
+assert.equal(unkForecast[0][1], '未知');
+assert.match(unkForecast[0][2], /未知 4 个.*按预估 10h 用量 @90% 约需总计 3 号/);
 
 const idleForecast = context.goForecastCards({
   go: {
@@ -292,6 +298,6 @@ const idleForecast = context.goForecastCards({
     prediction: { status: 'idle', effectiveAccounts: 5, currentFreshAccounts: 5, effectiveRemainingUsd: 100 },
   },
 });
-assert.equal(idleForecast[1][1], '暂无用量');
+assert.equal(idleForecast[0][1], '暂无用量');
 
 console.log('go overview budget + 3h->10h forecast + banned UI tests passed');

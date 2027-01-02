@@ -19,6 +19,7 @@ const (
 	goPredictHorizonHours      = 10.0
 	goWindow3hMinutes          = 180
 	goWindow5hMinutes          = 300
+	goWindow10hMinutes         = 600
 	goWindow1hMinutes          = 60
 	goWindow24hMinutes         = 1440
 )
@@ -91,6 +92,8 @@ type goReplenishPrediction struct {
 	Projected10hUSD         float64  `json:"projected10hUsd"`
 	ShortfallUSD            float64  `json:"shortfallUsd"`
 	Demand5hUSD             float64  `json:"demand5hUsd"`
+	Demand10hUSD            float64  `json:"demand10hUsd"`
+	Demand24hUSD            float64  `json:"demand24hUsd"`
 	HourlyBurnUSD           float64  `json:"hourlyBurnUsd"`
 	Projected5hFrom1hUSD    float64  `json:"projected5hFrom1hUsd"`
 	CurrentFreshAccounts    int      `json:"currentFreshAccounts"`
@@ -346,10 +349,10 @@ func (s *Server) goOverviewAt(cfg *config.Config, views []accountView, now time.
 	out.Budget.EffectiveAccounts = effectiveAccounts
 	out.Budget.EffectiveRemainingUSD = effectiveRemaining
 
-	var win3h, win5h, win1h, win24h stats.WindowSummary
+	var win3h, win5h, win10h, win1h, win24h stats.WindowSummary
 	if s.stats != nil {
-		wins := s.stats.WindowsForAt(config.ProviderOpenCodeGo, []int{goWindow3hMinutes, goWindow5hMinutes, goWindow1hMinutes, goWindow24hMinutes}, now)
-		win3h, win5h, win1h, win24h = wins[0], wins[1], wins[2], wins[3]
+		wins := s.stats.WindowsForAt(config.ProviderOpenCodeGo, []int{goWindow3hMinutes, goWindow5hMinutes, goWindow10hMinutes, goWindow1hMinutes, goWindow24hMinutes}, now)
+		win3h, win5h, win10h, win1h, win24h = wins[0], wins[1], wins[2], wins[3], wins[4]
 	}
 	b3 := win3h.Bucket
 	b5 := win5h.Bucket
@@ -391,7 +394,7 @@ func (s *Server) goOverviewAt(cfg *config.Config, views []accountView, now time.
 		EffectiveRemainingUSD:    effectiveRemaining,
 	}
 
-	out.Prediction = buildGoReplenishPrediction(out.Budget, out.Recent5h, effectiveAccounts, rollingExhausted, weeklyExhausted, monthlyExhausted, effectiveRemaining)
+	out.Prediction = buildGoReplenishPrediction(out.Budget, out.Recent5h, b5, win10h.Bucket, win24h.Bucket, effectiveAccounts, rollingExhausted, weeklyExhausted, monthlyExhausted, effectiveRemaining)
 	out.Bindings = s.pool.BindingSummaryFor(ids)
 	return out
 }
@@ -435,7 +438,31 @@ func goRecent3hShareOf5h(r5 goRecent5hUsage) float64 {
 	return goPredictBaseHours / 5.0
 }
 
-func buildGoReplenishPrediction(budget goBudgetSummary, r5 goRecent5hUsage, effectiveAccounts, rollingExh, weeklyExh, monthlyExh int, effectiveRemaining float64) goReplenishPrediction {
+func goWindowScaleVs5h(w, b5 stats.Bucket) (float64, bool) {
+	clampUp := func(v float64) (float64, bool) {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return 0, false
+		}
+		if v < 1 {
+			return 1, true
+		}
+		return v, true
+	}
+	if b5.CostUSD > 0 && w.CostUSD > 0 {
+		return clampUp(w.CostUSD / b5.CostUSD)
+	}
+	tok5 := b5.Prompt + b5.Output
+	tokW := w.Prompt + w.Output
+	if tok5 > 0 && tokW > 0 {
+		return clampUp(float64(tokW) / float64(tok5))
+	}
+	if b5.Requests > 0 && w.Requests > 0 {
+		return clampUp(float64(w.Requests) / float64(b5.Requests))
+	}
+	return 0, false
+}
+
+func buildGoReplenishPrediction(budget goBudgetSummary, r5 goRecent5hUsage, b5, b10, b24 stats.Bucket, effectiveAccounts, rollingExh, weeklyExh, monthlyExh int, effectiveRemaining float64) goReplenishPrediction {
 	safeRollingUnit := goRound2(goPlusRollingUSD * goPredictTargetUtilization)
 	safeWeeklyUnit := goRound2(goPlusWeeklyUSD * goPredictTargetUtilization)
 	p := goReplenishPrediction{
@@ -453,11 +480,17 @@ func buildGoReplenishPrediction(budget goBudgetSummary, r5 goRecent5hUsage, effe
 
 	// Prefer upstream /usage 5h rolling quota consumption because it reflects
 	// Go's own subscription billing regardless of local price-table coverage,
-	// scaled into the recent 3h window via local stats ratios (or 3/5 fallback).
-	// Fall back to local 3h stats price-table cost when /usage is absent or 0.
+	// scaled into the recent 3h/10h/24h windows via local stats ratios.
+	// Fall back to local stats price-table cost when /usage is absent or 0.
 	if budget.Rolling.Accounts > 0 && budget.Rolling.UsedUSD > 0 {
 		p.Demand5hUSD = budget.Rolling.UsedUSD
 		p.Demand3hUSD = goRound2(budget.Rolling.UsedUSD * goRecent3hShareOf5h(r5))
+		if scale, ok := goWindowScaleVs5h(b10, b5); ok {
+			p.Demand10hUSD = goRound2(budget.Rolling.UsedUSD * scale)
+		}
+		if scale, ok := goWindowScaleVs5h(b24, b5); ok {
+			p.Demand24hUSD = goRound2(budget.Rolling.UsedUSD * scale)
+		}
 		if p.Demand3hUSD > 0 {
 			p.DemandSource = "rolling-quota"
 		}
@@ -465,8 +498,15 @@ func buildGoReplenishPrediction(budget goBudgetSummary, r5 goRecent5hUsage, effe
 		p.DemandSource = "stats-cost"
 		p.Demand5hUSD = r5.CostUSD
 		p.Demand3hUSD = r5.Last3hCostUSD
+		p.Demand10hUSD = goRound2(b10.CostUSD)
+		p.Demand24hUSD = goRound2(b24.CostUSD)
 	} else if r5.CostUSD > 0 {
 		p.Demand5hUSD = r5.CostUSD
+		p.Demand10hUSD = goRound2(b10.CostUSD)
+		p.Demand24hUSD = goRound2(b24.CostUSD)
+	} else {
+		p.Demand10hUSD = goRound2(b10.CostUSD)
+		p.Demand24hUSD = goRound2(b24.CostUSD)
 	}
 
 	if p.Demand3hUSD > 0 {

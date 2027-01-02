@@ -211,8 +211,8 @@ func TestGoOverviewRecent5hAndReplenishPrediction(t *testing.T) {
 	if p.Status != "shortage" || p.DemandSource != "rolling-quota" || p.TargetUtilization != 0.90 || p.SafeRollingUnitUSD != 18 {
 		t.Fatalf("unexpected shortage prediction config: %+v", p)
 	}
-	if p.Demand3hUSD != 50 || p.Projected10hUSD != 166.67 || p.ShortfallUSD != 160.67 || p.HourlyBurnUSD != 16.67 {
-		t.Fatalf("unexpected 3h->10h projection: %+v", p)
+	if p.Demand3hUSD != 50 || p.Demand5hUSD != 50 || p.Demand10hUSD != 50 || p.Demand24hUSD != 50 || p.Projected10hUSD != 166.67 || p.ShortfallUSD != 160.67 || p.HourlyBurnUSD != 16.67 {
+		t.Fatalf("unexpected 3h/5h/10h/24h demand & projection: %+v", p)
 	}
 	if p.CurrentFreshAccounts != 3 || p.EffectiveAccounts != 2 || p.RollingExhausted != 1 || p.WeeklyExhausted != 1 {
 		t.Fatalf("unexpected effective account counts: %+v", p)
