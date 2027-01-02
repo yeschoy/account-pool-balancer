@@ -243,10 +243,164 @@ func TestMistralCodexMultiPreambleAndGenericOpenerAndMultimodal(t *testing.T) {
 	if fp(tsT1) != fp(tsT2) {
 		t.Fatal("volatile timestamp change in long system prompt busted Mistral fallback fingerprint")
 	}
+
+	// 6. Volatile timestamps (ISO, slash, Chinese, clock) in SHORT conversations (<= 4096B)
+	//    also stay sticky, while URL date paths remain distinct.
+	shortTsT1 := mistralLongPrefixBody(t,
+		"You are a helpful assistant. Current time: 2027/1/2 9:05:12 (2027-01-02T09:05:12Z)",
+		"Explain Go mutex fairness at 09:05:12",
+	)
+	shortTsT2 := mistralLongPrefixBody(t,
+		"You are a helpful assistant. Current time: 2027/01/03 18:42:59 (2027-01-03T18:42:59+08:00)",
+		"Explain Go mutex fairness at 18:42:59",
+		map[string]any{"role": "assistant", "content": "Go mutexes switch to starvation mode..."},
+		map[string]any{"role": "user", "content": "What about RWMutex?"},
+	)
+	if fp(shortTsT1) != fp(shortTsT2) {
+		t.Fatal("volatile timestamp change in short conversation busted Mistral fallback fingerprint")
+	}
+	urlDateA := mistralLongPrefixBody(t, "Reader", "Summarize https://example.com/2027/01/02/release-notes")
+	urlDateB := mistralLongPrefixBody(t, "Reader", "Summarize https://example.com/2027/01/03/release-notes")
+	if fp(urlDateA) == fp(urlDateB) {
+		t.Fatal("distinct URL date paths should not collapse into one fingerprint")
+	}
+}
+
+func TestMistralDynamicSecondarySystemAndAssistantlessMultiUserSticky(t *testing.T) {
+	s := &Server{secret: bytes.Repeat([]byte{13}, 32)}
+	cfg := config.Default()
+
+	parse := func(raw []byte) map[string]any {
+		t.Helper()
+		obj, err := parseRoutingBodyWithHistory(raw, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return obj
+	}
+	fp := func(raw []byte) string {
+		t.Helper()
+		id := s.mistralIdentity(cfg, "mistral\x00client", nil, parse(raw))
+		if id.Source != "message_hmac" || id.Fingerprint == "" {
+			t.Fatalf("expected message_hmac fallback, got %+v", id)
+		}
+		return id.Fingerprint
+	}
+	mkRaw := func(msgs []any) []byte {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{
+			"model":    "deepseek-v4-1-flash-1017",
+			"stream":   false,
+			"messages": msgs,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// 1. Dynamic second system / developer message must not bust stickiness across turns.
+	sysT1 := mkRaw([]any{
+		map[string]any{"role": "system", "content": "Base system prompt for coding assistant."},
+		map[string]any{"role": "system", "content": "Dynamic turn-1 state: memory_id=aaa token_budget=12000"},
+		map[string]any{"role": "user", "content": "Audit the SQLite connection pool settings."},
+	})
+	sysT2 := mkRaw([]any{
+		map[string]any{"role": "system", "content": "Base system prompt for coding assistant."},
+		map[string]any{"role": "developer", "content": "Dynamic turn-2 state: memory_id=bbb token_budget=9400"},
+		map[string]any{"role": "user", "content": "Audit the SQLite connection pool settings."},
+		map[string]any{"role": "assistant", "content": "Checking db.go"},
+		map[string]any{"role": "user", "content": "Also check busy_timeout."},
+	})
+	if fp(sysT1) != fp(sysT2) {
+		t.Fatal("dynamic secondary system/developer message busted Mistral fallback fingerprint")
+	}
+
+	// 2. Assistant-less multi-user requests (stream=false regression): once user[0]
+	//    is a real prompt (not a shared boilerplate preamble), appended user[1..N]
+	//    messages must be ignored so stickiness holds across turns.
+	largeSys := strings.Repeat("S", 8000)
+	realUser0 := "Summarize the following incremental agent transcript and extract action items."
+	multiUserT1 := mkRaw([]any{
+		map[string]any{"role": "system", "content": largeSys},
+		map[string]any{"role": "user", "content": realUser0},
+		map[string]any{"role": "user", "content": strings.Repeat("turn-1-log-line\n", 1000)},
+	})
+	multiUserT2 := mkRaw([]any{
+		map[string]any{"role": "system", "content": largeSys},
+		map[string]any{"role": "user", "content": realUser0},
+		map[string]any{"role": "user", "content": strings.Repeat("turn-2-different-log-line\n", 2000)},
+		map[string]any{"role": "user", "content": "extra user message appended without assistant"},
+	})
+	multiUserOther := mkRaw([]any{
+		map[string]any{"role": "system", "content": largeSys},
+		map[string]any{"role": "user", "content": "Different real task for another conversation."},
+		map[string]any{"role": "user", "content": strings.Repeat("turn-1-log-line\n", 1000)},
+	})
+	if fp(multiUserT1) != fp(multiUserT2) {
+		t.Fatal("assistant-less multi-user conversation changed fingerprint when trailing user messages changed")
+	}
+	if fp(multiUserT1) == fp(multiUserOther) {
+		t.Fatal("distinct assistant-less conversations collided on shared system prompt")
+	}
+
+	// 3. Multi-preamble cap & secondary user clipping:
+	//    - Up to mistralMaxPreambleUsers (3) leading preamble user messages are accepted;
+	//      a 4th leading user stops scanning even if it starts with a preamble tag.
+	//    - Secondary real user messages (user[1+] after a preamble) are clipped at 4096B.
+	p1 := "<environment_context>cwd=/repo/a</environment_context>"
+	p2 := "<instructions>Follow repo rules.</instructions>"
+	p3 := "<permissions>sandbox=workspace-write</permissions>"
+	shared4k := strings.Repeat("a", 4096)
+	clippedT1 := mkRaw([]any{
+		map[string]any{"role": "system", "content": "Codex"},
+		map[string]any{"role": "user", "content": p1},
+		map[string]any{"role": "user", "content": shared4k + "-tail-turn1"},
+	})
+	clippedT2 := mkRaw([]any{
+		map[string]any{"role": "system", "content": "Codex"},
+		map[string]any{"role": "user", "content": p1},
+		map[string]any{"role": "user", "content": shared4k + "-tail-turn2-appended"},
+	})
+	if fp(clippedT1) != fp(clippedT2) {
+		t.Fatal("secondary user message tail beyond 4096 bytes should be clipped to preserve stickiness")
+	}
+	capT1 := mkRaw([]any{
+		map[string]any{"role": "system", "content": "Codex"},
+		map[string]any{"role": "user", "content": p1},
+		map[string]any{"role": "user", "content": p2},
+		map[string]any{"role": "user", "content": p3},
+		map[string]any{"role": "user", "content": "<system-reminder>fourth-preamble-stops-here</system-reminder>"},
+		map[string]any{"role": "user", "content": "trailing-user-A"},
+	})
+	capT2 := mkRaw([]any{
+		map[string]any{"role": "system", "content": "Codex"},
+		map[string]any{"role": "user", "content": p1},
+		map[string]any{"role": "user", "content": p2},
+		map[string]any{"role": "user", "content": p3},
+		map[string]any{"role": "user", "content": "<system-reminder>fourth-preamble-stops-here</system-reminder>"},
+		map[string]any{"role": "user", "content": "trailing-user-B"},
+	})
+	if fp(capT1) != fp(capT2) {
+		t.Fatal("4th leading user message must cap preamble scanning and ignore subsequent user messages")
+	}
 }
 
 func TestMistralStableConversationRawAndDecodedParity(t *testing.T) {
 	pngPrefix := "data:image/png;base64," + strings.Repeat("A", 400)
+	// Multi-byte UTF-8 and JSON escapes right across the 4096-byte secondary clip boundary.
+	utf8Boundary := strings.Repeat("x", 4094) + "中文边界\n\"quoted\"\t\\slash\\" + strings.Repeat("z", 2000)
+	unicodeEscapeBoundary := strings.Repeat("a", 4090) + "\u4e2d\u6587\u003cscript\u003e" + strings.Repeat("b", 2000)
+	mkRaw := func(msgs []any) []byte {
+		b, err := json.Marshal(map[string]any{
+			"model":    "deepseek-v4-1-flash-1017",
+			"messages": msgs,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
 	cases := [][]byte{
 		mistralLongPrefixBody(t, "short sys", "short question"),
 		mistralLongPrefixBody(t, strings.Repeat("s", 5000)+" 2027-01-02T12:34:56Z", strings.Repeat("u", 5000)+"tail"),
@@ -262,6 +416,35 @@ func TestMistralStableConversationRawAndDecodedParity(t *testing.T) {
 		mistralLongPrefixBody(t, "Agent", []any{
 			map[string]any{"type": "text", "text": "describe"},
 			map[string]any{"type": "image_url", "image_url": map[string]any{"url": pngPrefix + "X"}},
+		}),
+		// Dynamic second system + assistant-less trailing user messages.
+		mkRaw([]any{
+			map[string]any{"role": "system", "content": "Base system"},
+			map[string]any{"role": "developer", "content": "Dynamic state"},
+			map[string]any{"role": "user", "content": "Real task prompt"},
+			map[string]any{"role": "user", "content": strings.Repeat("ignored", 1000)},
+		}),
+		// Clipped secondary user string with UTF-8 + single-char escapes across 4096B.
+		mkRaw([]any{
+			map[string]any{"role": "system", "content": "Codex"},
+			map[string]any{"role": "user", "content": "<environment_context>cwd=/repo</environment_context>"},
+			map[string]any{"role": "user", "content": utf8Boundary},
+		}),
+		// Clipped secondary user array blocks spanning the 4096B boundary with \u escapes.
+		mkRaw([]any{
+			map[string]any{"role": "system", "content": "Codex"},
+			map[string]any{"role": "user", "content": "# AGENTS.md\nRepo guidelines"},
+			map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "text", "text": strings.Repeat("p", 4094)},
+				map[string]any{"type": "text", "text": "中文跨块截断" + strings.Repeat("q", 1000)},
+			}},
+		}),
+		// Generic opener with clipped postAssistantUser containing \u escapes across 4096B.
+		mkRaw([]any{
+			map[string]any{"role": "system", "content": "Agent"},
+			map[string]any{"role": "user", "content": "hi"},
+			map[string]any{"role": "assistant", "content": utf8Boundary},
+			map[string]any{"role": "user", "content": unicodeEscapeBoundary},
 		}),
 	}
 	for i, raw := range cases {

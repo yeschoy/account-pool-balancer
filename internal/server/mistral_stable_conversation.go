@@ -10,7 +10,72 @@ import (
 	"strings"
 )
 
-const mistralMaxLeadingItems = 12
+const (
+	mistralMaxLeadingItems   = 12
+	mistralMaxPreambleUsers  = 3
+	mistralSecondaryUserClip = 4096
+)
+
+var mistralSharedPreambleTagPrefixes = [...]string{
+	"<environment_context",
+	"<environment",
+	"<env",
+	"<instructions",
+	"<user_instructions",
+	"<permissions",
+	"<collaboration_mode",
+	"<skills_instructions",
+	"<system-reminder",
+	"<system_reminder",
+	"<system_instruction",
+	"<system-instruction",
+	"<system_context",
+	"<system-context",
+	"<workspace_context",
+	"<project_context",
+	"<repo_context",
+	"<agent_context",
+	"<developer_instructions",
+	"<tool_instructions",
+	"<user_info",
+}
+
+// mistralIsSharedPreambleUser reports whether a leading user message looks like
+// a shared coding-agent environment/instruction preamble (e.g. Codex AGENTS.md
+// or <environment_context> blocks) rather than the user's actual task. Only
+// when a leading user message matches one of these boilerplate markers does the
+// scanner continue to the next pre-assistant user message.
+func mistralIsSharedPreambleUser(s string) bool {
+	t := strings.TrimSpace(s)
+	t = strings.TrimPrefix(t, "\ufeff")
+	t = strings.TrimSpace(t)
+	if t == "" {
+		return false
+	}
+	head := t
+	if len(head) > 128 {
+		head = head[:128]
+	}
+	lower := strings.ToLower(head)
+	if strings.HasPrefix(lower, "# agents.md") ||
+		strings.HasPrefix(lower, "agents.md") ||
+		strings.HasPrefix(lower, "# claude.md") ||
+		strings.HasPrefix(lower, "claude.md") {
+		return true
+	}
+	if lower[0] != '<' {
+		return false
+	}
+	for _, prefix := range mistralSharedPreambleTagPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			next := len(prefix)
+			if next == len(lower) || lower[next] == '>' || lower[next] == '/' || lower[next] == ' ' || lower[next] == '\t' || lower[next] == '\n' || lower[next] == '\r' {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 var mistralGenericStarters = map[string]bool{
 	"hello":           true,
@@ -48,39 +113,18 @@ func mistralIsGenericShortStarter(s string) bool {
 }
 
 type mistralConvAcc struct {
-	sysBuf            [4]string
-	userBuf           [6]string
+	sysBuf            [1]string
+	userBuf           [4]string
 	sysParts          []string
 	userParts         []string
+	hasRealUser       bool
 	anyMedia          bool
 	lastUserHasMedia  bool
 	firstAssistant    string
 	postAssistantUser string
 }
 
-// mistralStableConversation builds the Mistral message_hmac fallback input.
-//
-// Performance & anti-collision design:
-//   - Scans json.RawMessage directly with scanMistralObject (zero map[string]any
-//     allocation per message, capped at mistralMaxLeadingItems).
-//   - Collects ALL leading system/developer prompts and ALL user messages before
-//     the first assistant turn, so Codex/agent layouts that put shared
-//     <environment_context> / AGENTS.md in user[0] and the real task in user[1]
-//     separate from turn 1 and remain 100% stable across turns 1..N.
-//   - Stops immediately at the first assistant turn on real tasks (skipping
-//     potentially huge assistant reasoning/tool_calls payloads entirely); only
-//     when the last pre-assistant user message is a generic short opener
-//     ("hi", "你好", "继续", …) does it read the first assistant + first
-//     post-assistant user turn so turns 2..N diverge cleanly.
-//   - Preserves byte-identical legacy [2]string JSON when there is at most one
-//     short (<= 4096B) system and one short (<= 4096B) text-only user message
-//     with no turn-2 specialization.
-//   - For long/multi-preamble/multimodal/specialized conversations, streams
-//     directly into SHA-256 with a zero-regex, zero-allocation volatile
-//     timestamp normalizer (dates/clocks stripped from hash only, never from
-//     the forwarded body).
-func mistralStableConversation(body map[string]any) string {
-	var acc mistralConvAcc
+func collectMistralConvAcc(body map[string]any, acc *mistralConvAcc) {
 	acc.sysParts = acc.sysBuf[:0]
 	acc.userParts = acc.userBuf[:0]
 
@@ -89,20 +133,24 @@ func mistralStableConversation(body map[string]any) string {
 			acc.sysParts = append(acc.sysParts, t)
 		}
 	}
-	if v, ok := body["instructions"].(string); ok && v != "" {
-		acc.sysParts = append(acc.sysParts, v)
+	if len(acc.sysParts) == 0 {
+		if v, ok := body["instructions"].(string); ok && v != "" {
+			acc.sysParts = append(acc.sysParts, v)
+		}
 	}
-	if v, ok := body["systemInstruction"]; ok {
-		if t := geminiPartsText(v); t != "" {
-			acc.sysParts = append(acc.sysParts, t)
+	if len(acc.sysParts) == 0 {
+		if v, ok := body["systemInstruction"]; ok {
+			if t := geminiPartsText(v); t != "" {
+				acc.sysParts = append(acc.sysParts, t)
+			}
 		}
 	}
 
 	switch msgs := body["messages"].(type) {
 	case json.RawMessage:
-		scanMistralRawItems(msgs, &acc)
+		scanMistralRawItems(msgs, acc)
 	case []any:
-		scanMistralDecodedItems(msgs, &acc)
+		scanMistralDecodedItems(msgs, acc)
 	}
 
 	switch in := body["input"].(type) {
@@ -115,25 +163,57 @@ func mistralStableConversation(body map[string]any) string {
 				}
 			}
 		} else if len(raw) > 0 && raw[0] == '[' {
-			scanMistralRawItems(raw, &acc)
+			scanMistralRawItems(raw, acc)
 		}
 	case string:
 		if in != "" && len(acc.userParts) == 0 {
 			acc.userParts = append(acc.userParts, in)
 		}
 	case []any:
-		scanMistralDecodedItems(in, &acc)
+		scanMistralDecodedItems(in, acc)
 	}
 
 	if contents, ok := body["contents"].([]any); ok && len(acc.userParts) == 0 {
-		scanMistralGeminiContents(contents, &acc)
+		scanMistralGeminiContents(contents, acc)
 	}
+}
+
+// mistralStableConversation builds the Mistral message_hmac fallback input.
+//
+// Performance & anti-collision design:
+//   - Scans json.RawMessage directly with scanMistralObject (zero map[string]any
+//     allocation per message, capped at mistralMaxLeadingItems).
+//   - Collects only the FIRST non-empty system/developer prompt (so per-turn
+//     dynamic secondary system messages never bust stickiness).
+//   - Stops at the first non-preamble user message, continuing past user[0]
+//     only when the leading user message(s) look like shared agent boilerplate
+//     (<environment_context>, AGENTS.md, <system-reminder>, …; up to
+//     mistralMaxPreambleUsers). Secondary user messages and generic-opener
+//     follow-ups are clipped to 4096 bytes so assistant-less or prefill
+//     conversations with a growing transcript tail stay sticky and fast.
+//   - Stops immediately at the first assistant turn on real tasks; only when
+//     the captured real user message is a generic short opener ("hi", "你好",
+//     "继续", …) does it read the clipped first assistant + clipped first
+//     post-assistant user turn so turns 2..N diverge cleanly.
+//   - Preserves byte-identical legacy [2]string JSON when there is at most one
+//     short (<= 4096B) system and one short (<= 4096B) text-only user message
+//     with no turn-2 specialization.
+//   - For long/multi-preamble/multimodal/specialized conversations, streams
+//     directly into SHA-256 with a zero-regex, zero-allocation volatile
+//     timestamp normalizer (dates/clocks stripped from hash only, never from
+//     the forwarded body).
+func mistralStableConversation(body map[string]any) string {
+	var acc mistralConvAcc
+	collectMistralConvAcc(body, &acc)
 
 	if len(acc.sysParts) == 0 && len(acc.userParts) == 0 {
 		return ""
 	}
 
-	// Preserve legacy [2]string representation for simple short conversations.
+	// Preserve legacy [2]string representation for simple short conversations,
+	// while still normalizing volatile timestamps so short prompts that stamp
+	// the current date/time stay sticky across turns (zero-alloc no-op when no
+	// timestamp is present).
 	if len(acc.sysParts) <= 1 && len(acc.userParts) <= 1 && !acc.anyMedia && acc.postAssistantUser == "" {
 		var sys, user string
 		if len(acc.sysParts) == 1 {
@@ -143,7 +223,10 @@ func mistralStableConversation(body map[string]any) string {
 			user = acc.userParts[0]
 		}
 		if len(sys) <= 4096 && len(user) <= 4096 {
-			out, _ := json.Marshal([2]string{sys, user})
+			out, _ := json.Marshal([2]string{
+				mistralNormalizeVolatileString(sys),
+				mistralNormalizeVolatileString(user),
+			})
 			return string(out)
 		}
 	}
@@ -246,6 +329,64 @@ func mistralFastUnquote(raw []byte) (string, bool) {
 	return string(buf), true
 }
 
+// mistralFastUnquotePrefix decodes at least maxBytes of a JSON string literal
+// without copying the remainder of a large payload. Callers that pass
+// limit+4 and then call clip(prefix, limit) get byte-identical output to
+// clip(mistralFastString(raw), limit).
+func mistralFastUnquotePrefix(raw []byte, maxBytes int) (string, bool) {
+	if maxBytes <= 0 {
+		return mistralFastUnquote(raw)
+	}
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return "", false
+	}
+	inner := raw[1 : len(raw)-1]
+	if len(inner) <= maxBytes {
+		return mistralFastUnquote(raw)
+	}
+	firstSlash := bytes.IndexByte(inner[:maxBytes], '\\')
+	if firstSlash < 0 {
+		for i := 0; i < maxBytes; i++ {
+			if inner[i] < 0x20 || inner[i] == '"' {
+				return mistralFastUnquote(raw)
+			}
+		}
+		return string(inner[:maxBytes]), true
+	}
+	buf := make([]byte, 0, maxBytes)
+	for i := 0; i < len(inner) && len(buf) < maxBytes; i++ {
+		c := inner[i]
+		if c < 0x20 || c == '"' {
+			return mistralFastUnquote(raw)
+		}
+		if c != '\\' {
+			buf = append(buf, c)
+			continue
+		}
+		i++
+		if i >= len(inner) {
+			return "", false
+		}
+		switch inner[i] {
+		case '"', '\\', '/':
+			buf = append(buf, inner[i])
+		case 'n':
+			buf = append(buf, '\n')
+		case 'r':
+			buf = append(buf, '\r')
+		case 't':
+			buf = append(buf, '\t')
+		case 'b':
+			buf = append(buf, '\b')
+		case 'f':
+			buf = append(buf, '\f')
+		default:
+			return mistralFastUnquote(raw)
+		}
+	}
+	return string(buf), true
+}
+
 func mistralFastString(raw []byte) string {
 	s, ok := mistralFastUnquote(raw)
 	if !ok {
@@ -253,6 +394,18 @@ func mistralFastString(raw []byte) string {
 	}
 	return s
 }
+
+func mistralFastStringClipped(raw []byte, maxBytes int) string {
+	if maxBytes <= 0 {
+		return mistralFastString(raw)
+	}
+	s, ok := mistralFastUnquotePrefix(raw, maxBytes+4)
+	if !ok {
+		return ""
+	}
+	return clip(s, maxBytes)
+}
+
 func trimJSONSpace(b []byte) []byte {
 	i := skipSpace(b, 0)
 	j := len(b)
@@ -287,14 +440,39 @@ func scanMistralRawItems(raw []byte, acc *mistralConvAcc) {
 			if !seenAssistant {
 				switch role {
 				case "system", "developer":
-					if t := mistralRawContentText(obj.get("content")); t != "" {
-						acc.sysParts = append(acc.sysParts, t)
+					if len(acc.sysParts) == 0 {
+						if t := mistralRawContentText(obj.get("content")); t != "" {
+							acc.sysParts = append(acc.sysParts, t)
+							if acc.hasRealUser && !acc.wantsFollowUp() {
+								return
+							}
+						}
 					}
 				case "user":
-					if a, hasMedia := mistralRawContentAnchor(obj.get("content")); a != "" {
+					if acc.hasRealUser {
+						break
+					}
+					var a string
+					var hasMedia bool
+					if len(acc.userParts) == 0 {
+						a, hasMedia = mistralRawContentAnchor(obj.get("content"))
+					} else {
+						a, hasMedia = mistralRawContentAnchorClipped(obj.get("content"), mistralSecondaryUserClip)
+						if a != "" && !hasMedia && len(acc.userParts) < mistralMaxPreambleUsers && mistralIsSharedPreambleUser(a) {
+							a, hasMedia = mistralRawContentAnchor(obj.get("content"))
+						}
+					}
+					if a != "" {
 						acc.userParts = append(acc.userParts, a)
 						acc.anyMedia = acc.anyMedia || hasMedia
 						acc.lastUserHasMedia = hasMedia
+						isPreamble := !hasMedia && len(acc.userParts) <= mistralMaxPreambleUsers && mistralIsSharedPreambleUser(a)
+						if !isPreamble {
+							acc.hasRealUser = true
+							if len(acc.sysParts) > 0 && !acc.wantsFollowUp() {
+								return
+							}
+						}
 					}
 				case "assistant", "model":
 					seenAssistant = true
@@ -320,7 +498,7 @@ func scanMistralRawItems(raw []byte, acc *mistralConvAcc) {
 					}
 				}
 				if role == "user" {
-					if a, _ := mistralRawContentAnchor(obj.get("content")); a != "" {
+					if a, _ := mistralRawContentAnchorClipped(obj.get("content"), mistralSecondaryUserClip); a != "" {
 						acc.postAssistantUser = a
 						return
 					}
@@ -347,14 +525,39 @@ func scanMistralDecodedItems(items []any, acc *mistralConvAcc) {
 		if !seenAssistant {
 			switch role {
 			case "system", "developer":
-				if t := contentText(m["content"]); t != "" {
-					acc.sysParts = append(acc.sysParts, t)
+				if len(acc.sysParts) == 0 {
+					if t := contentText(m["content"]); t != "" {
+						acc.sysParts = append(acc.sysParts, t)
+						if acc.hasRealUser && !acc.wantsFollowUp() {
+							return
+						}
+					}
 				}
 			case "user":
-				if a, hasMedia := mistralContentAnchor(m["content"]); a != "" {
+				if acc.hasRealUser {
+					break
+				}
+				var a string
+				var hasMedia bool
+				if len(acc.userParts) == 0 {
+					a, hasMedia = mistralContentAnchor(m["content"])
+				} else {
+					a, hasMedia = mistralContentAnchorClipped(m["content"], mistralSecondaryUserClip)
+					if a != "" && !hasMedia && len(acc.userParts) < mistralMaxPreambleUsers && mistralIsSharedPreambleUser(a) {
+						a, hasMedia = mistralContentAnchor(m["content"])
+					}
+				}
+				if a != "" {
 					acc.userParts = append(acc.userParts, a)
 					acc.anyMedia = acc.anyMedia || hasMedia
 					acc.lastUserHasMedia = hasMedia
+					isPreamble := !hasMedia && len(acc.userParts) <= mistralMaxPreambleUsers && mistralIsSharedPreambleUser(a)
+					if !isPreamble {
+						acc.hasRealUser = true
+						if len(acc.sysParts) > 0 && !acc.wantsFollowUp() {
+							return
+						}
+					}
 				}
 			case "assistant", "model":
 				seenAssistant = true
@@ -380,7 +583,7 @@ func scanMistralDecodedItems(items []any, acc *mistralConvAcc) {
 				}
 			}
 			if role == "user" {
-				if a, _ := mistralContentAnchor(m["content"]); a != "" {
+				if a, _ := mistralContentAnchorClipped(m["content"], mistralSecondaryUserClip); a != "" {
 					acc.postAssistantUser = a
 					return
 				}
@@ -400,9 +603,22 @@ func scanMistralGeminiContents(contents []any, acc *mistralConvAcc) {
 		role, _ := m["role"].(string)
 		if !seenModel {
 			if role == "user" {
+				if acc.hasRealUser {
+					continue
+				}
 				if t := geminiPartsText(m["parts"]); t != "" {
+					isPreamble := len(acc.userParts) < mistralMaxPreambleUsers && mistralIsSharedPreambleUser(t)
+					if len(acc.userParts) > 0 && !isPreamble {
+						t = clip(t, mistralSecondaryUserClip)
+					}
 					acc.userParts = append(acc.userParts, t)
 					acc.lastUserHasMedia = false
+					if !isPreamble {
+						acc.hasRealUser = true
+						if !acc.wantsFollowUp() {
+							return
+						}
+					}
 				}
 			} else if role == "model" || role == "assistant" {
 				seenModel = true
@@ -413,7 +629,7 @@ func scanMistralGeminiContents(contents []any, acc *mistralConvAcc) {
 			}
 		} else if role == "user" {
 			if t := geminiPartsText(m["parts"]); t != "" {
-				acc.postAssistantUser = t
+				acc.postAssistantUser = clip(t, mistralSecondaryUserClip)
 				return
 			}
 		}
@@ -421,8 +637,8 @@ func scanMistralGeminiContents(contents []any, acc *mistralConvAcc) {
 }
 
 func mistralRawAssistantAnchor(obj *mistralWireObject) string {
-	if a, _ := mistralRawContentAnchor(obj.get("content")); a != "" {
-		return clip(a, 4096)
+	if a, _ := mistralRawContentAnchorClipped(obj.get("content"), 4096); a != "" {
+		return a
 	}
 	if tc := mistralRawToolCallsAnchor(obj.get("tool_calls")); tc != "" {
 		return tc
@@ -435,15 +651,15 @@ func mistralRawAssistantAnchor(obj *mistralWireObject) string {
 
 func mistralRawTypedAssistantAnchor(typ string, obj *mistralWireObject) string {
 	if name := mistralFastString(obj.get("name")); name != "" {
-		args := mistralFastString(obj.get("arguments"))
-		return typ + ":" + name + ":" + clip(args, 256)
+		args := mistralFastStringClipped(obj.get("arguments"), 256)
+		return typ + ":" + name + ":" + args
 	}
 	return ""
 }
 
 func mistralDecodedAssistantAnchor(m map[string]any) string {
-	if a, _ := mistralContentAnchor(m["content"]); a != "" {
-		return clip(a, 4096)
+	if a, _ := mistralContentAnchorClipped(m["content"], 4096); a != "" {
+		return a
 	}
 	if tc := mistralDecodedToolCallsAnchor(m["tool_calls"]); tc != "" {
 		return tc
@@ -484,9 +700,9 @@ func mistralRawToolCallsAnchor(raw []byte) string {
 					}
 					b.WriteString("tool:")
 					b.WriteString(name)
-					if args := mistralFastString(fn.get("arguments")); args != "" {
+					if args := mistralFastStringClipped(fn.get("arguments"), 256); args != "" {
 						b.WriteByte(':')
-						b.WriteString(clip(args, 256))
+						b.WriteString(args)
 					}
 				}
 			} else if name := mistralFastString(item.get("name")); name != "" {
@@ -579,12 +795,16 @@ func mistralRawContentText(raw []byte) string {
 }
 
 func mistralRawContentAnchor(raw []byte) (string, bool) {
+	return mistralRawContentAnchorClipped(raw, 0)
+}
+
+func mistralRawContentAnchorClipped(raw []byte, maxTextBytes int) (string, bool) {
 	v := trimJSONSpace(raw)
 	if len(v) == 0 {
 		return "", false
 	}
 	if v[0] == '"' {
-		return mistralFastString(v), false
+		return mistralFastStringClipped(v, maxTextBytes), false
 	}
 	if v[0] != '[' {
 		return "", false
@@ -597,9 +817,17 @@ func mistralRawContentAnchor(raw []byte) (string, bool) {
 			break
 		}
 		if part := scanMistralObject(v[i:e]); part != nil {
-			if t, ok := mistralFastUnquote(part.get("text")); ok {
-				textBuf.WriteString(t)
-				textBuf.WriteByte('\n')
+			if maxTextBytes <= 0 {
+				if t, ok := mistralFastUnquote(part.get("text")); ok {
+					textBuf.WriteString(t)
+					textBuf.WriteByte('\n')
+				}
+			} else if textBuf.Len() <= maxTextBytes {
+				need := maxTextBytes + 4 - textBuf.Len()
+				if t, ok := mistralFastUnquotePrefix(part.get("text"), need); ok {
+					textBuf.WriteString(t)
+					textBuf.WriteByte('\n')
+				}
 			}
 			switch typ := mistralFastString(part.get("type")); typ {
 			case "image_url", "input_image":
@@ -651,6 +879,9 @@ func mistralRawContentAnchor(raw []byte) (string, bool) {
 		}
 	}
 	text, media := textBuf.String(), mediaBuf.String()
+	if maxTextBytes > 0 {
+		text = clip(text, maxTextBytes)
+	}
 	switch {
 	case text != "" && media != "":
 		return text + "\n" + media, true
@@ -662,16 +893,38 @@ func mistralRawContentAnchor(raw []byte) (string, bool) {
 }
 
 func mistralContentAnchor(content any) (string, bool) {
-	text := contentText(content)
+	return mistralContentAnchorClipped(content, 0)
+}
+
+func mistralContentAnchorClipped(content any, maxTextBytes int) (string, bool) {
+	if s, ok := content.(string); ok {
+		if maxTextBytes > 0 {
+			return clip(s, maxTextBytes), false
+		}
+		return s, false
+	}
 	parts, ok := content.([]any)
 	if !ok {
-		return text, false
+		return "", false
 	}
-	var mediaBuf strings.Builder
+	var textBuf, mediaBuf strings.Builder
 	for _, raw := range parts {
 		m, ok := raw.(map[string]any)
 		if !ok {
 			continue
+		}
+		if t, ok := m["text"].(string); ok {
+			if maxTextBytes <= 0 {
+				textBuf.WriteString(t)
+				textBuf.WriteByte('\n')
+			} else if textBuf.Len() <= maxTextBytes {
+				need := maxTextBytes + 4 - textBuf.Len()
+				if len(t) > need {
+					t = t[:need]
+				}
+				textBuf.WriteString(t)
+				textBuf.WriteByte('\n')
+			}
 		}
 		typ, _ := m["type"].(string)
 		switch typ {
@@ -716,7 +969,10 @@ func mistralContentAnchor(content any) (string, bool) {
 			mediaBuf.WriteByte('\n')
 		}
 	}
-	media := mediaBuf.String()
+	text, media := textBuf.String(), mediaBuf.String()
+	if maxTextBytes > 0 {
+		text = clip(text, maxTextBytes)
+	}
 	switch {
 	case text != "" && media != "":
 		return text + "\n" + media, true
@@ -875,6 +1131,42 @@ func (w *mistralNormHashWriter) writeNormalized(s string) {
 	}
 }
 
+// mistralNormalizeVolatileString normalizes volatile timestamps in s using the
+// same matchVolatileTimestamp scanner as writeNormalized. When s contains no
+// volatile timestamps it returns s directly with zero allocations.
+func mistralNormalizeVolatileString(s string) string {
+	var b strings.Builder
+	start := 0
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if c < '0' || c > '9' {
+			i++
+			continue
+		}
+		if end, tok := matchVolatileTimestamp(s, i); end > i {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+			}
+			if i > start {
+				b.WriteString(s[start:i])
+			}
+			b.WriteString(tok)
+			i = end
+			start = end
+			continue
+		}
+		i++
+	}
+	if start == 0 {
+		return s
+	}
+	if start < len(s) {
+		b.WriteString(s[start:])
+	}
+	return b.String()
+}
+
 func isDigit(b byte) bool { return b >= '0' && b <= '9' }
 
 func isASCIIWord(b byte) bool {
@@ -922,7 +1214,63 @@ func matchVolatileTimestamp(s string, i int) (int, string) {
 			}
 		}
 
-		// 1b. Chinese: 20\d{2}年\d{1,2}月\d{1,2}日(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?
+		// 1b. Slash date/datetime (e.g. JS toLocaleString): 20\d{2}/\d{1,2}/\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?
+		// Guard against URL path segments like /2027/01/02/article by rejecting leading/trailing '/'.
+		if leftWordBoundary && (i == 0 || s[i-1] != '/') && i+8 <= len(s) && s[i+4] == '/' && isDigit(s[i+5]) {
+			j := i + 5
+			m := int(s[j] - '0')
+			j++
+			if j < len(s) && isDigit(s[j]) {
+				m = m*10 + int(s[j]-'0')
+				j++
+			}
+			if m >= 1 && m <= 12 && j+1 < len(s) && s[j] == '/' && isDigit(s[j+1]) {
+				j++
+				d := int(s[j] - '0')
+				j++
+				if j < len(s) && isDigit(s[j]) {
+					d = d*10 + int(s[j]-'0')
+					j++
+				}
+				if d >= 1 && d <= 31 {
+					if j+5 <= len(s) && (s[j] == 'T' || s[j] == ' ') && isDigit(s[j+1]) {
+						t := j + 2
+						if t < len(s) && isDigit(s[t]) {
+							t++
+						}
+						if t+3 <= len(s) && s[t] == ':' && isDigit(s[t+1]) && isDigit(s[t+2]) {
+							t += 3
+							if t+3 <= len(s) && s[t] == ':' && isDigit(s[t+1]) && isDigit(s[t+2]) {
+								t += 3
+								if t+2 <= len(s) && s[t] == '.' && isDigit(s[t+1]) {
+									t += 2
+									for t < len(s) && isDigit(s[t]) {
+										t++
+									}
+								}
+							}
+							if t < len(s) && s[t] == 'Z' {
+								t++
+							} else if t+5 <= len(s) && (s[t] == '+' || s[t] == '-') && isDigit(s[t+1]) && isDigit(s[t+2]) {
+								if s[t+3] == ':' && t+6 <= len(s) && isDigit(s[t+4]) && isDigit(s[t+5]) {
+									t += 6
+								} else if isDigit(s[t+3]) && isDigit(s[t+4]) {
+									t += 5
+								}
+							}
+							if t == len(s) || (!isASCIIWord(s[t]) && s[t] != '/') {
+								return t, "<DATE>"
+							}
+						}
+					}
+					if j == len(s) || (!isASCIIWord(s[j]) && s[j] != '/') {
+						return j, "<DATE>"
+					}
+				}
+			}
+		}
+
+		// 1c. Chinese: 20\d{2}年\d{1,2}月\d{1,2}日(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?
 		if i+7 <= len(s) && s[i+4] == 0xe5 && s[i+5] == 0xb9 && s[i+6] == 0xb4 { // 年
 			j := i + 7
 			if j < len(s) && isDigit(s[j]) {

@@ -510,65 +510,20 @@ func normalizeVolatileTimestamps(s string) string {
 // zero-regex timestamp normalizer from mistral_stable_conversation.go while
 // keeping TokenHub's model scoping (so switching models never shares one conv-
 // prompt_cache_key):
-//   - Scans json.RawMessage directly (bounded to 12 leading items) and stops
-//     immediately at the first assistant turn on real tasks.
-//   - Collects all leading system/developer prompts and ALL pre-assistant user
-//     messages (including bounded head+tail SHA-256 digests for >256B base64
-//     images/documents so distinct screenshots with identical PNG headers never
-//     collide).
-//   - When the last leading user message is a generic low-entropy opener
-//     ("hi", "你好", "继续", …), incorporates the clipped first assistant anchor
-//     (content / tool_calls / reasoning->function_call) and first post-assistant
-//     user turn, all streamed through volatile timestamp normalization.
+//   - Scans json.RawMessage directly (bounded to 12 leading items) and returns
+//     as soon as the first system/developer prompt and first non-preamble user
+//     message are captured (or at the first assistant turn on real tasks).
+//   - Collects only the FIRST non-empty system/developer prompt and stops at
+//     the first non-preamble user message (continuing past user[0] only when
+//     leading user messages match shared coding-agent boilerplate such as
+//     <environment_context> or AGENTS.md, up to mistralMaxPreambleUsers, with
+//     bounded head+tail SHA-256 digests for >256B base64 images/documents).
+//   - Clips secondary user messages and generic-opener ("hi", "你好", "继续", …)
+//     follow-ups (first assistant anchor + first post-assistant user turn) to
+//     4096 bytes, all streamed through volatile timestamp normalization.
 func tcmaasStableConversation(body map[string]any) string {
 	var acc mistralConvAcc
-	acc.sysParts = acc.sysBuf[:0]
-	acc.userParts = acc.userBuf[:0]
-
-	if v, ok := body["system"]; ok {
-		if t := contentText(v); t != "" {
-			acc.sysParts = append(acc.sysParts, t)
-		}
-	}
-	if v, ok := body["instructions"].(string); ok && v != "" {
-		acc.sysParts = append(acc.sysParts, v)
-	}
-	if v, ok := body["systemInstruction"]; ok {
-		if t := geminiPartsText(v); t != "" {
-			acc.sysParts = append(acc.sysParts, t)
-		}
-	}
-
-	switch msgs := body["messages"].(type) {
-	case json.RawMessage:
-		scanMistralRawItems(msgs, &acc)
-	case []any:
-		scanMistralDecodedItems(msgs, &acc)
-	}
-
-	switch in := body["input"].(type) {
-	case json.RawMessage:
-		raw := trimJSONSpace(in)
-		if len(raw) > 0 && raw[0] == '"' {
-			if len(acc.userParts) == 0 {
-				if s := mistralFastString(raw); s != "" {
-					acc.userParts = append(acc.userParts, s)
-				}
-			}
-		} else if len(raw) > 0 && raw[0] == '[' {
-			scanMistralRawItems(raw, &acc)
-		}
-	case string:
-		if in != "" && len(acc.userParts) == 0 {
-			acc.userParts = append(acc.userParts, in)
-		}
-	case []any:
-		scanMistralDecodedItems(in, &acc)
-	}
-
-	if contents, ok := body["contents"].([]any); ok && len(acc.userParts) == 0 {
-		scanMistralGeminiContents(contents, &acc)
-	}
+	collectMistralConvAcc(body, &acc)
 
 	if len(acc.sysParts) == 0 && len(acc.userParts) == 0 {
 		return ""

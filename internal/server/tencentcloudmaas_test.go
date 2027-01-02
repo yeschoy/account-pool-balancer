@@ -1270,12 +1270,29 @@ func TestTencentCloudMaaSStreamingFallbackHardening(t *testing.T) {
 		t.Fatalf("distinct models collided on %q", mkA)
 	}
 
+	// 4b. Dynamic second system message & assistant-less trailing user messages do not bust key.
+	e.resetCalls()
+	dyn1 := `{"model":"hy4-flash","messages":[{"role":"system","content":"Base sys"},{"role":"system","content":"Dynamic turn 1"},{"role":"user","content":"Audit query planner"},{"role":"user","content":"trailing-1"}]}`
+	dyn2 := `{"model":"hy4-flash","messages":[{"role":"system","content":"Base sys"},{"role":"developer","content":"Dynamic turn 2"},{"role":"user","content":"Audit query planner"},{"role":"user","content":"trailing-2-changed"}]}`
+	for _, body := range []string{dyn1, dyn2} {
+		if r, out := e.doAs(t, "downstream-tc-1", "/v1/chat/completions", body, nil); r.StatusCode != 200 {
+			t.Fatalf("dynamic sys/multi-user request failed: status=%d body=%s", r.StatusCode, out)
+		}
+	}
+	dCalls := e.snapshot()
+	dk1, _ := extractJSONField(t, dCalls[0].body, "prompt_cache_key")
+	dk2, _ := extractJSONField(t, dCalls[1].body, "prompt_cache_key")
+	if dk1 == "" || dk1 != dk2 {
+		t.Fatalf("dynamic secondary system or trailing assistant-less user busted TokenHub key: %q vs %q", dk1, dk2)
+	}
+
 	// 5. Raw (json.RawMessage) vs decoded ([]any) parity for tcmaasStableConversation.
 	rawCases := [][]byte{
 		[]byte(imgReq("SCREENSHOT_A_BODY", false)),
 		[]byte(respFn("read_file")),
 		[]byte(fu2),
 		[]byte(mA),
+		[]byte(dyn2),
 	}
 	for i, raw := range rawCases {
 		lazy, err := parseRoutingBodyWithHistory(raw, false, false)
