@@ -88,6 +88,12 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
   3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
   4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
 
+## Go 10 小时补号预测面板展示逻辑重构蓝绿上线（2027-01-02 17:25 UTC，d0ce2df）
+
+- 入库：`d0ce2df`（`internal/server/web/{index.html,app.css,app.js}`、`internal/server/go_overview_web_test.js`：将 4 盒 19 行堆叠改为「3 卡顶部结论条（10h 补号建议 / 未来 10h 需求与可用进度条 / 当前余量预计续航）+ 2 卡聚焦拆解（账号额度拆解 / 7×24h 长期持续参考）」，去重近 3h/5h/24h 请求数并清晰隔离 10h 实时补号与 7×24h 周限参考）。本地 `node --check`、17 组前端单测、`go vet ./internal/server/...` 与浏览器截图验收全过；GitHub Actions `CI & Publish Image`（`53331338519`）全绿（test 1m18s，publish 1m33s），推送 `ghcr.io/yeschoy/account-pool-balancer:d0ce2df`（`sha256:90c7effcc6565f0fd3f0c720fad5fe99a703f289e6cd82aed5c2378b8f5b0254`）。
+- 部署：`./scripts/deploy-ovh.sh --service account-pool-balancer --tag d0ce2df` 蓝绿自动流程：pull=1.36s、warm=1.27s、网关原子切换 green→blue=0.91s、验收+排空=74.75s，**停机 0.00s**；回退镜像 `account-pool-balancer:rollback-20270102T172559Z`（旧版 `f7b013c`，`sha256:190b3ef2a5d0`），备份 `/home/ubuntu/backups/account-pool-balancer/20270102T172559Z-d0ce2dfcd410706e5a4b57ead01a78c4/`。
+- 验收：`account-pool-balancer-blue` 运行 `d0ce2df`、`healthy`、`Config.Healthcheck=true`、0 重启、`oom=false`、`1000:1000`、`init=true`、12GiB、启动日志仅 `odb listening on :8790, data dir /data`；网关 `account-pool-balancer` `healthy`（2GiB）、`active_slot=blue`、`ai-internal` 保留双别名；`new-api` 双别名探活与公网 `https://ods.yeschoy.io/healthz` 均 200；`config.json` SHA256 不变（`236b795da42c1077`）；新版 `/assets/app.js?v=539b2c5913` 已生效。
+- 回退：`./scripts/rollback-ovh.sh --service account-pool-balancer`。
 ## 总览可用额度、3h/5h/10h/24h 用量与峰值 RPM/TPM 蓝绿上线（2027-01-02 17:07 UTC，f7b013c）
 
 - 入库：`f7b013c`（`internal/stats/stats.go` / `window_test.go`、`internal/server/go_overview.go` / `go_overview_test.go` / `go_overview_web_test.js`、`internal/server/web/{index.html,app.css,app.js}`：`stats.Record` 热路径零改动，单次遍历既有分钟环聚合 `3h/5h/10h/24h` 用量与峰值 RPM/TPM；Go 总览新增逐号 `min(5h, 周, 月)` 求和的突出「当前可用额度」卡片，合并淡化三窗口总额卡片，并新增 24h 峰值 RPM/TPM 卡片与近期多窗口用量/峰值表）。本地 `go vet ./...`、`go test -race -count=1 ./internal/stats/...`、`go test -race -count=1 -run 'TestGoOverview|TestViewer' ./internal/server`、`node --check`、17 组前端单测与基准测试全过；GitHub Actions `CI & Publish Image`（`53329115252`）全绿（test 1m5s，publish 1m41s），推送 `ghcr.io/yeschoy/account-pool-balancer:f7b013c`（`sha256:190b3ef2a5d065070045b285699f13a072a860cb8f91fd3e1b5128f96846828e`）。
