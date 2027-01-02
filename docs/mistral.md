@@ -104,7 +104,7 @@ OVH 北京时间 11:36–12:36 的 Mistral 请求日志里有 **152 次上游 42
 
 OVH 北京时间 19:55–23:55 的既有日志记录了 12 次 DeepSeek Chat 上游 422；只读核对的 40 个受影响工具调用均在同一个调用项上携带了相同非空字符串的 `signature` 与 `extra_content.google.thoughtSignature`，两个字段都被 Mistral 判为 `extra_forbidden`。这是 Gemini 专用历史附加信息，不是工具参数或调用结果，也不是此前的 1h 缓存提示。
 
-仅精确 `deepseek-v4-1-flash-1017` Chat 的 assistant 工具调用会省略这对已确认的重复元数据：`extra_content` 必须只含 `google.thoughtSignature`，两值必须是相同的非空字符串。保留工具调用 ID、函数及原始参数、工具结果、原生思考、其他历史和缓存键；不清理未知、单边、不同值或还含其他字段的元数据。遇到适配范围内的歧义重复键本地 400，不换号。GLM、Responses、其他模型和其他池不变。JSON/SSE 本地 HTTP 回归确认旧版 422、新版单次 200。补丁 `44d5dcd` 随 `c0d205c` 部署 OVH；未改 Base URL、未重放线上历史或主动发推理。验收范围见 [部署记录](ovh-deployment.md)。
+仅精确 `deepseek-v4-1-flash-1017` Chat 的 assistant 工具调用会省略已确认的 Gemini 签名元数据：除成对相同非空字符串的 `signature` + `extra_content.google.{thoughtSignature,thought_signature}` 外，2027-01-02 线上又观测到 88 次（对应 `new-api` 20 条 422 响应体，均来自 Gemini OpenAI 兼容层回放历史）仅携带单边 `extra_content: {"google": {"thought_signature": "<非空>"}}`（无 `signature`、且为 snake_case）导致的 `extra_forbidden`，现一并省略仅含单键 `google.{thought_signature|thoughtSignature}`（非空字符串）的 `extra_content`。保留工具调用 ID、函数及原始参数、工具结果、原生思考、其他历史和缓存键；不清理未知、单独平铺 `signature`、不同值、空值或含其他字段的元数据。遇到适配范围内的歧义重复键本地 400，不换号。GLM、Responses、其他模型和其他池不变。JSON/SSE 本地 HTTP 回归确认旧版 422、新版单次 200。初始补丁 `44d5dcd` 随 `c0d205c` 部署 OVH；2027-01-02 扩展支持单边/下划线 `thought_signature` 变体。验收范围见 [部署记录](ovh-deployment.md)。
 
 ## 图片会话总量限制（2026-11-23，线上实测）
 

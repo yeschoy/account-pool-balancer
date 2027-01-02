@@ -3,13 +3,18 @@ package server
 import "bytes"
 
 // mistralDeepSeekToolCalls consumes only the observed Gemini replay signature
-// duplicated in two fields that native DeepSeek Chat rejects. Keep the tool
-// call/result and any metadata not proved to be this exact foreign pair.
+// metadata that native DeepSeek Chat rejects: either the paired top-level
+// signature + extra_content.google.{thoughtSignature,thought_signature} form, or
+// the standalone extra_content.google.{thought_signature,thoughtSignature} form
+// emitted by Gemini's OpenAI-compatibility API. Keep the tool call/result and
+// any metadata not proved to be this exact foreign shape.
 func mistralDeepSeekToolCalls(message *mistralWireObject) error {
 	var calls []byte
 	for _, f := range message.fields {
 		if f.key == "tool_calls" && len(f.value) > 0 && f.value[0] == '[' &&
-			(bytes.Contains(f.value, []byte(`"thoughtSignature"`)) || bytes.Contains(f.value, []byte(`\u`))) {
+			(bytes.Contains(f.value, []byte(`"thought_signature"`)) ||
+				bytes.Contains(f.value, []byte(`"thoughtSignature"`)) ||
+				bytes.Contains(f.value, []byte(`\u`))) {
 			if err := message.unique("tool_calls"); err != nil {
 				return err
 			}
@@ -53,7 +58,7 @@ func mistralDeepSeekToolCalls(message *mistralWireObject) error {
 
 func omitMistralGeminiToolSignature(call *mistralWireObject) (bool, error) {
 	signature, extraRaw := call.get("signature"), call.get("extra_content")
-	if signature == nil || extraRaw == nil {
+	if extraRaw == nil {
 		return false, nil
 	}
 	if err := call.unique("signature", "extra_content", "type"); err != nil {
@@ -73,16 +78,26 @@ func omitMistralGeminiToolSignature(call *mistralWireObject) (bool, error) {
 	if google == nil {
 		return false, nil
 	}
-	if err := google.unique("thoughtSignature"); err != nil {
+	if err := google.unique("thoughtSignature", "thought_signature"); err != nil {
 		return false, err
 	}
 	if len(extra.fields) != 1 || len(google.fields) != 1 {
 		return false, nil
 	}
-	if sig := mistralString(signature); sig == "" || sig != mistralString(google.get("thoughtSignature")) {
+	thoughtRaw := google.get("thought_signature")
+	if thoughtRaw == nil {
+		thoughtRaw = google.get("thoughtSignature")
+	}
+	thought := mistralString(thoughtRaw)
+	if thought == "" {
 		return false, nil
 	}
-	call.set("signature", nil)
+	if signature != nil {
+		if mistralString(signature) != thought {
+			return false, nil
+		}
+		call.set("signature", nil)
+	}
 	call.set("extra_content", nil)
 	return true, nil
 }
