@@ -88,6 +88,16 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
   3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
   4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
 
+## 10亿 TPM 容量调优：内核 / Nginx / 网关内存（2027-01-02 16:15 UTC，配置变更无镜像部署）
+
+- 目标：支撑 10亿 TPM（≈4,750 RPM / 79 RPS，峰值 400–1,000+ 并发 SSE 长流）下的连接、缓冲与队列上限；配套 Go APB 锁优化（本仓库未提交批次）。
+- 内核（`/etc/sysctl.d/99-apb-tuning.conf`，即时生效）：`somaxconn` 4096→16384、`netdev_max_backlog` 1000→8192、`tcp_max_syn_backlog` 4096→16384、`ip_local_port_range`→10240-65535、`rmem_max`/`wmem_max`→16MiB、`tcp_wmem` max 4MiB→16MiB、`tcp_slow_start_after_idle`=0。入库基线：`deploy/tuning/99-apb-tuning.conf`，迁移新服务器用 `deploy/tuning/apply-host-tuning.sh` 一键套用。
+  注意：`somaxconn`/SYN backlog 只影响新 listen socket，宿主机 Nginx 已 reload 保留旧 socket，重启后才吃到新 backlog（当前 4096 非瓶颈，未做重启）。
+- Nginx（`nginx -t` 通过后 `systemctl reload`，零断连）：`worker_rlimit_nofile` 65535→262144、`worker_connections` 8192→32768、新增 `multi_accept on`；`newapi_backend`/`proapi_backend` upstream `keepalive` 512→4096。新 worker 已确认 262144 nofile。
+- 网关容器内存：`docker update --memory 2g --memory-swap 2g account-pool-balancer`（不重启），`docker-compose.bluegreen.yml` 网关段 512m→2g（OVH 运行副本与本仓库同步）。
+- 备份：`/home/ubuntu/backups/tuning-20270102-161445/`（nginx.conf、newapi.conf、pro.conf、docker-compose.bluegreen.yml、sysctl.before.txt）。
+- 验收：`new-api` 容器内 `account-pool-balancer:8790/healthz` 与 `opendesign-balancer:8790/healthz` 均 `{"ok":true}`；`yeschoy.com` / `yeschoy.pro` 均 200。
+- 备注：宿主机另有一套容器内 nginx（docker-d8cdcc6890d…，12-22 启动），与本次调优无关。
 ## 流量镜像规则在线管理界面与网关持久化控制 API 上线（2027-01-02 08:12 UTC，ebc8347）
 
 - 目标服务：主服务 `account-pool-balancer`（蓝绿零中断切换：`blue -> green`）与入口网关 `account-pool-balancer`（重建升级，秒级中断）。

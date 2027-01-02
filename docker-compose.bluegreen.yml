@@ -48,8 +48,8 @@ services:
     container_name: account-pool-balancer
     init: true
     restart: unless-stopped
-    mem_limit: "512m"
-    memswap_limit: "512m"
+    mem_limit: "2g"
+    memswap_limit: "2g"
     ulimits:
       nofile:
         soft: 131072

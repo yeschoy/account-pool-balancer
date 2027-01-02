@@ -33,6 +33,13 @@
 - 详情按request-ID确定性采样，0不采正文，100保持原开关效果，客户端/上游共用一次决定；摘要、既有记录、独立cacheAudit不受此采样删除。脱敏缓存按不可变账号切片+Revision，而非临时ForProvider视图指针。
 - 日志异步队列保留8192条上限并增加默认64MiB JSON行字节预算；超限不阻塞、计dropped，写出或失败后归还。摘要/详情内存环仍有各自上限，队列预算不是全日志/RSS上限。概览显示queued bytes/条数/dropped与Mistral字节用量，独立和共享绑定占用不能混淆。
 
+## 宿主机调优基线（迁移服务器必须保留）
+- 入库基线即唯一事实源：`deploy/tuning/99-apb-tuning.conf`（sysctl）、`deploy/tuning/apply-host-tuning.sh`（幂等套用：sysctl + Nginx worker/upstream + 网关内存）、`deploy/tuning/README.md`（验收命令）。新服务器迁移必须执行并在验收中核对，不能只迁容器不迁调优。
+- sysctl 契约值：`somaxconn`/`tcp_max_syn_backlog`=16384、`netdev_max_backlog`=8192、`ip_local_port_range`=10240-65535、`rmem_max`/`wmem_max`=16MiB、`tcp_rmem` max=32MiB、`tcp_wmem` max=16MiB、`tcp_slow_start_after_idle`=0。`tcp_wmem` 默认 4MiB 是 SSE 长流真实瓶颈，不得回退。
+- Nginx 契约值：`worker_rlimit_nofile`=262144、`worker_connections`=32768、`multi_accept on`、`newapi_backend`/`proapi_backend` upstream `keepalive`=4096；改动必须 `nginx -t` 后 graceful reload，容器内其他 nginx 实例不在此契约范围。
+- 网关容器 `apb-gateway` `mem_limit`/`memswap_limit`=2g（compose 入库值）；调运行中容器用 `docker update` 不重启，稳定入口不为内存参数制造切换窗口。
+- gotcha：`somaxconn`/SYN backlog 只影响 apply 后新建 listen socket；Nginx reload 继承旧 socket 需完整 restart 才生效，backlog 4096 非瓶颈时不得为此制造停机。
+- 禁止：用宿主机调优弥补进程内锁/缓冲缺陷（先修代码再调内核）；以 sysctl/Nginx 参数变大宣称 TPM 达标——真实验收口径见下。
 ## 可执行门禁
 `config/mistral_capacity_test.go`、`pool/capacity_test.go`、`server/mistral_capacity_test.go`、`mistral_scan_test.go`、`stats/capacity_test.go`、`logstore/queue_budget_test.go`、`mistral_capacity_web_test.js`；保留既有完整协议、busy/overflow、严格owner、TTL、cache-rate、日志保留测试。全仓normal/race/vet/build、Node、零账号本地浏览器保存/刷新/进程重启读回与跨池隔离。
 
