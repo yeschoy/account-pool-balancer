@@ -216,14 +216,65 @@ assert.equal(fCards[1][1], '建议补 4 个');
 assert.match(fCards[1][2], /当前可用 \$60\.00.*预估 10h \$120\.00.*缺口 \$60\.00.*\$18\/号（@90%）需补 4 号（极限 3 号）.*5\.0 小时/);
 
 const fHtml = context.goForecastPanelHtml(forecastSample.go);
-assert.match(fHtml, /近 3h 用量与 10h 预估/);
-assert.match(fHtml, /当前可用额度 Σmin\(三窗\)/);
-assert.match(fHtml, /10h 补号预测（单号 \$20 @90% = \$18\/号）/);
+assert.match(fHtml, /10h 补号建议/);
 assert.match(fHtml, /建议补 4 个/);
+assert.match(fHtml, /未来 10h 预估消耗 \/ 当前可用/);
+assert.match(fHtml, /\$120\.00.*\/ \$60\.00/);
+assert.match(fHtml, /data-w="100\.0"/);
+assert.match(fHtml, /当前可用额度预计续航/);
+assert.match(fHtml, /5\.0 小时/);
 assert.match(fHtml, /2\.3 天（55h）/);
+assert.match(fHtml, /账号额度拆解/);
+assert.match(fHtml, /2 \/ 3 个/);
+assert.match(fHtml, /周限满 1/);
+assert.match(fHtml, /长期持续参考（按当前速率 7×24h）/);
+assert.match(fHtml, /\$2,016\.00\/周/);
+assert.match(fHtml, /需补 43 个/);
 assert.doesNotMatch(fHtml, /style=/i);
+assert.match(css, /\.go-forecast-hero\b/);
 assert.match(css, /\.go-forecast-grid\b/);
+assert.match(css, /\.go-forecast-bar\b/);
 assert.match(source, /banned:\s*\['已封号',\s*'bad'\]/);
+
+// Sufficient state renders green ok KPI, accurate ratio bar, and no duplicate request counts
+const sufHtml = context.goForecastPanelHtml({
+  bannedAccounts: 0,
+  budget: { freshAccounts: 122, effectiveAccounts: 59, unknownAccounts: 1, excludedAccounts: 0 },
+  recent5h: { rollingQuotaUsedUsd: 180.2 },
+  prediction: {
+    status: 'sufficient',
+    demandSource: 'rolling-quota',
+    targetUtilization: 0.9,
+    safeRollingUnitUsd: 18,
+    demand3hUsd: 106.88,
+    projected10hUsd: 356.27,
+    shortfallUsd: 0,
+    hourlyBurnUsd: 35.63,
+    currentFreshAccounts: 122,
+    effectiveAccounts: 59,
+    unknownAccounts: 1,
+    rollingExhausted: 0,
+    weeklyExhausted: 63,
+    monthlyExhausted: 0,
+    effectiveRemainingUsd: 979.7,
+    rollingRecommendedTotal: 20,
+    recommendedAdd: 0,
+    weeklyDemandUsd: 5985.84,
+    weeklyRecommendedTotal: 134,
+    weeklyRecommendedAdd: 75,
+    rollingRunwayHours: 27.5,
+    weeklyRunwayHours: 69,
+    monthlyRunwayHours: 240,
+  },
+});
+assert.match(sufHtml, /is-ok">暂无需补号/);
+assert.match(sufHtml, /\$356\.27.*\/ \$979\.70/);
+assert.match(sufHtml, /data-w="36\.4"/);
+assert.match(sufHtml, /占可用 36\.4%/);
+assert.match(sufHtml, /59 \/ 122 个/);
+assert.match(sufHtml, /周限满 63/);
+assert.doesNotMatch(sufHtml, /近 5h \/ 24h 请求参考/);
+assert.doesNotMatch(sufHtml, /style=/i);
 
 // Unknown and idle states
 const unkForecast = context.goForecastCards({

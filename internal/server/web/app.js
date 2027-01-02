@@ -713,45 +713,129 @@ function goForecastCards(o) {
 function goForecastPanelHtml(g) {
   const r5 = g?.recent5h || {};
   const p = g?.prediction || {};
-  const done3 = (r5.last3hRequests || 0) - (r5.last3hCancelled || 0);
-  const ok3 = done3 > 0 ? pct((r5.last3hSuccess || 0) / done3) : '—';
+  const b = g?.budget || {};
   const targetPct = Math.round((p.targetUtilization || 0.9) * 100);
   const safeUnit = p.safeRollingUnitUsd || 18;
   const knownCap = p.status !== 'unknown';
-  const addLabel = !knownCap ? '未知（请先刷新额度）' : p.recommendedAdd > 0 ? `建议补 ${num(p.recommendedAdd)} 个` : '暂无需补号';
-  const rawAddLabel = !knownCap ? '未知' : p.rollingAddRaw > 0 ? `需补 ${num(p.rollingAddRaw)} 个` : '0 个';
-  const weekLabel = !knownCap ? '未知' : p.weeklyDemandUsd > 0 ? (p.weeklyRecommendedAdd > 0 ? `需补 ${num(p.weeklyRecommendedAdd)} 个（共 ${num(p.weeklyRecommendedTotal)} 号）` : `当前足够（共需 ${num(p.weeklyRecommendedTotal)} 号）`) : '—';
+  const avail = Number(p.effectiveRemainingUsd || 0);
+  const proj10 = Number(p.projected10hUsd || 0);
+  const demand3 = Number(p.demand3hUsd || 0);
+  const hourly = Number(p.hourlyBurnUsd || 0);
+  const freshAccs = Number(p.currentFreshAccounts ?? b.freshAccounts ?? 0);
+  const effAccs = Number(p.effectiveAccounts ?? b.effectiveAccounts ?? 0);
+  const rExh = Number(p.rollingExhausted || 0);
+  const wExh = Number(p.weeklyExhausted || 0);
+  const mExh = Number(p.monthlyExhausted || 0);
+  const unkAccs = Number(p.unknownAccounts ?? b.unknownAccounts ?? 0);
+  const banned = Number(g?.bannedAccounts || 0);
+  const excluded = Number(b.excludedAccounts || 0);
+
+  // 1) Action KPI
+  let actionText = '暂无需补号';
+  let actionCls = 'is-ok';
+  let actionSub = `10h 缺口 $0.00 · 现有可用额度覆盖未来 10h 需求`;
+  if (!knownCap) {
+    actionText = '未知';
+    actionCls = 'is-warn';
+    actionSub = '暂无新鲜额度数据，请先刷新额度';
+  } else if (p.status === 'idle') {
+    actionText = '暂无用量';
+    actionCls = '';
+    actionSub = '近 3h 无计费消耗，暂无需补号';
+  } else if (p.recommendedAdd > 0) {
+    actionText = `建议补 ${num(p.recommendedAdd)} 个`;
+    actionCls = 'is-bad';
+    actionSub = `10h 缺口 ${goUsd(p.shortfallUsd || 0)} · 按 $${num(safeUnit)}/号（@${targetPct}%），满载 $20 需 ${num(p.rollingAddRaw || 0)} 个`;
+  } else if (p.status === 'tight') {
+    actionText = '余量偏紧';
+    actionCls = 'is-warn';
+    actionSub = `10h 缺口 $0.00 · 安全缓冲低于 ${100 - targetPct}%，建议留意消耗`;
+  }
+
+  // 2) Supply vs Demand KPI + visual ratio bar
+  const denomHtml = knownCap ? `<span class="go-forecast-denom">/ ${esc(goUsd(avail))}</span>` : '<span class="go-forecast-denom">/ 未知</span>';
+  let barHtml = '';
+  let ratioText = '';
+  if (knownCap && (avail > 0 || proj10 > 0)) {
+    const ratioPct = avail > 0 ? (proj10 / avail) * 100 : (proj10 > 0 ? 100 : 0);
+    const barCls = proj10 > avail ? 'bad' : (p.status === 'tight' || ratioPct >= targetPct ? 'warn' : '');
+    const barWidth = Math.max(0, Math.min(100, ratioPct)).toFixed(1);
+    barHtml = `<div class="bar go-forecast-bar ${barCls}"><i data-w="${barWidth}"></i></div>`;
+    ratioText = avail > 0 ? `占可用 ${ratioPct.toFixed(1)}%` : '当前可用 $0.00';
+  }
+  const supplySub = proj10 > 0
+    ? [ratioText, `近 3h ${goUsd(demand3)}（${goUsd(hourly)}/h）`, p.rollingRecommendedTotal ? `折合 ${num(p.rollingRecommendedTotal)} 号` : ''].filter(Boolean).join(' · ')
+    : `近 3h 暂无计费消耗 · 当前可用 ${knownCap ? goUsd(avail) : '未知'}`;
+
+  // 3) Runway KPI
+  const runwayMain = p.rollingRunwayHours !== undefined && p.rollingRunwayHours !== null ? goRunway(p.rollingRunwayHours) : '—';
+  const runwaySub = demand3 > 0
+    ? `周限余量 ${goRunway(p.weeklyRunwayHours)} · 月限余量 ${goRunway(p.monthlyRunwayHours)}`
+    : '当前无消耗速率，续航暂不估算';
+
+  // 4) Account breakdown
+  const exhSpan = (label, count) => count > 0
+    ? `<span class="go-forecast-warn">${esc(label)} ${num(count)}</span>`
+    : `${esc(label)} ${num(count)}`;
+  const exhHtml = [exhSpan('5h 满', rExh), exhSpan('周限满', wExh), exhSpan('月限满', mExh)].join(' · ');
+  const uncountedParts = [
+    `额度未知 ${num(unkAccs)}`,
+    banned > 0 ? `<span class="go-forecast-alert">已封号 ${num(banned)}</span>` : `已封号 0`,
+    excluded > 0 ? `停用/隔离 ${num(excluded)}` : '',
+  ].filter(Boolean).join(' · ');
+
+  // 5) Long-term 7x24h reference
+  let burnNote = '';
+  if (p.demandSource === 'rolling-quota' && r5.rollingQuotaUsedUsd > 0) {
+    burnNote = ` <span class="go-forecast-dim">（上游 5h 已用 ${esc(goUsd(r5.rollingQuotaUsedUsd))}）</span>`;
+  } else if (p.demandSource === 'stats-cost' && r5.last3hCostUsd > 0) {
+    burnNote = ` <span class="go-forecast-dim">（近 3h 价格表 ${esc(goUsd(r5.last3hCostUsd))}）</span>`;
+  }
+  const burnHtml = hourly > 0 ? `<b>${esc(goUsd(hourly))}/小时</b>${burnNote}` : '—';
+  const weekDemandHtml = p.weeklyDemandUsd > 0
+    ? `<b>${esc(goUsd(p.weeklyDemandUsd))}/周</b>${p.weeklyRecommendedTotal ? ` <span class="go-forecast-dim">（共需 ${num(p.weeklyRecommendedTotal)} 号）</span>` : ''}`
+    : '—';
+  let weekAddHtml = '—';
+  if (!knownCap) {
+    weekAddHtml = '未知';
+  } else if (p.weeklyDemandUsd > 0) {
+    weekAddHtml = p.weeklyRecommendedAdd > 0
+      ? `<b>需补 ${num(p.weeklyRecommendedAdd)} 个</b> <span class="go-forecast-dim">（周限 $50 @${targetPct}%）</span>`
+      : `当前足够 <span class="go-forecast-dim">（${num(effAccs)} ≥ ${num(p.weeklyRecommendedTotal)} 号）</span>`;
+  }
+
   return `
-    <div class="go-forecast-box">
-      <div class="go-forecast-title">近 3h 用量与 10h 预估</div>
-      <div class="go-forecast-kv"><span>近 3h 估算消耗</span><b>${esc(goUsd(p.demand3hUsd || 0))}</b></div>
-      <div class="go-forecast-kv"><span>预估 10h 用量（×10/3）</span><b>${esc(goUsd(p.projected10hUsd || 0))}</b></div>
-      <div class="go-forecast-kv"><span>近 3h 均速</span><span>${p.hourlyBurnUsd > 0 ? esc(goUsd(p.hourlyBurnUsd)) + '/小时' : '—'}</span></div>
-      <div class="go-forecast-kv"><span>近 3h 请求（成功 / 失败 / 取消）</span><span>${num(r5.last3hRequests || 0)}（${num(r5.last3hSuccess || 0)} / ${num(r5.last3hFailed || 0)} / ${num(r5.last3hCancelled || 0)} · ${ok3}）</span></div>
-      <div class="go-forecast-kv"><span>上游 5h 已用 / 近 3h 价格表</span><span>${esc(goUsd(r5.rollingQuotaUsedUsd || 0))} / ${r5.last3hCostUsd > 0 ? esc(goUsd(r5.last3hCostUsd)) : '—'}</span></div>
+    <div class="go-forecast-hero">
+      <div class="go-forecast-stat">
+        <div class="go-forecast-stat-label">10h 补号建议</div>
+        <div class="go-forecast-kpi ${actionCls}">${esc(actionText)}</div>
+        <div class="go-forecast-sub">${esc(actionSub)}</div>
+      </div>
+      <div class="go-forecast-stat">
+        <div class="go-forecast-stat-label">未来 10h 预估消耗 / 当前可用</div>
+        <div class="go-forecast-kpi">${esc(goUsd(proj10))}${denomHtml}</div>
+        ${barHtml}
+        <div class="go-forecast-sub">${esc(supplySub)}</div>
+      </div>
+      <div class="go-forecast-stat">
+        <div class="go-forecast-stat-label">当前可用额度预计续航</div>
+        <div class="go-forecast-kpi">${esc(runwayMain)}</div>
+        <div class="go-forecast-sub">${esc(runwaySub)}</div>
+      </div>
     </div>
-    <div class="go-forecast-box">
-      <div class="go-forecast-title">当前可用额度 Σmin(三窗)</div>
-      <div class="go-forecast-kv"><span>当前可用额度 Σmin(5h, 周, 月)</span><b>${esc(goUsd(p.effectiveRemainingUsd || 0))}</b></div>
-      <div class="go-forecast-kv"><span>新鲜可调度账号</span><b>${num(p.currentFreshAccounts || 0)} 个</b></div>
-      <div class="go-forecast-kv"><span>有效可用账号</span><b>${num(p.effectiveAccounts || 0)} 个</b></div>
-      <div class="go-forecast-kv"><span>耗尽分布（5h / 周 / 月）</span><span>${num(p.rollingExhausted || 0)} / ${num(p.weeklyExhausted || 0)} / ${num(p.monthlyExhausted || 0)}</span></div>
-      <div class="go-forecast-kv"><span>额度未知 / 已封号</span><span>${num(p.unknownAccounts || 0)} / ${num(g?.bannedAccounts || 0)} 个</span></div>
-    </div>
-    <div class="go-forecast-box">
-      <div class="go-forecast-title">10h 补号预测（单号 $20 @${targetPct}% = $${num(safeUnit)}/号）</div>
-      <div class="go-forecast-kv"><span>预计 10h 缺口</span><b class="${p.shortfallUsd > 0 ? 'go-forecast-alert' : ''}">${esc(goUsd(p.shortfallUsd || 0))}</b></div>
-      <div class="go-forecast-kv"><span>建议补号（@${targetPct}% 水位）</span><b class="${p.recommendedAdd > 0 ? 'go-forecast-alert' : ''}">${esc(addLabel)}</b></div>
-      <div class="go-forecast-kv"><span>极限补号（@100% 满载 $20/号）</span><span>${esc(rawAddLabel)}</span></div>
-      <div class="go-forecast-kv"><span>10h 折合总号（安全 / 极限）</span><span>${num(p.rollingRecommendedTotal || 0)} 号 / ${num(p.rollingRawTotal || 0)} 号</span></div>
-      <div class="go-forecast-kv"><span>若 7×24h 持续（周限 $50/号）</span><span>${esc(weekLabel)}</span></div>
-    </div>
-    <div class="go-forecast-box">
-      <div class="go-forecast-title">当前余量预计续航</div>
-      <div class="go-forecast-kv"><span>当前可用额度可撑</span><b>${esc(goRunway(p.rollingRunwayHours))}</b></div>
-      <div class="go-forecast-kv"><span>总周限余量可撑</span><b>${esc(goRunway(p.weeklyRunwayHours))}</b></div>
-      <div class="go-forecast-kv"><span>总月限余量可撑</span><b>${esc(goRunway(p.monthlyRunwayHours))}</b></div>
-      <div class="go-forecast-kv"><span>近 5h / 24h 请求参考</span><span>${num(r5.requests || 0)} 次 / ${num(r5.last24hRequests || 0)} 次</span></div>
+    <div class="go-forecast-grid">
+      <div class="go-forecast-box">
+        <div class="go-forecast-title">账号额度拆解</div>
+        <div class="go-forecast-kv"><span>有效可用 / 已同步账号</span><b>${num(effAccs)} / ${num(freshAccs)} 个</b></div>
+        <div class="go-forecast-kv"><span>各窗已耗尽</span><span>${exhHtml}</span></div>
+        <div class="go-forecast-kv"><span>未计入统计</span><span>${uncountedParts}</span></div>
+      </div>
+      <div class="go-forecast-box">
+        <div class="go-forecast-title">长期持续参考（按当前速率 7×24h）</div>
+        <div class="go-forecast-kv"><span>当前消耗速率</span><span>${burnHtml}</span></div>
+        <div class="go-forecast-kv"><span>7×24h 周消耗预估</span><span>${weekDemandHtml}</span></div>
+        <div class="go-forecast-kv"><span>长期稳态需补（相对有效号）</span><span>${weekAddHtml}</span></div>
+      </div>
     </div>`;
 }
 function renderGoForecast(o) {
@@ -769,14 +853,19 @@ function renderGoForecast(o) {
   }
   const sub = $('#ov-go-forecast-sub');
   if (sub) {
-    const src = p.demandSource === 'rolling-quota' ? '口径：上游 /usage 5h 额度按近 3h 占比折算 → 预估 10h' : p.demandSource === 'stats-cost' ? '口径：近 3h 本地价格表估算 → 预估 10h（非上游账单）' : '近 3h 暂无计费消耗';
+    const src = p.demandSource === 'rolling-quota' ? '数据口径：上游 5h 额度折算' : p.demandSource === 'stats-cost' ? '数据口径：本地价格表估算（非上游账单）' : '近 3h 暂无计费消耗';
     sub.textContent = src;
   }
   const body = $('#ov-go-forecast-body');
-  if (body) body.innerHTML = goForecastPanelHtml(o.go);
+  if (body) {
+    body.innerHTML = goForecastPanelHtml(o.go);
+    applyWidths(body);
+  }
   const note = $('#ov-go-forecast-note');
   if (note) {
-    note.textContent = '说明：当前可用额度按各新鲜可调度账号 min(5h 剩余, 周限剩余, 月限剩余) 求和（停用/隔离/已封号不计）；通过最近 3h 用量按 ×10/3 预估 10h 消耗，缺口 = max(0, 预估 10h - 当前可用额度)，新号按单号 5h $20 × 90% 水位（$18/号）计算建议补号数（极限按 $20/号）。若多个 Key 共享同一订阅，汇总会重复计；本地价格表估算不等于 Go 实际账单。';
+    const targetPct = Math.round((p.targetUtilization || 0.9) * 100);
+    const safeUnit = p.safeRollingUnitUsd || 18;
+    note.textContent = `口径：可用额度为各可调度账号 min(5h, 周, 月) 之和；10h 预测按近 3h 速率 ×10/3 与 $${num(safeUnit)}/号（@${targetPct}% 水位）估算，长期参考按 7×24h 周限 $50/号测算；多 Key 共享订阅会重复计。`;
   }
 }
 async function resetCacheRate() {
