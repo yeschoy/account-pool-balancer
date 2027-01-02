@@ -88,6 +88,13 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
   3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
   4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
 
+## Mistral Responses `encrypted_content` 与 `custom_tool_call` 400 修复蓝绿上线（2027-01-02 14:47 UTC，e08808d）
+
+- 入库：`e08808d`（`internal/server/mistral_responses_input.go` / `mistral_responses_input_test.go` / `mistral_request.go` / `docs/mistral.md`：在 Mistral `POST /v1/responses` 的 `input` 数组中剥离非 `null` 字符串 `encrypted_content`——有非空 `content`/`summary` 时保留正文、纯密文项直接省略；并将 `custom_tool_call` / `custom_tool_call_output` 适配为原生 `function_call` / `function_call_output`，自由文本包装为 `{"input": ...}` 不做 HTML 转义；原生项、其他路径、其他号池逐字节不变，歧义重复键本地 400）。本地 `go vet ./...` 与 `go test -race -count=1 -run 'TestMistral' ./internal/server`（50.57s）全过；GitHub Actions `CI & Publish Image`（`53312512742`）全绿（test 1m7s，publish 1m6s），推送 `ghcr.io/yeschoy/account-pool-balancer:e08808d`（`sha256:3c4f2f5ec1947fd757797d7523f19a8df234135d586da71fa511a95233a97c0d`）。
+- 部署：`./scripts/deploy-ovh.sh --service account-pool-balancer --tag e08808d` 蓝绿自动流程：pull=1.37s、网关原子切换 green→blue=0.25s、**停机 0.00s**；回退镜像 `account-pool-balancer:rollback-20270102T144733Z`（旧版 `25a2fd0`，`sha256:0c18037e76d0`），`latest-rollback.env` 已更新；旧槽位 `account-pool-balancer-green` 已优雅排空并 `Exited (0)`。部署脚本尾部因 14:48 UTC OVH 外网瞬时抖动致本地 SSH 断开，随后补做完整复核通过。
+- 验收：`account-pool-balancer-blue` 运行 `e08808d`、`healthy`、`Config.Healthcheck=true`、0 重启、`oom=false`、`1000:1000`、`init=true`、12GiB、`accounts=554`、`config_revision=7541`、启动日志仅 `odb listening on :8790, data dir /data`；网关 `account-pool-balancer` `healthy`、`active_slot=blue`、`ai-internal` 保留双别名；`new-api` 容器探活 `http://account-pool-balancer:8790/healthz` 与 `http://opendesign-balancer:8790/healthz` 均返回 `{"ok":true}`；公网 `https://ods.yeschoy.io/healthz` 返回 `{"ok":true}`；`config.json` SHA256 不变（`e59e8f637abaeee4`）。上线后 32 分钟实时日志中 Mistral `/v1/chat/completions`（202×200）与 `/v1/responses`（5×200）均为 **0 次 400、0 次 422**。
+- 回退：`./scripts/rollback-ovh.sh --service account-pool-balancer`。
+
 ## Mistral DeepSeek 工具调用单边 Gemini 签名 422 修复蓝绿上线（2027-01-02 13:56 UTC，25a2fd0）
 
 - 入库：`25a2fd0`（`internal/server/mistral_tool_calls.go` / `mistral_tool_calls_test.go` / `docs/mistral.md`：扩展 `deepseek-v4-1-flash-1017` Chat `assistant.tool_calls` 清理逻辑，支持单边及下划线 `extra_content.google.thought_signature` 变体）。本地 `go vet ./internal/server/...` 与 `go test -race -count=1 -run 'TestMistral' ./internal/server` 全过；GitHub Actions `CI & Publish Image`（`53306624049`）全绿（test 1m14s，publish 1m25s），推送 `ghcr.io/yeschoy/account-pool-balancer:25a2fd0`（`sha256:0c18037e76d0`）。
