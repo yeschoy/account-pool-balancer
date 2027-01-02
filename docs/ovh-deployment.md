@@ -74,6 +74,7 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
 - **实时流量镜像（A 号池 → B 号池 / 新版绿槽）**：
   - 规则文件位于 OVH `/home/ubuntu/project/account-pool-balancer/gateway-state/replay-rules.json`（模板见 `deploy/gateway/replay-rules.example.json`，`0600` 权限，不入库）。
   - 支持按源 Key SHA-256 哈希（可用 `./scripts/gateway-ctl.sh hash-key` 本地无回显计算）、路径前缀、源模型名匹配，异步复制请求并替换目标 Key / 顶层 JSON `model` / 目标槽位（`active` / `standby` / `blue` / `green` / 指定 URL），附带采样率、RPM、最大并发、最大体长保护与防循环头 `X-APB-Replay: 1`；主请求链路不受任何重放失败或超时影响。
+  - **在线管理（ebc8347 起）**：控制台「蓝绿 / 流量镜像」页可直接新建/编辑/复制/暂停/删除规则（来源 Key 按号池勾选、目标支持独立 URL 容器），保存即原子写入 `replay-rules.json` 并热生效，无需手改文件；规则编辑保留未改动的目标 Key（`hasTargetApiKey`），`sourceKeys` 仅以 SHA-256 哈希存于网关内存与状态文件。
 - **网关运维 CLI（`scripts/gateway-ctl.sh`）**：
   - 查看状态：`./scripts/gateway-ctl.sh status`
   - 手动切槽：`./scripts/gateway-ctl.sh switch blue|green`
@@ -86,6 +87,15 @@ worktree 与调试文件。正式数据备份、回退镜像、运行镜像、�
   2. 先拉取镜像：`docker pull ghcr.io/yeschoy/account-pool-balancer-gateway:latest` 与目标 `ghcr.io/yeschoy/account-pool-balancer:<tag>`。
   3. 用目标镜像启动 `account-pool-balancer-blue` 并确认健康；在约 1 秒切换窗口内停止旧单容器 `account-pool-balancer` 并立即启动网关容器 `docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
   4. 之后的所有日常发版和回退均由 `scripts/deploy-ovh.sh` / `scripts/rollback-ovh.sh` 全自动零中断完成。
+
+## 流量镜像规则在线管理界面与网关持久化控制 API 上线（2027-01-02 08:12 UTC，ebc8347）
+
+- 目标服务：主服务 `account-pool-balancer`（蓝绿零中断切换：`blue -> green`）与入口网关 `account-pool-balancer`（重建升级，秒级中断）。
+- 入库：`ebc8347`（基于 `41b9431`）：网关 `gateway/src/replay.rs`/`control.rs` 新增重放规则 upsert/toggle/delete 控制端点并原子持久化 `/state/replay-rules.json`（tmp+fsync+rename、`0600`），`sourceKeys` 仅内存哈希不落盘；管理端 `internal/server/gateway_admin.go` 新增 `GET /api/gateway/replay/meta`（按号池列出客户端 Key 的哈希/前缀/名称，不返回明文）与规则 upsert/toggle/delete（解析 `sourceClientKeyIds`/`targetClientKeyId`，仅管理员可写，viewer 403）；控制台蓝绿页改名「蓝绿 / 流量镜像」，新增「+ 新建镜像规则」与规则表格行内暂停/编辑/复制/删除，预设 OpenCode→TokenHub 独立容器、同实例跨号池、主槽→热备三套模板。本地 `cargo test` 6/6、`go vet ./...`、目标 server 测试与 `node --check` 全过，提交树在临时 worktree 验证可脱离未入库的 pool/quota/mistral 进行中改动独立编译。GitHub Actions `CI & Publish Image`（`53269805557`）与 `CI & Publish Gateway Image (Rust)`（`53269805554`）全绿，分别推送 `ghcr.io/yeschoy/account-pool-balancer:ebc8347`（`sha256:10f6d701843d…`）与 `ghcr.io/yeschoy/account-pool-balancer-gateway:ebc8347`（`sha256:e69fda3a1c54…`）。
+- 切换：先升级网关容器（旧镜像留存 `apb-gateway:rollback-20270102`）：`docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`，healthz 1 秒恢复；随后 `./scripts/deploy-ovh.sh --service account-pool-balancer --tag ebc8347` 完成蓝绿切换（`pull=1.69s`、`warm=1.28s`、`switch=0.25s`、`verify_and_drain=75.50s`、**停机 `0.00s`**）；回退镜像 `account-pool-balancer:rollback-20270102T080911Z`，轻量原子备份存 `/home/ubuntu/backups/account-pool-balancer/20270102T080911Z-ebc83473ede9d9fb20a985f527ef9f8b`。
+- 验收：网关 `ebc8347` healthy，容器内控制口 `GET /_gateway/replay/rules` 正常，禁用态冒烟规则原子写入 `gateway-state/replay-rules.json`（`0600`）并删除还原；`new-api` 探活 `http://account-pool-balancer:8790/healthz` 与 `http://opendesign-balancer:8790/healthz` 均通过（wget），公网 `https://ods.yeschoy.io/healthz` 本地与服务器两侧均 200（部署脚本首次探测返回 000，复测确认为切换瞬间的瞬时抖动）；绿槽 `account-pool-balancer-green`（`ebc8347`、healthy、0 重启）；新路由 `/api/gateway/replay/meta`、`/api/gateway/status` 未授权返回 401（非 404）；`GET /assets/app.js` 200 且含 `openReplayRuleModal`；`config.json` SHA256 不变（`1027b85d7acd369d`）。
+- 注意：`tokenhub-balancer` 容器当前为 Exited（约 11 小时前正常退出），OpenCode→TokenHub 镜像规则启用前需先启动该容器；本地工作树仍保留 pool/quota/mistral 未入库进行中改动，未随本次上线。
+- 回退：业务镜像 `./scripts/rollback-ovh.sh --service account-pool-balancer`；网关 `docker tag apb-gateway:rollback-20270102 ghcr.io/yeschoy/account-pool-balancer-gateway:latest && docker compose -f docker-compose.bluegreen.yml up -d --no-deps account-pool-balancer`。
 
 ## Mistral 额度轮询防尾饥饿、同工作区复用对齐与 chat-key 注入上线（2027-01-02 07:01 UTC，89cbc19）
 
