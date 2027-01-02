@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -796,6 +797,7 @@ func (p *Poller) dispatch(ctx context.Context) {
 			mistralInFlight++
 		}
 	}
+	inFlight -= mistralInFlight
 	mistralLimit := cfg.ForProvider(config.ProviderMistral).Quota.Concurrency
 	vipInFlight := 0
 	for _, a := range cfg.Accounts {
@@ -803,6 +805,7 @@ func (p *Poller) dispatch(ctx context.Context) {
 			vipInFlight++
 		}
 	}
+	inFlight -= vipInFlight
 	vipLimit := cfg.ForProvider(config.ProviderMistralVIP).Quota.Concurrency
 	factoryInFlight := 0
 	for _, a := range cfg.Accounts {
@@ -841,6 +844,9 @@ func (p *Poller) dispatch(ctx context.Context) {
 		if a.Provider == config.ProviderTokenHarbor && cfg.TokenHarbor.AccountInterval() == 0 && !p.urgent[a.ID] {
 			continue
 		}
+		if config.IsMistralFamily(a.Provider) && !a.Enabled && !p.urgent[a.ID] {
+			continue
+		}
 		if a.RuntimeKey == "" || p.running[a.ID] != nil || (!cfg.ForProvider(a.Provider).Quota.Enabled && a.Provider != config.ProviderTokenHarbor && !p.urgent[a.ID]) {
 			continue
 		}
@@ -851,6 +857,19 @@ func (p *Poller) dispatch(ctx context.Context) {
 			due = append(due, a)
 		}
 	}
+	// Dispatch the most overdue (and never-polled) accounts first so a large
+	// pool with low concurrency cannot starve accounts at the tail of cfg.Accounts.
+	sort.SliceStable(due, func(i, j int) bool {
+		si, sj := p.snaps[due[i].ID], p.snaps[due[j].ID]
+		var ti, tj time.Time
+		if si != nil {
+			ti = si.NextAt
+		}
+		if sj != nil {
+			tj = sj.NextAt
+		}
+		return ti.Before(tj)
+	})
 	for _, a := range append(urgent, due...) {
 		if !p.Cfg().PoolEnabled(a.Provider) {
 			continue
@@ -875,21 +894,18 @@ func (p *Poller) dispatch(ctx context.Context) {
 				continue
 			}
 			tcmaasInFlight++
-		} else {
-			if inFlight >= max(cfg.Quota.Concurrency, mistralLimit, vipLimit) {
+		} else if a.Provider == config.ProviderMistral {
+			if mistralInFlight >= mistralLimit {
 				continue
 			}
-			if a.Provider == config.ProviderMistral {
-				if mistralInFlight >= mistralLimit {
-					continue
-				}
-				mistralInFlight++
-			} else if a.Provider == config.ProviderMistralVIP {
-				if vipInFlight >= vipLimit {
-					continue
-				}
-				vipInFlight++
-			} else if inFlight >= cfg.Quota.Concurrency {
+			mistralInFlight++
+		} else if a.Provider == config.ProviderMistralVIP {
+			if vipInFlight >= vipLimit {
+				continue
+			}
+			vipInFlight++
+		} else {
+			if inFlight >= cfg.Quota.Concurrency {
 				continue
 			}
 			inFlight++

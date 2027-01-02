@@ -369,11 +369,12 @@ func (p *Poller) fetchMistral(ctx context.Context, cfg *config.Config, a config.
 	// from it rather than by spending the three requests again. The value is
 	// never older than what this key already had.
 	if s.Mistral != nil && s.Mistral.Source == source {
-		if p.workspaceFreshFor(a.ID, cfg, source, s.Mistral.CheckedAt, now) {
+		if adopted, ok := p.adoptFreshWorkspace(a.ID, cfg, source, s.Mistral, now); ok {
+			s.Mistral = adopted
 			s.NextAt = schedule(now.Add(interval))
-			// The budget came from a sibling's recent read; CheckedAt stays
-			// with that read, so record that this refresh was answered here.
-			s.Mistral.ReusedFromWorkspace, s.Mistral.ReusedAt = true, now
+			if catalogErr == nil {
+				s.LastError, s.Failures, s.LastOKAt = "", 0, now
+			}
 			p.store(a.ID, s)
 			return catalogErr
 		}
@@ -396,7 +397,11 @@ func (p *Poller) fetchMistral(ctx context.Context, cfg *config.Config, a config.
 			previous.CheckedAt, previous.Error = m.Subscription.CheckedAt, m.Subscription.Error
 			m.Subscription = previous
 		}
-		m.Source, m.At, m.CheckedAt = source, now, now
+		if m.ReusedFromWorkspace && !m.At.IsZero() {
+			m.Source, m.CheckedAt = source, m.At
+		} else {
+			m.Source, m.At, m.CheckedAt = source, now, now
+		}
 		s.Mistral = m
 		// The next round for this account is one full interval away. It may
 		// still be decided by the shared workspace read before then, which is

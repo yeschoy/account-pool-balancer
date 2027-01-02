@@ -89,15 +89,35 @@ func (p *Poller) workspaceBudget(id, ws string, ttl time.Duration, afterFlight b
 	if s := p.snaps[id]; s != nil {
 		own = s.Mistral
 	}
-	if own != nil && own.Source != "" && own.Source != r.source {
-		return nil, false // this key's binding changed; let it read for itself
-	}
 	if own != nil && r.owner != id && !afterFlight && !r.at.After(own.CheckedAt) {
 		return nil, false // nothing newer than what this key already holds
 	}
-	c := r.state.clone()
-	c.Source, c.CheckedAt = r.source, time.Now()
-	return c, true
+	return adoptWorkspaceState(own, r.state, r.source, r.at, time.Now()), true
+}
+
+// adoptWorkspaceState copies workspace-scoped budget and subscription readings
+// from a sibling read while preserving this key's own KeyType/Plan/Source so a
+// Studio (API) read never overwrites a Vibe (CHAT) key's identity or vice versa.
+func adoptWorkspaceState(own, shared *MistralState, source string, readAt, now time.Time) *MistralState {
+	c := shared.clone()
+	if c.Subscription != nil && c.Subscription.Error != "" && own != nil && own.Subscription != nil {
+		prev := own.clone().Subscription
+		prev.CheckedAt, prev.Error = c.Subscription.CheckedAt, c.Subscription.Error
+		c.Subscription = prev
+	}
+	if own != nil {
+		if own.KeyType != "" {
+			c.KeyType = own.KeyType
+		}
+		if own.Plan != "" {
+			c.Plan = own.Plan
+		}
+	}
+	c.Source = source
+	c.At, c.CheckedAt = readAt, readAt
+	c.Error, c.Failures = "", 0
+	c.ReusedFromWorkspace, c.ReusedAt = true, now
+	return c
 }
 
 // rememberWorkspaceBudget publishes a successful read for the workspace's
@@ -227,7 +247,39 @@ func (p *Poller) workspaceFreshFor(id string, cfg *config.Config, source string,
 	s := p.snaps[id]
 	return s != nil && s.Mistral != nil && s.Mistral.Budget != nil && r.state.Budget != nil &&
 		s.Mistral.Org == r.state.Org && !s.Mistral.CheckedAt.Before(r.at) &&
-		sameMistralBudget(s.Mistral.Budget, r.state.Budget)
+		sameMistralBudget(s.Mistral.Budget, r.state.Budget) &&
+		sameMistralBudget(s.Mistral.VibeBudget, r.state.VibeBudget)
+}
+
+// adoptFreshWorkspace returns an updated MistralState adopted from the
+// workspace's current shared read when that read is within TTL and either newer
+// than own or identical to what own already carries.
+func (p *Poller) adoptFreshWorkspace(id string, cfg *config.Config, source string, own *MistralState, now time.Time) (*MistralState, bool) {
+	if own == nil {
+		return nil, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ws := p.mistralWorkspaceLocked(id)
+	if ws == "" {
+		return nil, false
+	}
+	r, ok := p.wsQuota[ws]
+	ttl := cfg.Mistral.WorkspaceQuotaTTL()
+	if a, ok := cfg.Account(id); ok {
+		ttl = cfg.MistralFor(a.Provider).WorkspaceQuotaTTL()
+	}
+	if !ok || r.state == nil || now.Sub(r.at) >= ttl {
+		return nil, false
+	}
+	if r.at.After(own.CheckedAt) ||
+		(own.Budget != nil && r.state.Budget != nil &&
+			own.Org == r.state.Org && !own.CheckedAt.Before(r.at) &&
+			sameMistralBudget(own.Budget, r.state.Budget) &&
+			sameMistralBudget(own.VibeBudget, r.state.VibeBudget)) {
+		return adoptWorkspaceState(own, r.state, source, r.at, now), true
+	}
+	return nil, false
 }
 
 // sameMistralBudget reports whether two readings are the same budget state.
